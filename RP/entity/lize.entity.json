@@ -21,9 +21,6 @@
       },
       "animations": {
         "hover": "animation.lize.hover"
-      },
-      "scripts": {
-        "animate": []
       }
     }
   }

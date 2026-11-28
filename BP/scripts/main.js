@@ -1646,7 +1646,7 @@ function noteMove(bot, r, engine) {
 }
 function moveActIsWork(r) { return typeof r.moveAct === "string" && (r.moveAct.startsWith("pickup_") || r.moveAct.startsWith("deliver") || r.moveAct === "deposit" || r.moveAct === "chest_alert"); } // FOLLOW-RESCUE-BLIND-01 (a2): clearPathAhead の workAct 式を共有化
 function movementWatchdog(bot, r, pos) {
-  if (!r.target) return;
+  if (!r.target) return; if (!r.watchHist) r.watchHist = [];
   const now = Date.now();
   if (now - (r.watchAt || 0) < 500) return;
   r.watchAt = now;
