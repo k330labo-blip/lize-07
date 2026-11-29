@@ -19,6 +19,7 @@ import { evaluateFirstStepP3, buildP3Material } from "./goap_exec.js";
 import { makeInvGoal, evalGoal, goalKey, makeOrderGoal, goalSatisfiedGate } from "./goal_pred.js"; // Phase3 NQ-02 (v0.4.17): Goal述語の正式表現 (記録専用) // Phase3 S1a (v0.4.15): Plan第一手ゲート (記録専用、実行・分岐は変えない)
 import { revalidateP4 } from "./goap_revalidate.js";
 import { buildUnifiedRecord, buildAdoptUnifiedRecord } from "./goap_unified.js";
+import { decideHandover } from "./goap_handover.js"; // GOAP-STEPS-HANDOVER-01: 検証済み計画の第一手の実行受け渡し判定 (純粋核)
 import { computePlanSig, needRemainOf } from "./goap_sig.js"; // Phase3 S1b P4拡張 (v0.4.22): 計画署名・残必要量 (記録専用)
 import { revalidateFull } from "./goap_revalidate_full.js"; // Phase3 S1b P4拡張 (v0.4.22): 全項目同一性再検証 (記録専用) // Phase3 S1b P5 (v0.4.21): P3∧P4 合成レコード (記録専用、複写のみ) // Phase3 S1b P4 (v0.4.20): 採用時同一性再検証 (記録専用、denyは出さない)
 import { buildRecipes, WOOD_SPECIES } from "./recipes.js"; // Phase3 (v0.4.14): レシピ単一の正を影評価へ注入
@@ -81,7 +82,8 @@ import { createYieldState, noteYield, sampleYield } from "./yield_math.js"; // P
 import { extractItemData, applyItemData, normalizeSavedInv } from "./inv_item_data.js"; // 0-C3 (cycle1238): 回収・再召喚で荷物の個別情報 (名前/エンチャント/消耗) を保持する
 import { applyRecallcheckPitch, isRecallcheckActive, shouldRecallcheck } from "./recallcheck_math.js"; // POLISH-ANIM-RECALLCHECK-01 (cycle1238)
 import { createLevelupNodState, noteOwnerLevel, applyLevelupNodPitch, isLevelupNodActive } from "./levelupnod_math.js"; // POLISH-ANIM-LEVELUPNOD-01 (cyc2059 pure core / cyc2122 feeder wiring)
-import { createEndgoalState, stepEndgoal, ENDGOAL_MILESTONES, endgoalPhaseTimedOut } from "./endgoal_math.js"; // ENDGOAL W-A (cyc2363): 段階1 shadow feeder (記録と節目ログのみ・実行はしない)
+import { createEndgoalState, stepEndgoal, ENDGOAL_MILESTONES, endgoalPhaseTimedOut } from "./endgoal_math.js";
+import { SUSTAIN_DP_KEY, makeSustainState, serializeSustain, restoreSustain, resumePlan, suspendSustain } from "./sustain_math.js"; // フェーズ4 単位2-a (SUSTAIN-STATE-CONNECT-01): 持続採掘の状態接続 // ENDGOAL W-A (cyc2363): 段階1 shadow feeder (記録と節目ログのみ・実行はしない)
 import { createShiverState, noteShiverSample, applyShiverYaw, isShiverActive } from "./shiver_math.js"; // POLISH-ANIM-SHIVER-01 (cyc2355): 寒冷時の小刻みな震え feeder (表示層のみ・実機確認待ち)
 import { createChestGlanceState } from "./chestglance_math.js"; // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 純粋核先行・記録のみ (feeder 未接続のため発火しない)
 import { createHeedState, noteHeed as noteHeedState, sampleHeed } from "./heed_math.js";
@@ -372,6 +374,7 @@ function rt(bot) {
     // v0.3.9: 飛行・目標固定・ウォッチドッグ
     fly: null, flyDim: null, flyMode: "ground", ownerPosCache: null, moveTracker: null, moveDim: null, moveState: null, moveEvents: [], surfacebreathState: null, workglanceState: null, workglanceSeenAt: 0, chestglanceState: null, lastChestGlance: null, // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行 (状態は遅延生成 createChestGlanceState) catchsightState: null, catchsightPrevItemIds: null, catchsightPending: [], lastCatchSight: null, toolcheckState: null, loadpostureState: null, partnercheckState: null, ownerreturnState: null, idleState: null, lastIdle: null, idleSinceMs: null, idleAnchor: null, toolcheckSample: null, mTargetKey: "", mTargetSince: 0, mLastHave: -1, mBanKey: "", mBanUntil: 0, takeBan: null, pickupBanKey: "", pickupBanSince: 0, pickupBanBest: -1, watchHist: [], watchAt: 0, lastHopAt: 0, followFailSince: 0, followFailKey: "", followFailAnchor: null, followFail: null, followNotifiedKey: "", followTrackId: "", followStartDist: null, followNotifiedAnchorKey: "", followFailGapSince: 0, followFailGapKind: "", followAnchorFolds: 0, followAnchorFoldKey: "", followBestDist: null, followDistFoldRef: null, followDistFolds: 0, followDistFoldKey: "",
     // v0.4.0: 長期自律タスク
+    sustain: undefined, sustainSig: null, sustainPlan: null, // フェーズ4 単位2-a: 持続採掘の状態
     longtask: undefined, ltLegActive: false, mineLeg: null, mineDir: null, spiral: null, d2Anchor: null, // 0-D2 G2: 螺旋入口は tunnel と分離して保持 (破棄は abandonTunnel/resetPlaceState 等)
     // v0.4.1: 失敗記録・装備破損の監視
     failLog: [], lastFail: null, failCount: 0, equipPrev: null, equipPollAt: 0, weaponBrokeUntil: 0, armorBrokeUntil: 0, armorBrokeUntilBySlot: {}, depFailSaidAt: 0,
@@ -416,6 +419,14 @@ function rt(bot) {
       r.endgoal = (eo && acceptPersistObject(eo).status !== "future" && acceptPersistObject(eo).status !== "invalid" && eo.st && typeof eo.st.phase === "string") ? { st: { ...createEndgoalState(), ...eo.st }, milestones: Array.isArray(eo.milestones) ? eo.milestones.filter((x) => typeof x === "string") : [], phaseSince: eo.phaseSince || 0, endReason: eo.endReason || null, lastAction: null } : null;
     } catch { r.endgoal = null; }
     r.endgoalSig = undefined;
+  }
+  if (r.sustain === undefined) { // フェーズ4 単位2-a: DP cb_sustain から復元 (undefined センチネル方式)
+    try { const sj = dp(bot, SUSTAIN_DP_KEY, ""); const so = sj ? JSON.parse(sj) : null;
+      const rr = so ? restoreSustain(so) : { ok: false, reason: "empty" };
+      if (rr.ok) { r.sustain = rr.state; r.sustainPlan = resumePlan(rr.state); }
+      else { r.sustain = null; r.sustainPlan = null; if (so) dps(bot, SUSTAIN_DP_KEY, ""); }
+    } catch { r.sustain = null; r.sustainPlan = null; try { dps(bot, SUSTAIN_DP_KEY, ""); } catch {} }
+    r.sustainSig = sustainSigOf(r.sustain);
   }
   if (r.chestglanceState === null) { try { r.chestglanceState = createChestGlanceState(); } catch { r.chestglanceState = null; } } // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行・遅延生成
   if (r.pendingConditionOrder === undefined) { // E-01 (cycle1722): 条件保留を DP cb_pending_condition から復元 (undefined センチネル方式、mission と同形。壊れた保存は保留なし)
@@ -2217,6 +2228,40 @@ function persistEndgoal(bot, r, force = false) {
     dps(bot, "cb_endgoal", JSON.stringify(stampPersistVersion({ st: eg.st, milestones: eg.milestones || [], phaseSince: eg.phaseSince || 0, endReason: eg.endReason || null }))); // PERSIST 2a: v:1 付与。未来版は復元段で null になり本関数は eg なしで戻るため上書きしない (quarantine)
   } catch {}
 }
+// フェーズ4 単位2-a (SUSTAIN-STATE-CONNECT-01): 持続採掘状態の永続化 (sig dirty 方式)。保存値の v は SUSTAIN_VERSION が正で serializeSustain が含むため stampPersistVersion は重ねない。
+function sustainSigOf(s) { if (!s) return ""; const ser = serializeSustain(s); return ser ? JSON.stringify(ser) : ""; }
+function persistSustain(bot, r, force = false) {
+  try {
+    if (!r || r.sustain === undefined) return;
+    const sig = sustainSigOf(r.sustain);
+    if (!force && sig === r.sustainSig) return;
+    r.sustainSig = sig;
+    dps(bot, SUSTAIN_DP_KEY, r.sustain ? JSON.stringify(serializeSustain(r.sustain)) : "");
+  } catch {}
+}
+function startSustainState(bot, r, input) {
+  const s = makeSustainState(input);
+  if (!s) return null;
+  r.sustain = s; r.sustainPlan = null;
+  persistSustain(bot, r, true);
+  return s;
+}
+function suspendSustainState(bot, r) {
+  if (!r || !r.sustain) return null;
+  const s = suspendSustain(r.sustain);
+  if (s) { r.sustain = s; persistSustain(bot, r, true); }
+  return s;
+}
+function clearSustainState(bot, r) {
+  if (!r) return;
+  r.sustain = null; r.sustainPlan = null;
+  persistSustain(bot, r, true);
+}
+function takeSustainResumePlan(r) {
+  if (!r || !r.sustainPlan) return null;
+  const p = r.sustainPlan; r.sustainPlan = null;
+  return p;
+}
 // ENDGOAL W-A F5: 節目ログの単一出口。発出済み集合 (永続化) で二重発出を防ぐ。
 function emitEndgoalMilestone(bot, r, name, reason) {
   try {
@@ -3115,7 +3160,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
   return m;
 }
 // Phase3 stale是正 F2 (v0.4.22, cycle1301 A05/A16): ミッション終了・差替時に計画系レコードを無効化する。残留した allow を将来の読み手が使う事故を防ぐ (記録の掃除のみ、分岐には使わない)。
-function clearPlanRecords(r) { try { r.planRunner?.cancelCurrent("superseded"); } catch {} try { r.toolNeed = null; r.lastPlan = null; r.lastPlanGate = null; r.lastPlanGateP3 = null; r.lastPlanRevalP4 = null; r.lastPlanGateUnified = null; r.lastPlanRevalFull = null; r.lastPlanRevalAdopt = null; r.lastPlanRevalFullAdopt = null; r.lastPlanGateUnifiedAdopt = null; r.lastGoal = null; r.lastGoalRead = null; r.inspectMovePending = null; r.lastPlanInspect = null; r.inspectReturn = null; r.lastInspectReturnUsed = null; r.inspect2c = null; r.lastInspectCandidate = null; r.lastPlanAt = 0; r.planAdoptSeen = null; r.planAdoptShieldUsedFor = null; r.lastPlanAdoptEffect = null; r.tracePlanSeen = null; r.traceActSeen = null; } catch {} }
+function clearPlanRecords(r) { try { r.planRunner?.cancelCurrent("superseded"); } catch {} try { r.toolNeed = null; r.lastPlan = null; r.lastPlanGate = null; r.lastPlanGateP3 = null; r.lastPlanRevalP4 = null; r.lastPlanGateUnified = null; r.lastPlanRevalFull = null; r.lastPlanRevalAdopt = null; r.lastPlanRevalFullAdopt = null; r.lastPlanGateUnifiedAdopt = null; r.lastGoal = null; r.lastGoalRead = null; r.inspectMovePending = null; r.lastPlanInspect = null; r.inspectReturn = null; r.lastInspectReturnUsed = null; r.inspect2c = null; r.lastInspectCandidate = null; r.lastPlanAt = 0; r.planAdoptSeen = null; r.planAdoptShieldUsedFor = null; r.planHandoverUsedFor = null; r.lastPlanHandover = null; r.lastPlanAdoptEffect = null; r.tracePlanSeen = null; r.traceActSeen = null; } catch {} }
 function finishMission(bot, owner, r) {
   const finishedLegOnly = !!r.mission?.order?.legsOnly; // GEARSET-LEG-CHAIN-01 (v0.5.269): 長期タスクの工程ミッション完了では一式の次部位を始めない
   const prevWin = r.mission?.order?.constraints?.window || null; // WINDOW-END-CHAINPHASE-SCOPE-01 (cyc2432): mission を畳む前に window を捕捉し、次部位へ継承する
@@ -3733,7 +3778,7 @@ function tickLongTask(bot, owner, r, ctx) {
         // suspended 分岐より後ろにあるため、再起動後は r.mineLeg===null のまま再開ゲートで落ちて即終端していた。
         // cannot_recover と同じく「再開可否を mineLeg の有無で決めない」形へ揃え、判定は F1 (進捗なし再開の打ち切り) のみで行う。
         // mineLeg は再開時に現在 leg から再計算して潜行の継続に使う。
-        if (!r.mineLeg) { try { const cl = r.longtask?.legs?.[r.longtask.legIdx]; if (cl) r.mineLeg = mineLegForLeg(cl, bot); } catch {} }
+        if (!r.mineLeg) { try { const cl = r.longtask?.legs?.[r.longtask.legIdx]; if (cl) { r.mineLeg = mineLegForLeg(cl, bot); r.resteerGuard = null; } } catch {} } // RESTEER-GUARD-SAMEKEY-CARRY-01 (cyc2634)
         if (f1ResumeDecision(bot, r) === "terminate") { noteFail(bot, "longtask:suspend_no_progress_exhausted", new Error(`${r.mission.suspendReason || ""}:${r.mission.suspendCount || 0}`)); }
         else { r.mission.status = "active"; r.mission.suspendReason = null; persistMission(bot, r, true); return false; }
       }
@@ -3749,7 +3794,8 @@ function tickLongTask(bot, owner, r, ctx) {
       const remain = (leg.need || 1) - countOfGroup(countInv(bot), leg.item);
       if (remain <= 0) { lt.legIdx++; continue; }
       // 丸石は地表に露出していないことが多いので、少し潜って掘る。鉱石は素材ごとの目標深度へ。
-      r.mineLeg = mineLegForLeg(leg, bot); r.mineDir = null; // queue2: 性質判定+次元ガードは mineLegForLeg へ集約 (旧3分岐の group:cobble / cobblestone+via=stone は同関数内で同等に成立)
+      r.mineLeg = mineLegForLeg(leg, bot); r.mineDir = null; r.resteerGuard = null; // RESTEER-GUARD-SAMEKEY-CARRY-01 (cyc2634): 新しい leg では前 leg の resteer ガードを持ち越さない
+      // queue2: 性質判定+次元ガードは mineLegForLeg へ集約 (旧3分岐の group:cobble / cobblestone+via=stone は同関数内で同等に成立)
       const legStarted = startMission(bot, owner, r, { kind: leg.type === "hunt" ? "hunt" : "gather", target: legMissionTarget(leg), amount: remain, constraints: { hostiles: lt.hostiles, forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) }, sideTasks: leg.sideTasks || [], returnTo: lt.returnTo, legsOnly: true }, false, { noLongTask: true }); // TOOLPROMOTE-SIDEGATE-01 (cyc2443): 昇格時に引き継いだ寄り道を leg mission へ渡す
       if (!legStarted && !r.mission) { noteFail(bot, "longtask:forbidden_leg", new Error(leg.item)); say(owner, bot, `長期タスクを中断しました。${lname(leg.item)}は、しないと約束している対象です`, true); return abortLongTask(bot, owner, r); } // cycle0117 G2 出口A: 立たなかった leg を消費しない
       r.ltLegActive = true;
@@ -4235,6 +4281,19 @@ function fillOnce(bot, owner, r) {
     return true;
   } catch (err) { try { noteFail(bot, "fill:exception", err, { expDone: true }); } catch {} return false; }
 }
+function tryGoapHandover(bot, owner, r, m, step, ho) {
+  const leg = ho?.leg; if (!leg || !m || m.status !== "active" || !step || step.type !== "gather_block") return false;
+  try { if (Array.isArray(m.order?.constraints?.forbiddenTargets) && m.order.constraints.forbiddenTargets.includes(leg.item)) { r.lastPlanHandover = { ok: false, reason: "forbidden", item: leg.item, at: Date.now() }; return false; } } catch {}
+  const execLeg = { type: leg.kind, item: leg.item, need: leg.need, needs: leg.needs, station: leg.station === "minecraft:crafting_table" ? "table" : null };
+  if (leg.station && !ensureStation(bot, r, execLeg)) { r.lastPlanHandover = { ok: false, reason: "station_unavailable", item: leg.item, at: Date.now() }; return false; }
+  const res = leg.kind === "craft" ? executeCraftLeg(invOf(bot), execLeg) : executeSmeltLeg(invOf(bot), execLeg);
+  try { const norm = fromCraftResult(res); const rec = { act: leg.kind === "craft" ? "CRAFT" : "SMELT", ok: !!norm?.ok, reason: norm?.reason || null, item: res?.produced || leg.item || null, gained: res?.ok ? (execLeg.need || 0) : 0, at: Date.now(), via: "goap_handover" }; if (leg.kind === "craft") r.lastCraft = rec; else r.lastSmelt = rec; commitLastAction(r, rec); } catch {}
+  r.lastPlanHandover = { ok: !!res?.ok, reason: res?.ok ? null : (res?.reason || "failed"), item: leg.item, firstStep: ho.firstStep ?? null, at: Date.now() };
+  if (!res?.ok) return false;
+  r.planHandoverUsedFor = { at: ho.at ?? null, sig: ho.sig ?? null };
+  try { say(owner, bot, `${nameOfItem(res.produced || leg.item)}を作りました`, true); } catch {}
+  return true;
+}
 function applyDirective(bot, owner, r, ctx, scan, d) {
   const m = r.mission;
   switch (d.action) {
@@ -4689,8 +4748,12 @@ function tickMission(bot, owner, ctx, scan) {
       }
       const shieldUsed = !!(r.planAdoptShieldUsedFor && r.planAdoptShieldUsedFor.at === adoptPlanAt && r.planAdoptShieldUsedFor.sig === adoptSig);
       obs.planAdoptAllow = (adoptCalls >= 2 && !shieldUsed) ? true : false;
+      // GOAP-STEPS-HANDOVER-01 第1段: shield と同じ採用材料から CRAFT/plain SMELT 第一手の受け渡し可否を別消費記録で判定する
+      try { const hd = decideHandover({ plan: r.lastPlan, conjunction: adoptConj, adoptCalls, usedFor: r.planHandoverUsedFor ?? null, now: Date.now() }); obs.goapHandover = hd.allow ? { leg: hd.leg, firstStep: hd.firstStep, at: adoptPlanAt, sig: adoptSig } : null; r.lastPlanHandoverGate = { allow: !!hd.allow, reason: hd.allow ? null : hd.reason, firstStep: Array.isArray(r.lastPlan?.steps) ? (r.lastPlan.steps[0] ?? null) : null, at: Date.now() }; } catch { try { obs.goapHandover = null; } catch {} }
     }
   } catch { adoptCalls = 0; try { obs.planAdoptAllow = false; } catch {} try { r.planAdoptSeen = null; } catch {} }
+  // GOAP-STEPS-HANDOVER-01 第1段: 検証済み計画の第一手を既存 executor で1回だけ実行する
+  if (obs.goapHandover) { try { if (tryGoapHandover(bot, owner, r, m, step, obs.goapHandover)) return true; } catch {} }
   let d = null;
   try { d = advance(m, obs); } catch {}
   // Phase3 READ-1 (v0.4.54): G-1 第1層 採用会計 (転記のみ・再分類なし) + 消費記録。applyDirective より前に確定させる
@@ -5489,6 +5552,9 @@ system.runInterval(() => {
             if (pbDist < r.pickupBanBest - 1) { r.pickupBanBest = pbDist; r.pickupBanSince = Date.now(); }
             else if (Date.now() - r.pickupBanSince > 45000) { let pbType = null; try { pbType = pbItem.getComponent("minecraft:item")?.itemStack?.typeId ?? null; } catch {} noteTakeBan(r, pbItem.id, pbType, true); r.pickupBanKey = ""; r.pickupBanSince = 0; r.pickupBanBest = -1; }
           }
+        } else if (typeof pbAct === "string" && pbAct.startsWith("pickup_")) {
+          // PICKUP-REACH-BAN-CLOCK-INVISIBLE-01 (cyc2633 A03): 対象が scan から消えている間は接近を試みていないため計時を止める。
+          if (r.pickupBanKey) r.pickupBanSince = Date.now();
         } else if (typeof pbAct !== "string" || !pbAct.startsWith("pickup_")) { r.pickupBanKey = ""; r.pickupBanSince = 0; r.pickupBanBest = -1; }
       } catch {}
       setTag(bot, r, statusTagOf(bot, r, eff.act));

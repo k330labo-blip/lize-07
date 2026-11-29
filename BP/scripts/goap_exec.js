@@ -196,7 +196,7 @@ function resolveMaterial(plan, extra) {
  * buildP3Material(res, ev) -> { a1, snap }
  * main.js 影評価部が r.lastPlan へ保持する形 (実コードの複写規則) と同じ材料を、
  * goap.js plan() 結果 res と goap_state の評価 ev から組み立てる純粋ヘルパ。
- * a1 は res.actions[0] の {id, pre} 複写 (第一手が無ければ null を明示。
+ * a1 は res.actions[0] の {id, pre, eff} 複写 (第一手が無ければ null を明示。
  * main は v0.4.19 以降この対を局所完成後に r.lastPlan へ公開する)。
  * snap は { factStatus: 深い複写, state: 複写, chest, stationStatus, unknownFacts }。
  * 例外時は丸ごと {a1:null, snap:null}。
@@ -206,7 +206,8 @@ export function buildP3Material(res, ev) {
     const a1raw = Array.isArray(res?.actions) ? res.actions[0] : null;
     const a1 = a1raw
       ? { id: typeof a1raw.id === "string" ? a1raw.id : null,
-          pre: Array.isArray(a1raw.pre) ? a1raw.pre.map(p => ({ ...p })) : [] }
+          pre: Array.isArray(a1raw.pre) ? a1raw.pre.map(p => ({ ...p })) : [],
+          eff: Array.isArray(a1raw.effects) ? a1raw.effects.filter(e => e && typeof e.fact === "string").map(e => ({ ...e })) : [] }
       : null;
     const fs = ev?.meta?.factStatus;
     const snap = {
