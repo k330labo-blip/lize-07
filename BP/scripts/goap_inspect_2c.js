@@ -30,7 +30,9 @@ export function noteTwoCEval(state, rec) {
     const at = (typeof rec.at === "number" && Number.isFinite(rec.at)) ? rec.at : null;
     const keys = Array.isArray(rec.keys) ? rec.keys.filter((k) => typeof k === "string" && k) : [];
     const sup = new Set(Array.isArray(rec.suppressedKeys) ? rec.suppressedKeys : []);
-    const pres = new Set(Array.isArray(rec.presentKeys) ? rec.presentKeys : []);
+    // presentKeys は受理のみ (P6-2C-RETURN-UNREACHABLE-01 是正): present は streak を戻さず加算対象。
+  // 候補化の意味は「need が2回連続で確認された」ことであり、消費可否は takeReturnFor の有無で決まる。
+  const pres = new Set(Array.isArray(rec.presentKeys) ? rec.presentKeys : []); void pres;
     let bucket = state.byBindKey[rec.bindKey];
     if (!bucket) bucket = state.byBindKey[rec.bindKey] = Object.create(null);
     // 連続の切断: 今回 keys に含まれない既存キーは streak を畳む (attempted は保持)
@@ -44,7 +46,6 @@ export function noteTwoCEval(state, rec) {
         if (total >= TWO_C_MAX_KEYS) continue; // fail-closed: 候補化しない
         e = bucket[k] = { streak: 0, lastAt: null, attempted: false };
       }
-      if (pres.has(k)) { e.streak = 0; if (at !== null) e.lastAt = at; out.streaks[k] = 0; continue; }
       if (sup.has(k)) {
         if (at !== null && typeof e.lastAt === "number" && at - e.lastAt > TWO_C_TTL_MS) e.streak = 0;
         out.streaks[k] = e.streak; continue;

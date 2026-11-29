@@ -481,11 +481,15 @@ function pollEquipBreakage(bot, r) {
     for (const s of EQUIP_SLOTS) { const it = c.getEquipment(EquipmentSlot[s]); cur[s] = it ? it.typeId : null; }
   } catch (err) { noteFail(bot, "equipPoll", err); return; }
   const prev = r.equipPrev;
+  if (!prev) { r.equipPrev = cur; return; }
+  if (r.equipChangedAt && now - r.equipChangedAt < 8000) return; // 付け替え直後は判定しない (REACH-A03-03: ガード中は equipPrev を更新せず遷移を消費しない)
+  // ガード解除後の初回比較でのみ立つ切り分け: 主人が UI で外した (unequip/fromOwner) 空転移は破損とみなさない。
+  // 窓 13000 = ガード 8000 + poll スロットル 5000 (解除後初回 poll が必ずこの内側に来る)。代入後は prev=cur になるため自動的に1回限り。
+  const intentionalUnequip = r.equipFromOwner && r.equipChanged === "unequip" && now - r.equipChangedAt < 13000;
   r.equipPrev = cur;
-  if (!prev) return;
-  if (r.equipChangedAt && now - r.equipChangedAt < 8000) return; // 付け替え直後は判定しない
-  if (prev.Mainhand && !cur.Mainhand) { r.weaponBrokeUntil = now + 120000; noteFail(bot, "equip:weapon_lost", new Error(prev.Mainhand)); }
-  for (const s of ["Head", "Chest", "Legs", "Feet"]) if (prev[s] && !cur[s]) { if (!r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot = {}; r.armorBrokeUntilBySlot[s] = now + 120000; r.armorBrokeUntil = Math.max(r.armorBrokeUntil || 0, now + 120000); noteFail(bot, "equip:armor_lost", new Error(prev[s])); }
+  if (intentionalUnequip) return;
+  if (prev.Mainhand && !cur.Mainhand) { r.weaponBrokeUntil = now + 120000; if (r.maintainGiveUpUntilBySlot) r.maintainGiveUpUntilBySlot.Mainhand = 0; if (r.maintainFailBySlot) r.maintainFailBySlot.Mainhand = 0; noteFail(bot, "equip:weapon_lost", new Error(prev.Mainhand)); }
+  for (const s of ["Head", "Chest", "Legs", "Feet"]) if (prev[s] && !cur[s]) { if (!r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot = {}; r.armorBrokeUntilBySlot[s] = now + 120000; if (r.maintainGiveUpUntilBySlot) r.maintainGiveUpUntilBySlot[s] = 0; if (r.maintainFailBySlot) r.maintainFailBySlot[s] = 0; r.armorBrokeUntil = Math.max(r.armorBrokeUntil || 0, now + 120000); noteFail(bot, "equip:armor_lost", new Error(prev[s])); }
 }
 function equipCoreOf(bot, r) {
   if (r.equipCore) return r.equipCore;
@@ -989,7 +993,7 @@ function buildContext(bot, owner) {
     const hasSpareFor = (slot, curId) => invIds.some((tid) => tid !== curId && slotOfId(tid) === slot);
     if (eqCore && (c.x.weaponBroke || (typeof c.x.weaponDurabilityPct === "number" && c.x.weaponDurabilityPct < 0.15))) {
       let curId = null; try { curId = eqCore.getEquipped("Mainhand")?.typeId || null; } catch {}
-      if (hasSpareFor("Mainhand", curId)) c.x.equipSpareSlots.push("Mainhand");
+      if (hasSpareFor("Mainhand", curId) && !(Date.now() < (r.maintainGiveUpUntilBySlot?.Mainhand || 0))) c.x.equipSpareSlots.push("Mainhand");
     }
     if (eqCore && (c.x.armorBroke || c.x.armorDurabilityBySlot)) {
       for (const slot of ["Head", "Chest", "Legs", "Feet"]) {
@@ -1000,7 +1004,7 @@ function buildContext(bot, owner) {
         if (!brokeSlot && !crisisSlot) continue;
         let cur = null; try { cur = eqCore.getEquipped(slot); } catch {}
         const supply = (brokeSlot && !cur) || (crisisSlot && !!cur);
-        if (supply && hasSpareFor(slot, null)) c.x.equipSpareSlots.push(slot);
+        if (supply && hasSpareFor(slot, null) && !(Date.now() < (r.maintainGiveUpUntilBySlot?.[slot] || 0))) c.x.equipSpareSlots.push(slot);
       }
     }
   } catch { c.x.equipSpareSlots = []; }
@@ -1610,7 +1614,7 @@ function tickAutonomy(bot, owner, ctx, effMove) {
     case "return_home": { const h = homeOf(bot); const ep = homeEntryPoint(bot, h); if (ep) r.target = ep; else { try { r.target = behindOf(owner, 2); } catch {} } break; }
     case "maintain_equip": {
       // P6-01a (cyc2597): 所持予備への持替えだけを行う。新規クラフト/調達は bootstrap・長期タスク計画の仕事。
-      let swappedAny = false, attempted = false;
+      let swappedAny = false, attempted = false, failedAny = false;
       try {
         const core = equipCoreOf(bot, r);
         const slots = Array.isArray(ctx.x?.equipSpareSlots) && ctx.x.equipSpareSlots.length ? ctx.x.equipSpareSlots : ["Mainhand", "Head", "Chest", "Legs", "Feet"];
@@ -1629,11 +1633,22 @@ function tickAutonomy(bot, owner, ctx, effMove) {
             attempted = true;
             let okSwap = false;
             try { const sr = core.setEquip(slot, { typeId: cand, amount: 1 }); okSwap = !!sr?.ok; if (okSwap) { try { core.refresh(); } catch {} try { okSwap = core.getEquipped(slot)?.typeId === cand; } catch { okSwap = false; } } } catch { okSwap = false; }
-            if (okSwap) { swappedAny = true; if (slot === "Mainhand") r.weaponBrokeUntil = 0; else { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = 0; r.armorBrokeUntil = r.armorBrokeUntilBySlot ? Math.max(0, ...["Head", "Chest", "Legs", "Feet"].map((s) => r.armorBrokeUntilBySlot[s] || 0)) : 0; } } else if (slot !== "Mainhand" && !curId) { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = Date.now() + 120000; r.armorBrokeUntil = Math.max(r.armorBrokeUntil || 0, Date.now() + 120000); } // INT-1 (cyc2600): 成功部位だけ解除し、失敗部位の窓は試行時刻から張り直す (P-5)
+            if (okSwap) { swappedAny = true; if (r.maintainFailBySlot) r.maintainFailBySlot[slot] = 0; if (r.maintainGiveUpUntilBySlot) r.maintainGiveUpUntilBySlot[slot] = 0; if (slot === "Mainhand") r.weaponBrokeUntil = 0; else { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = 0; r.armorBrokeUntil = r.armorBrokeUntilBySlot ? Math.max(0, ...["Head", "Chest", "Legs", "Feet"].map((s) => r.armorBrokeUntilBySlot[s] || 0)) : 0; } } else { // REACH-A03-02: 失敗は武器/防具・破損/危機を問わず部位別に数え、上限で見切る (記録に残す)
+  failedAny = true;
+  if (!r.maintainFailBySlot) r.maintainFailBySlot = {};
+  if (!r.maintainGiveUpUntilBySlot) r.maintainGiveUpUntilBySlot = {};
+  const fails = (r.maintainFailBySlot[slot] || 0) + 1; r.maintainFailBySlot[slot] = fails;
+  if (fails >= 4) { // D-1: 上限4回 (現行の武器破損の実績 120秒/30秒 と一致)
+    r.maintainGiveUpUntilBySlot[slot] = Date.now() + 3600000; // D-2: 見切り 3600秒
+    try { noteFail(bot, "planner:maintain_equip_giveup", new Error(slot)); } catch {}
+    if (slot === "Mainhand") r.weaponBrokeUntil = 0;
+    else if (!curId) { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = 0; r.armorBrokeUntil = r.armorBrokeUntilBySlot ? Math.max(0, ...["Head", "Chest", "Legs", "Feet"].map((s) => r.armorBrokeUntilBySlot[s] || 0)) : 0; }
+  } else if (slot !== "Mainhand" && !curId) { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = Date.now() + 120000; r.armorBrokeUntil = Math.max(r.armorBrokeUntil || 0, Date.now() + 120000); }
+} // INT-1 (cyc2600): 成功部位だけ解除し、失敗部位の窓は試行時刻から張り直す (P-5)
           }
         }
       } catch {}
-      if (!swappedAny) {
+      if (!swappedAny || failedAny) {
         try { r.maintainEquipRetryUntil = Date.now() + 30000; if (attempted) noteFail(bot, "planner:maintain_equip_failed", new Error("spare swap failed")); } catch {}
       }
       break; }

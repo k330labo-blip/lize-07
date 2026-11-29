@@ -27,13 +27,14 @@ export function noteInspectResult(state, rec) {
     if (!isObj(state) || !isObj(state.byKey) || !isObj(rec)) return { recorded: false, why: "bad_args" };
     if (typeof rec.key !== "string" || !rec.key) return { recorded: false, why: "bad_key" };
     if (rec.resultState !== "present") return { recorded: false, why: "no_new_fact" }; // F1-b
-    state.byKey[rec.key] = {
+    const prevEntry = state.byKey[rec.key];
+  state.byKey[rec.key] = {
       resultState: "present",
       source: typeof rec.source === "string" ? rec.source : null,
       confidence: (typeof rec.confidence === "number" && Number.isFinite(rec.confidence)) ? rec.confidence : 0,
       at: (typeof rec.at === "number" && Number.isFinite(rec.at)) ? rec.at : null,
       planAt: (typeof rec.planAt === "number" && Number.isFinite(rec.planAt)) ? rec.planAt : null,
-      consumed: false,
+      consumed: !!(prevEntry && prevEntry.consumed), // F1-d: 再記録で消費済みを巻き戻さない (P6-2C-RETURN-UNREACHABLE-01)
     };
     return { recorded: true };
   } catch { return { recorded: false, why: "bad_args" }; }
