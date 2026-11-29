@@ -1701,7 +1701,7 @@ function moveDirect(bot, r) {
   const ny = Math.max(Math.min(ngy, p.y + 1.25), p.y - 2.5);
   // v0.4.66/69: 足元が固ければ上面へ持ち上げ、それでも体・目が入らないなら動かない (岩の中へのテレポート＝窒息を防ぐ)
   let liftedY = ny; try { const lf = liftFeet(bot.dimension, { x: nx, y: ny, z: nz }); if (!lf || lf.y > p.y + 1.25) { r.stuckSec += 0.1; r.lastPos = { ...p }; return; } liftedY = lf.y; } catch {}
-  try { if (hd > 0.5) bot.teleport({ x: nx, y: liftedY, z: nz }, { rotation: { x: 0, y: yawToward(dx, dz) } }); else bot.teleport({ x: nx, y: liftedY, z: nz }); } catch {} // heading H1: fly/nav 経路と同様に進行方向を向く
+  try { if (hd > 0.5) { bot.teleport({ x: nx, y: liftedY, z: nz }); r.moveYaw = yawToward(dx, dz); r.moveAt = Date.now(); } else bot.teleport({ x: nx, y: liftedY, z: nz }); } catch {} // ROT-SINGLE-WRITER-01 (v0.5.268): 回転は視線層 (applyGaze) が単独で書く。移動側は希望ヨー (moveYaw) を記録するだけ (teleport の rotation と setRotation が 2tick 周期で競合し体が小刻みに揺れる実機症状の是正)
   // ハマり検出
   if (r.lastPos && Math.hypot(p.x - r.lastPos.x, p.z - r.lastPos.z) < 0.05 && mainStuckCounts((typeof t.y === "number" ? Math.hypot(p.x - t.x, p.y - t.y, p.z - t.z) : hd), r.moveAct, r.navPartial)) r.stuckSec += 0.1; else r.stuckSec = 0; // queue0-A bug1 (cycle1728): 3D distance / NAV-RADIUS-BRAINACT-01 R4 (cyc2499): direct 降格後も partial が立っている間は ≦1.4 静止を数える
   r.lastPos = { ...p };
@@ -1958,7 +1958,7 @@ system.runInterval(() => {
     if (FLY_ENABLE && !WALK_DEFAULT) { try { fres = flyTick(flyOf(bot, r), pos0, 0.1, { ownerPos: r.ownerPosCache || null }); } catch (err) { try { recordMoveExp(r, { ok: false, reason: "API_ERROR" }, "fly"); } catch {} noteFail(bot, "flyTick", err, { expDone: true }); } } // 6-ML U4: 例外は MOVE 失敗として commit 済みのため fail軸 EXP は二重記録回避
     if (fres) { const fr = fres.reason || ""; if (fr && fr !== r.lastFlyReason) r.flyReasonCount = (r.flyReasonCount || 0) + 1; if (fr) r.lastFlyReason = fr; if (fres.arrived) { r.flyArrivedAt = Date.now(); try { recordMoveExp(r, { ok: true }, "fly"); } catch {} } } // Phase2: fly理由の回収（追加のみ・挙動不変） // 6-ML U4: 到着は MOVE 成功として記録
     if (fres && fres.mode === "fly") {
-      if (fres.move) { try { bot.teleport(fres.move, { rotation: { x: 0, y: fres.move.yaw } }); } catch {} }
+      if (fres.move) { try { bot.teleport(fres.move); r.moveYaw = fres.move.yaw; r.moveAt = Date.now(); } catch {} } // ROT-SINGLE-WRITER-01 (v0.5.268): 回転は視線層が単独で書く
       else { try { clearPathAhead(bot, r, ["dest_blocked", "flight_blocked", "no_progress"].includes(fres.reason) || r.stuckSec >= 1); } catch {} } if (fres.move && r.stuckSec >= 1) { try { clearPathAhead(bot, r, true); } catch {} } // queue0-A bug1 (cycle1728): hover move issued but stuck -> still try digging rescue // v0.4.68: 塞がれて動けない時は掘って進む
       const t = r.target; const td = Math.hypot(t.x - pos0.x, t.y - pos0.y, t.z - pos0.z);
       if (r.lastPos && Math.hypot(pos0.x - r.lastPos.x, pos0.y - r.lastPos.y, pos0.z - r.lastPos.z) < 0.05 && mainStuckCounts(td, r.moveAct, false)) r.stuckSec += 0.1; else r.stuckSec = 0; // NAV-NEAR-BAND-01 (cyc2490) / NAV-RADIUS-BRAINACT-01 R4 (cyc2499): partial は nav 概念のため fly では false 固定 = 従来と完全同値。式の統一のみ
@@ -1979,7 +1979,7 @@ system.runInterval(() => {
     if (res && res.mode === "path" && res.move) {
       const p0 = bot.location;
       const lifted = liftFeet(bot.dimension, { x: res.move.x, y: res.move.y, z: res.move.z }); // v0.4.69: 段差で下半身が埋まらない
-      if (lifted) { try { bot.teleport(lifted, { rotation: { x: 0, y: res.move.yaw } }); } catch {} } else { try { navClearGoal(navOf(bot, r)); } catch {} } // 体が入らないなら動かず経路を引き直す
+      if (lifted) { try { bot.teleport(lifted); r.moveYaw = res.move.yaw; r.moveAt = Date.now(); } catch {} } else { try { navClearGoal(navOf(bot, r)); } catch {} } // 体が入らないなら動かず経路を引き直す // ROT-SINGLE-WRITER-01 (v0.5.268): 回転は視線層が単独で書く
       const t = r.target; const hd = Math.hypot(t.x - p0.x, t.z - p0.z);
       if (r.lastPos && Math.hypot(p0.x - r.lastPos.x, p0.z - r.lastPos.z) < 0.05 && mainStuckCounts((typeof t.y === "number" ? Math.hypot(p0.x - t.x, p0.y - t.y, p0.z - t.z) : hd), r.moveAct, r.navPartial)) r.stuckSec += 0.1; else r.stuckSec = 0; // queue0-A bug1 (cycle1728): 3D distance / NAV-RADIUS-BRAINACT-01 R4 (cyc2499): partial 時は到達成立距離の外側なら ≦1.4 でも加算 (盲点解消)、非 partial は従来 >1.4 のみ
       r.lastPos = { ...p0 };
@@ -3279,7 +3279,12 @@ function tickBranchMine(bot, owner, r, ctx) {
       if (lk0 != null && lk0 >= tot0) { const h0 = spiralHeading(st0, tot0); r.mineDir = { x: h0[0], z: h0[1] }; r.spiral = null; applyReSteer(); }
     }
   } catch {}
-  if (pos.y > targetY + 2) {
+  // SPIRAL-GUARD-EARLYEXIT-01 (v0.5.268, 実機報告): ガード (pos.y > targetY + 2) だけだと、深度 = 現在y-4 の
+  // 浅い leg では螺旋が残り2段 (k=total-2) の時点で前方掘りへ落ちてしまう。前方掘りは降下手段を持たないため
+  // その場で無進捗となり、ミッション保留→F1見切りで長期タスクが死ぬ (実測: 丸石leg が y=targetY+2 で停止)。
+  // 螺旋が進行中 (同一キーで保持中) の間は、完了 (k>=total) まで螺旋分岐を維持する。
+  const spiralInProgress = !!(r.spiral && r.spiral.key === `${leg.item || ""}@${leg.depth ?? ""}`);
+  if (pos.y > targetY + 2 || spiralInProgress) {
     // 螺旋階段 (要望バッチB, v0.4.90): 縦穴＋飛行一気降下を廃し、2×2螺旋を1段ずつ掘って降りる (歩いて戻れる形状)。
     // 幾何は spiral.js (純粋)、掘削は digAt (skipAccess→gateVia "tunnel" で掘削ゲート＋self_support免除)、
     // 移動は tunnelGateDest 経由で、段列を tunnelPath へ積むため帰路は exitTunnelIfNeeded がそのまま使える。
@@ -4821,6 +4826,12 @@ function noteHomesightTick(bot, r, c) {
     if (out?.fired) r.lastHomesight = { at: Date.now(), dist: c?.home?.dist ?? null };
   } catch {}
 }
+// ROT-SINGLE-WRITER-01 (v0.5.268, 実機報告「動くときに体が小刻みに揺れる」): 回転の書き手は視線層だけに
+// 統一する。移動層 (2tick) は teleport の rotation をやめて r.moveYaw へ希望ヨーを記録するだけにし、
+// 視線層 (2tick 再適用) が移動中は体を進行方向へ滑らかに向ける。従来は teleport の rotation (進行方向・
+// ピッチ0) と setRotation (視線方向) が同周期で交互に書かれ、ヨー/ピッチが 10Hz で反転して体が震えた。
+function clampYawStep(cur, target, maxStep) { let d = ((target - cur + 540) % 360) - 180; if (d > maxStep) d = maxStep; else if (d < -maxStep) d = -maxStep; return cur + d; }
+function applyMoveFacing(bot, r) { try { if (!Number.isFinite(r?.moveYaw) || Date.now() - (r.moveAt || 0) >= 300) return; const cur = bot.getRotation(); bot.setRotation({ x: cur?.x || 0, y: clampYawStep(cur?.y || 0, r.moveYaw, 30) }); } catch {} } // ピッチは現在のものを保持 (0 へ急に戻さない)
 function applyGaze(bot, owner, ctx, scan) {
   try { const bv = typeof bot.isValid === "function" ? bot.isValid() : bot.isValid; if (bot.isValid !== undefined && !bv) return; if (owner) { const ov = typeof owner.isValid === "function" ? owner.isValid() : owner.isValid; if (owner.isValid !== undefined && !ov) return; } } catch { return; }
   // POLISH-ANIM-OWNERRETURN-01 (cycle1923): 主人の距離遷移だけを発火源にする feeder (表示層のみ・実機確認待ち)
@@ -4851,8 +4862,8 @@ function applyGaze(bot, owner, ctx, scan) {
     if (out?.fired) r0.lastEatGlance = { at: Date.now(), kind: out.kind, item: src?.item || null }; } catch {}
   try { const r0 = rt(bot); if (!r0.lookSweepState) { r0.lookSweepState = createLookSweepState(); r0.lookSweepState.lastFoundAt = r0.mTargetSince || Date.now(); } const st = r0.lookSweepState; if (r0.mission && Number.isFinite(r0.mTargetSince)) st.lastFoundAt = Math.max(st.lastFoundAt || 0, r0.mTargetSince); const suppressed = ((ctx?.danger?.safetyCount ?? 0) > 0) || r0.selfFalling === true; if (!st.active && !suppressed && sweepDue(st, Date.now())) { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(st, Date.now(), by); } if (st.active && !suppressed) { const adv = advanceLookSweep(st, st.baseYawDeg, Date.now()); if (adv.dirs.length) r0.lookSweepNow = adv.dirs; } } catch {} // FOV第2単位 feeder (cyc2492): 発動は進捗監視 mTargetSince と共有 (専用タイマーなし)、前進は核の100msガードで一巡1.2秒
   let gz = null; try { gz = decideGaze(ctx); } catch {}
-  if (!gz) return;
   const r = rt(bot);
+  if (!gz) { applyMoveFacing(bot, r); return; } // ROT-SINGLE-WRITER-01: 視線の意見が無い間も移動中は進行方向を向く
   let look = null;
   if (gz.gaze === "danger" || gz.gaze === "danger_then_owner") look = scan?.nearestVisibleHostile?.location || ctx?.danger?.cueLoc || owner.location; // 0-O2: 見ていない敵は見ない。被弾時はスナップショット方向を振り向く
   else if (gz.gaze === "home") { const h = homeOf(bot); look = h ? { x: h.x, y: h.y, z: h.z } : owner.location; }
@@ -4944,6 +4955,7 @@ function applyGaze(bot, owner, ctx, scan) {
     if (rot && r.wakegreetState) { try { const wg2 = sampleWakegreet(r.wakegreetState, Date.now()); if (wg2.active) { let yawPull = 0; try { if (owner) { const gr = gazeRotation(bot.location, { x: owner.location.x, y: owner.location.y + 1.4, z: owner.location.z }); yawPull = wakegreetYawPullDeg(rot.y, gr?.y); } } catch {} rot = { ...rot, y: rot.y + yawPull, x: rot.x + wg2.pitchDeg }; } } catch {} } // POLISH-ANIM-WAKEGREET-01 (cyc1939): 重畳の最下位 (表示層のみ・実機確認待ち。体は回さない)
     if (rot && r.shiverState) { try { const nowS = Date.now(); if (isShiverActive(r.shiverState.startedAtMs, nowS)) rot = { ...rot, y: applyShiverYaw(rot.y, nowS - r.shiverState.startedAtMs) }; } catch {} } // POLISH-ANIM-SHIVER-01 (cyc2355): ヨー重畳の最下位 (表示層のみ・実機確認待ち)
     if (rot && r.lastEatGlance) { try { rot = { ...rot, x: applyEatGlancePitch(rot.x, Date.now() - r.lastEatGlance.at, r.lastEatGlance.kind) }; } catch {} } // POLISH-ANIM-EATGLANCE-01: 重畳の最下位 (表示層のみ・実機確認待ち)
+    if (rot && Number.isFinite(r.moveYaw) && Date.now() - (r.moveAt || 0) < 300) { let curY = 0; try { curY = bot.getRotation()?.y || 0; } catch {} rot = { x: Math.max(-25, Math.min(25, rot.x)), y: clampYawStep(curY, r.moveYaw, 30) }; } // ROT-SINGLE-WRITER-01 (v0.5.268): 移動中は体を進行方向へ (ピッチの glance は ±25° まで残す)。この後の見回し上書きは従来どおり優先する
     if (rot && r.lookSweepNow?.length && !(gz.gaze === "danger" || gz.gaze === "danger_then_owner")) { const d = r.lookSweepNow[r.lookSweepNow.length - 1]; if (Number.isFinite(d.yawDeg)) rot = { x: d.pitchDeg, y: d.yawDeg }; r.lookSweepNow = null; } // FOV第2単位 (cyc2492): 見回し中は顔を実際にその方向へ向ける (見た目と観測の一致)。pitchDeg は setRotation x 空間で直接使う
     if (rot) { try { bot.setRotation(rot); } catch {} }
   }
