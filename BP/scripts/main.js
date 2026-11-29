@@ -7,7 +7,7 @@ import * as mcServer from "@minecraft/server";
 const mcGametest = null; // v0.4.71 統合: ベータAPI (server-gametest) は使わない構成。体 (body_sim) は null で無効化され従来移動になる。有効化するには import と manifest 依存の追加が必要 (引き継ぎ資料参照)
 import { createBodyManager } from "./body_sim.js"; // v0.4.58: カスタムコマンド系の列挙型は存在しない環境で import 自体が落ちないよう名前空間経由で参照する
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
-import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFood, isJunk, isWeaponish, RANGED_IDS, BOSS_IDS, ACT_LINE_CATEGORY, ACT_LABEL, FLY_ENABLE, WALK_DEFAULT, DELIVER_RANGE, LT_DELIVER_FAIL_LIMIT, LT_DELIVER_TIMEOUT_MS, BUILD_NO_PROGRESS_TIMEOUT_MS, VERSION, LIZE_DEBUG, GOAP_ADOPT_S1B, BODY_SIM_ENABLE } from "./config.js";
+import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFood, isJunk, isWeaponish, RANGED_IDS, BOSS_IDS, ACT_LINE_CATEGORY, ACT_LABEL, FLY_ENABLE, WALK_DEFAULT, DELIVER_RANGE, LT_DELIVER_FAIL_LIMIT, LT_DELIVER_TIMEOUT_MS, BUILD_NO_PROGRESS_TIMEOUT_MS, VERSION, LIZE_DEBUG, GOAP_ADOPT_S1B, BODY_SIM_ENABLE, ACTUATOR_MODE } from "./config.js";
 import { decide, decideGaze } from "./brain.js";
 import { ALL_LINES, CHAT_ALL, CHAT_LORE, LORE_DEEP_MIN_BOND, FOLLOWUPS, RULE_COUNT } from "./brain/all.js";
 import { OF_FOODS, OF_CONTAINERS } from "./brain/compat_orbital.js";
@@ -41,7 +41,7 @@ import { canObserve, gateScanResults, canObserveEntity } from "./observability.j
 import { emptyVisualDanger, noteVisualHostile, noteDangerCue, dangerCueSnapshot, deriveSafetyDanger } from "./danger_xray_math.js"; // 0-O2 DANGER-XRAY-01 (cyc2515): danger visual/cue/safety 分離の純粋核 // 0-P (cyc2483 S0/S1): 観測可能性ゲート (純粋核)。生走査を意味情報へ出す入口をここへ一本化する (X-ray防止)
 import { arriveRadiusFor, mainStuckCounts } from "./nav_radius_math.js"; // NAV-RADIUS-BRAINACT-01 (cyc2499): act→nav到達半径の単一の正 (純粋核) + R4 main stuck 判定
 import { createTorchGuardState, noteTorchFailure, noteTorchSuccess, isTorchCooling } from "./torch_guard_math.js"; // TORCH-SPACING-01/RETRY (cyc2500): 自律松明の失敗冷却 (純粋核)
-import { noteFollowFail } from "./follow_fail_math.js";
+import { noteFollowFail, noteFollowProgress } from "./follow_fail_math.js";
 import { gatherSnapOf, gatherProgressLayers, closureHighWater, l3CapExceeded } from "./gather_progress_math.js"; // GATHER-PROGRESS-BLIND-01 (cyc2593) // FOLLOW-WALK-NOEXIT-01 縮小形 (cyc2501): 純follow未到達の見切り判定 (純粋核)
 import { gazeRotation } from "./gaze_math.js"; // POLISH-ANIM-LOOK-01 (cycle0821): 視線ピッチ連動の純粋計算
 import { applyInspectPitch, isInspectActive, shouldInspect } from "./inspect_math.js"; // POLISH-ANIM-INSPECT-01 (cycle1003): 依頼品入手時の検分 (表示層のみ)
@@ -178,6 +178,7 @@ import { tryTool } from "./chat_tools.js";
 import { tryMath } from "./math_tools.js";
 import { lookupAll, detectLatestTopic, pickHonestyLine } from "./knowledge/index.js";
 import { createNav, navSetGoal, navClearGoal, navTick, classifyTypeId, solidOfTypeId, cellUnknown, yawToward, isSafeTeleportDest } from "./nav.js";
+import { createMoveConverter, convertStep, selectActuator } from "./actuator.js"; // PHASE2-G4: 移動最終段の抽象化 (変換層は純粋核、速度側は未接続)
 import { guardedTeleport } from "./teleport_gate.js";
 import { createFly, flySetGoal, flyClearGoal, flyTick } from "./fly.js";
 import { planLongTask, countOfGroup, legMissionTarget, legLabel, mineDepthFor } from "./longtask.js";
@@ -1820,6 +1821,22 @@ function moveStepTeleport(bot, r, dest, yaw, kind) {
   r.moveStepTp.byKind[kind] = (r.moveStepTp.byKind[kind] || 0) + 1;
   r.moveStepTp.lastAt = Date.now();
   return true;
+}
+// PHASE2-G4: 移動最終段のディスパッチ。既定 (ACTUATOR_MODE="teleport") では
+// moveStepTeleport をそのまま呼び、挙動は従来と同一である。"velocity" 選択時は
+// 変換層で速度指令を作るが、バックエンド未接続 (backend=null) の間は発行せず
+// false を返して記録する (teleport へ silently に戻さない・fail-closed)。
+// 変換結果は当面 r.actuatorLast への記録のみ (shadow。判定には使わない)。
+const actuatorSel = selectActuator(ACTUATOR_MODE);
+function createActuatorState() { return { conv: createMoveConverter({ maxSpeed: 5.6 }) }; }
+function applyMoveStep(bot, r, dest, yaw, kind, meta = {}) {
+  if (actuatorSel.kind !== "velocity") return moveStepTeleport(bot, r, dest, yaw, kind);
+  if (!r.actuator) r.actuator = createActuatorState();
+  const cmd = convertStep(r.actuator.conv, meta.prevPos || null, { pos: dest, wpArrived: !!meta.wpArrived, arrived: !!meta.arrived }, meta.dtSec ?? 0.1);
+  r.actuatorLast = { kind: cmd.kind, speed: cmd.speed, rawSpeed: cmd.rawSpeed, at: Date.now() };
+  if (cmd.kind !== "velocity") return cmd.kind === "snap" || cmd.kind === "arrived"; // スナップ/到着は「指令なし」が正常。移動したとは数えない
+  if (!actuatorSel.backend) { if (!r.actuatorNoBackend) r.actuatorNoBackend = { total: 0, lastAt: 0 }; r.actuatorNoBackend.total += 1; r.actuatorNoBackend.lastAt = Date.now(); return false; }
+  return false; // backend が差し込まれた場合の発行経路は速度接続ドラフト (段2-2) で定義する。ここでは発行しない
 }
 // PHASE2-STEP1B: 救出・復旧系 (C分類) の teleport 発行入口。段1b で 3箇所
 // (watchdog hop / teleportNearOwnerGuarded / selfRescue relocate) を集約。
@@ -5420,7 +5437,8 @@ system.runInterval(() => {
         const ffEligible = ffBusy && (ffIsFollow || (ffIsReturn && ffEntryMatch));
         const ffDist = ffTarget ? Math.hypot(bot.location.x - ffTarget.x, bot.location.y - ffTarget.y, bot.location.z - ffTarget.z) : null;
         const ffTrackId = ffIsReturn ? `return|${p.id}|${bot.dimension.id}|${ffKey}` : `${p.id}|${bot.dimension.id}`;
-        const ff = noteFollowFail(r, { eligible: ffEligible && !!ffTarget, signal: r.stuckSec >= 3 || r.navPartial === true, targetKey: ffKey, dist: ffDist, pos: bot.location, partial: !!r.navPartial, stuckSec: r.stuckSec, trackId: ffTrackId, dim: bot.dimension.id }, Date.now());
+        const ffNoProg = ffEligible && !!ffTarget && typeof ffDist === "number" ? noteFollowProgress(r, ffTrackId, ffDist, Date.now()) : (noteFollowProgress(r, "", null, Date.now()), false);
+        const ff = noteFollowFail(r, { eligible: ffEligible && !!ffTarget, signal: r.stuckSec >= 3 || r.navPartial === true || ffNoProg, targetKey: ffKey, dist: ffDist, pos: bot.location, partial: !!r.navPartial, stuckSec: r.stuckSec, trackId: ffTrackId, dim: bot.dimension.id }, Date.now());
         if (ff.action === "fire" || ff.action === "exit_silent") {
           // FOLLOW-SUPPRESSED-NOEXIT-01: exit_silent は通知済みアンカーでの再未到達。
           // 発話はしない (通知は同一アンカーで1回) が、stay格下げとアンカー設定は毎エピソード行う。

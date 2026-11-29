@@ -134,3 +134,20 @@ function resumeCheck(state, input, now, identity, key, anchorKeyOf, distOk, clea
   foldTrack();
   return { action: "fire", reason: "timeout" };
 }
+
+// FOLLOW-OSC-SIGNAL-DEAD-01: 進捗ベース signal の純粋核。fly.js の bestHd 方式
+// (0.3 以上縮んだらリセット) を壁時計でなく呼び出し側の now へ写したもの。
+// state: { followProgBest, followProgSince, followProgTrackId } (rt の部分集合・未初期化可)
+export const FOLLOW_PROG_MARGIN = 0.3; // これ以上 dist が縮んだら進捗
+export const FOLLOW_PROG_DELAY_MS = 3000; // 無進捗がこの時間続いたら signal
+export const FOLLOW_PROG_MIN_DIST = 1.4; // stuck 加算ゲートと同値。これ以内は数えない
+export function noteFollowProgress(state, trackId, dist, nowMs) {
+  try {
+    if (!state || typeof state !== "object") return false;
+    if (typeof dist !== "number" || !Number.isFinite(dist) || typeof nowMs !== "number" || !Number.isFinite(nowMs)) { state.followProgBest = null; state.followProgTrackId = ""; state.followProgSince = 0; return false; }
+    const id = typeof trackId === "string" ? trackId : "";
+    if (state.followProgTrackId !== id || typeof state.followProgBest !== "number") { state.followProgBest = dist; state.followProgTrackId = id; state.followProgSince = nowMs; return false; }
+    if (dist < state.followProgBest - FOLLOW_PROG_MARGIN) { state.followProgBest = dist; state.followProgSince = nowMs; return false; }
+    return dist > FOLLOW_PROG_MIN_DIST && (nowMs - state.followProgSince >= FOLLOW_PROG_DELAY_MS);
+  } catch { return false; }
+}

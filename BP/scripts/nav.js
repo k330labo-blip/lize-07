@@ -576,6 +576,7 @@ export function navTick(nav, pos, dtSec, opts = {}) {
   nav.blockedSec = 0; nav.blockedRebuilds = 0; // NAV-DYNBLOCK-STAY-NOEXIT-01
   nav.destBlocked = false;
   if (step.pos) out.move = step.pos;
+  out.wpArrived = !!step.wpArrived; // PHASE2-G4: スナップ tick を変換層 (actuator) が除外できるよう露出 (追加のみ)
   // 経路を歩き切ったが到達圏外のケースは、次tick以降の pathEmpty 判定が
   // REPATH_MIN_STEPS の間隔を守って再探索する（仕様 §7 トリガー2・4）。
   out.mode = nav.mode;
