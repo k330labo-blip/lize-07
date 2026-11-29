@@ -83,7 +83,7 @@ import { extractItemData, applyItemData, normalizeSavedInv } from "./inv_item_da
 import { applyRecallcheckPitch, isRecallcheckActive, shouldRecallcheck } from "./recallcheck_math.js"; // POLISH-ANIM-RECALLCHECK-01 (cycle1238)
 import { createLevelupNodState, noteOwnerLevel, applyLevelupNodPitch, isLevelupNodActive } from "./levelupnod_math.js"; // POLISH-ANIM-LEVELUPNOD-01 (cyc2059 pure core / cyc2122 feeder wiring)
 import { createEndgoalState, stepEndgoal, ENDGOAL_MILESTONES, endgoalPhaseTimedOut } from "./endgoal_math.js";
-import { SUSTAIN_DP_KEY, makeSustainState, serializeSustain, restoreSustain, resumePlan, suspendSustain, BRANCH_INTERVAL, BRANCH_LENGTH } from "./sustain_math.js"; // フェーズ4 単位2-a (SUSTAIN-STATE-CONNECT-01): 持続採掘の状態接続 // ENDGOAL W-A (cyc2363): 段階1 shadow feeder (記録と節目ログのみ・実行はしない)
+import { SUSTAIN_DP_KEY, makeSustainState, serializeSustain, restoreSustain, resumePlan, suspendSustain, decideBranchGeom, branchCellFor, dirVecFor, decideFullStorage, containerRecordFor, BRANCH_INTERVAL, BRANCH_LENGTH } from "./sustain_math.js"; // フェーズ4 単位2-a (SUSTAIN-STATE-CONNECT-01): 持続採掘の状態接続 // ENDGOAL W-A (cyc2363): 段階1 shadow feeder (記録と節目ログのみ・実行はしない)
 import { createShiverState, noteShiverSample, applyShiverYaw, isShiverActive } from "./shiver_math.js"; // POLISH-ANIM-SHIVER-01 (cyc2355): 寒冷時の小刻みな震え feeder (表示層のみ・実機確認待ち)
 import { createChestGlanceState } from "./chestglance_math.js"; // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 純粋核先行・記録のみ (feeder 未接続のため発火しない)
 import { createHeedState, noteHeed as noteHeedState, sampleHeed } from "./heed_math.js";
@@ -2254,7 +2254,7 @@ function suspendSustainState(bot, r) {
 }
 function clearSustainState(bot, r) {
   if (!r) return;
-  r.sustain = null; r.sustainPlan = null; r.sustainSuspendedAt = null;
+  r.sustain = null; r.sustainPlan = null; r.sustainSuspendedAt = null; r.sustainGeom = null; r.sustainStorage = null; // 単位2-c2b/2-d: 揮発の幾何状態と保管ステージも破棄する
   persistSustain(bot, r, true);
 }
 function takeSustainResumePlan(r) {
@@ -2313,6 +2313,141 @@ function tickSustainDescent(bot, owner, r, ctx) {
     r.sustainDescent = { key: `${dec.leg.item}@${dec.leg.depth}`, since: r.sustainDescent?.since || Date.now() };
     tickBranchMine(bot, owner, r, ctx);
     return true;
+  } catch { return false; }
+}
+// フェーズ4 単位2-c2b (SUSTAIN-GEOM-DRIVE-01): ブランチ幾何の駆動接続 (形B、DRAFT_CYC2640_A01 §5)。
+// 掘削は複製しない: sustain 用 mineLeg を再合成して tickBranchMine の前方掘り (断面1×2・掘削ゲート・
+// hold 累計・液体処理を含む既存の安全機構) へ委ね、幾何側は mineDir の切替とタイミング制御だけを担う。
+// 進捗の置き場: 主坑道進行・枝内長は揮発の r.sustainGeom で数え、DP へ保存するのは枝完了時の
+// progress.branchIndex のみ (SUSTAIN_FIELDS は増やさない)。例外を投げず、譲るときは false を返す。
+function sustainGeomDirIndex(vec) { for (let i = 0; i < 4; i++) { const d = dirVecFor(i); if (d && d.x === vec.x && d.z === vec.z) return i; } return -1; }
+function tickSustainBranch(bot, owner, r, ctx) {
+  try {
+    const st = r.sustain;
+    if (!st || st.phase !== "at_depth") return false;
+    if (r.sustainStorage || ctx?.inv?.full) { if (tickSustainStorage(bot, owner, r, ctx)) return true; if (r.sustainStorage) return true; } // 単位2-d: 満杯時は幾何より先に保管を処理する。保管中は幾何へ進まない
+    if (r.mission && r.mission.status === "active") return false; // 降下側 decide と同じ譲り条件
+    if (r.longtask) return false;
+    if (r.mineLeg && !r.mineLeg.sustain) return false; // mission 由来 leg は奪わない
+    if (r.spiral) return false; // 螺旋 (降下) が残っている間は幾何へ進まない
+    const pos = bot.location; if (!pos) return false;
+    // 初回手順 (§5-4/§5-6): at_depth 到達後の最初の呼出 (再読込後は sustainGeom が消えているため常にここから)。
+    if (!r.sustainGeom) {
+      const anchor = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+      let dir = Number.isInteger(st.dir) ? dirVecFor(st.dir) : null;
+      if (!dir && r.mineDir && Number.isInteger(r.mineDir.x) && Number.isInteger(r.mineDir.z)
+        && Math.abs(r.mineDir.x) + Math.abs(r.mineDir.z) === 1) dir = { x: r.mineDir.x, z: r.mineDir.z };
+      if (!dir) dir = { x: 1, z: 0 };
+      const idx = sustainGeomDirIndex(dir);
+      if (idx >= 0 && st.dir !== idx) { r.sustain = { ...st, dir: idx }; persistSustain(bot, r, true); }
+      r.sustainGeom = { anchor, dir, mainProg: 0, branchProg: 0, side: 0, mode: "main", lastCell: anchor, branchedAt: null };
+      return false; // 初回は記録のみ。駆動は次 tick から
+    }
+    const g = r.sustainGeom;
+    // タイミング規則 (§5-3): 計数は tick 冒頭の足元セルが「期待する次セル」と一致したときだけ行う。
+    const cur = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+    const cellEq = (c) => !!c && c.x === cur.x && c.y === cur.y && c.z === cur.z;
+    if (g.mode === "main") {
+      if (cellEq(branchCellFor(g.anchor, g.dir, g.mainProg + 1, 0, 0))) g.mainProg++;
+    } else if (g.mode === "branch") {
+      if (cellEq(branchCellFor(g.anchor, g.dir, g.mainProg, g.side, g.branchProg + 1))) g.branchProg++;
+    } else if (g.mode === "return") {
+      if (cellEq(branchCellFor(g.anchor, g.dir, g.mainProg, g.side, g.branchProg - 1))) g.branchProg--;
+      if (g.branchProg === 0) { // 分岐点へ到達: branchIndex を保存して主坑道へ復帰 (§5-5)
+        const bi = (st.progress?.branchIndex || 0) + 1;
+        r.sustain = { ...st, progress: { ...(st.progress || {}), branchIndex: bi } };
+        persistSustain(bot, r, true);
+        g.mode = "main"; g.side = 0; r.mineDir = { ...g.dir };
+        return false;
+      }
+    }
+    g.lastCell = cur;
+    const dec = decideBranchGeom({ phase: "at_depth", mainProg: g.mainProg, branchProg: g.branchProg, branchIndex: st.progress?.branchIndex || 0 });
+    if (dec.action === "return_to_main") g.mode = "return";
+    else if (dec.action === "branch_start" && g.mainProg !== g.branchedAt) { g.mode = "branch"; g.side = dec.side; g.branchedAt = g.mainProg; }
+    else if (dec.action === "main_advance" && g.mode !== "branch") g.mode = "main";
+    const perp = { x: g.dir.z * g.side, z: -g.dir.x * g.side };
+    if (g.mode === "branch") r.mineDir = perp;
+    else if (g.mode === "return") r.mineDir = { x: -perp.x, z: -perp.z };
+    else r.mineDir = { ...g.dir };
+    // leg 再合成 (形B): 降下側 complete は sustain leg を毎 tick 畳むため、無い tick は同形で立て直す。
+    if (!r.mineLeg) r.mineLeg = sustainDescentLeg(st);
+    if (!r.mineLeg) { r.sustainGeom = null; return false; }
+    tickBranchMine(bot, owner, r, ctx);
+    // leg 畳み (§5-5 後段): 駆動中に tickBranchMine が見切りで leg を畳んだ場合だけ本物の畳みとして保留へ倒す。
+    if (!r.mineLeg) { r.sustainGeom = null; suspendSustainState(bot, r); }
+    return true;
+  } catch { return false; }
+}
+// フェーズ4 単位2-d (SUSTAIN-2D-FULL-01): 満杯時の入庫/現地チェスト接続。判断は decideFullStorage (純粋核)、
+// 転送は transferFiltered (残量は手元へ戻る=消失なし)、記録は containerRecordFor の pos/dim のみを使い
+// opts は作り替える (kind=実ブロックtypeId, source="sustain": そのまま渡すと world_memory の k が "branch" で汚染される)。
+// 進行は揮発 r.sustainStorage のみ (SUSTAIN_FIELDS は増やさない)。120秒無進展は suspend へ倒し、containers と鉱場状態は保持する。
+// canMakeChest / canGatherChestMaterial は作製・調達の実行接続が別単位のため false 固定 (判断だけ true にしない)。
+function tickSustainStorage(bot, owner, r, ctx) {
+  try {
+    const st = r.sustain;
+    if (!st || st.phase !== "at_depth") { r.sustainStorage = null; return false; }
+    const now = Date.now();
+    let ss = r.sustainStorage;
+    if (!ss) { ss = r.sustainStorage = { stage: "decide", startedAt: now, lastProgressAt: now }; }
+    if (now - (ss.lastProgressAt || ss.startedAt || now) > 120000) { r.sustainStorage = null; suspendSustainState(bot, r); return true; } // 粘らない: 保留へ倒し既存の再開経路で戻る
+    const hasChest = () => (countInv(bot)["minecraft:chest"] || 0) > 0;
+    if (ss.stage === "decide") {
+      const home = homeOf(bot); const entry = homeEntryPoint(bot, home);
+      const dec = decideFullStorage({ homeRegistered: !!home, homeReachable: !!entry, hasChest: hasChest(), canMakeChest: false, canGatherChestMaterial: false });
+      if (dec.action === "deposit_home") { ss.stage = "deposit_home"; ss.lastProgressAt = now; return true; }
+      if (dec.action === "place_chest") { ss.stage = "place_chest"; ss.lastProgressAt = now; return true; }
+      // stop (E1): 保管経路が無い。荷物は手元に残したまま打ち切りを明示して状態を破棄する (再開は新規入口から)
+      clearSustainState(bot, r);
+      try { say(owner, bot, "満杯になりましたが、入庫できる拠点も置けるチェストもありません。ここで止めます。荷物は手元に残してあります", true); } catch {}
+      return true;
+    }
+    if (ss.stage === "deposit_home") {
+      const home = homeOf(bot); const entry = homeEntryPoint(bot, home);
+      if (!entry) { ss.stage = hasChest() ? "place_chest" : "decide"; ss.lastProgressAt = now; return true; }
+      try { if (r.depositGuard && isDepositCooling(r.depositGuard, now)) return true; } catch {} // 冷却中は attempt せず待つ (超時は冒頭で suspend)
+      r.target = entry;
+      if (dist(bot.location, entry) <= DELIVER_RANGE) {
+        r.justDeposited = false;
+        execArrive(bot, owner, { act: "deposit" }, ctx, null);
+        if (r.justDeposited) { r.sustainStorage = null; return true; } // 入庫完了。次 tick から幾何へ戻る (満杯が解けていなければ decide から入り直す)
+        ss.stage = hasChest() ? "place_chest" : "suspend"; ss.lastProgressAt = now; return true; // 拠点側で入らなかった: 現地チェストへ、無ければ保留
+      }
+      return true;
+    }
+    if (ss.stage === "place_chest") {
+      const dim = bot.dimension; const pos = bot.location; if (!dim || !pos) return true;
+      const fy = Math.floor(pos.y);
+      let cell = null, block = null;
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const c = { x: Math.floor(pos.x) + dx, y: fy, z: Math.floor(pos.z) + dz };
+        let b = null; try { b = dim.getBlock(c); } catch {}
+        if (!b || b.typeId !== "minecraft:air") continue;
+        if (!solidAt(dim, { x: c.x, y: c.y - 1, z: c.z })) continue; // 下が固体でない所には置かない。掘って作らない
+        cell = c; block = b; break;
+      }
+      if (!cell) { r.sustainStorage = null; suspendSustainState(bot, r); return true; }
+      if (!takeFromInv(bot, "minecraft:chest", 1)) { r.sustainStorage = null; suspendSustainState(bot, r); return true; }
+      let placed = false;
+      try { block.setType("minecraft:chest"); placed = true; } catch {}
+      let vb = null; try { vb = dim.getBlock(cell); } catch {}
+      const cont = vb && isContainerBlock(vb.typeId) ? (() => { try { return vb.getComponent("minecraft:inventory")?.container; } catch { return null; } })() : null;
+      if (!placed || !cont) { // 検証を通らなければ記録も転送もしない。消費したチェストは戻す (満杯時は足元へ落とし消失させない)
+        try { const bc = invOf(bot); let rest = 1; if (bc) rest = addTo(bc, "minecraft:chest", 1); if (rest > 0) bot.dimension.spawnItem(new ItemStack("minecraft:chest", rest), bot.location); } catch {}
+        r.sustainStorage = null; suspendSustainState(bot, r); return true;
+      }
+      // 記録と containers 保存は転送より先 (転送後に落ちても行き先が残る)。アダプタ: opts は作り替える
+      const rec = containerRecordFor(st, { x: cell.x, y: cell.y, z: cell.z, dim: dim.id });
+      if (rec) { try { const wm = wmemOf(bot); if (wm?.recordContainer) wm.recordContainer(rec.pos, rec.dim, { kind: vb.typeId, source: "sustain", confidence: 1 }); } catch {} }
+      r.sustain = { ...st, containers: [...(st.containers || []), { x: cell.x, y: cell.y, z: cell.z, dim: dim.id }] };
+      persistSustain(bot, r, true);
+      const res = transferFiltered(bot, cont, null);
+      if (res && res.moved > 0) { r.sustainStorage = null; return true; } // 保管できた。満杯が残れば次 tick に decide から再判定する
+      r.sustainStorage = null; suspendSustainState(bot, r); return true; // 記録済みチェストは containers に残し保留へ (消失・投棄なし)
+    }
+    // stage === "suspend" 等の終端指定
+    r.sustainStorage = null; suspendSustainState(bot, r); return true;
   } catch { return false; }
 }
 // ENDGOAL W-A F5: 節目ログの単一出口。発出済み集合 (永続化) で二重発出を防ぐ。
@@ -2645,7 +2780,7 @@ function requestSurvey(dimId, rx, rz, prio = 1) {
   let sv = surveys.get(key);
   if (!sv) { sv = { dim: dimId, rx, rz, at: Date.now(), doneMask: 0, obsMask: 0, doneAt: null, fails: 0, hits: {}, wantAt: Date.now() }; surveys.set(key, sv); }
   else if (!surveyFresh(sv) && !surveyDone(sv)) { // SURVEY-PARTIAL-UNLOADED-RESET 是正 (cycle0252 案A): 部分進捗 (doneMask!=0) かヒットがある区画は鮮度切れで消さず at だけ打ち直す (調べた事実は鮮度と分離)。hits/seen は対で保持し units も保持する。陳腐ヒットの誤誘導は lookupSurvey の実ブロック再検証で止まる
-    if (sv.doneMask !== 0 || (sv.hits && Object.keys(sv.hits).length > 0)) { sv.at = Date.now(); }
+    if ((sv.obsMask || 0) !== 0 || (sv.lookMask || 0) !== 0 || sv.doneMask !== 0 || (sv.hits && Object.keys(sv.hits).length > 0)) { sv.at = Date.now(); } // SURVEY-PARTIAL-RESET-DONEMASK-DEAD-01 (cyc2644): doneMask は完了時 0xffff か 0 しか取らず部分進捗は obsMask/lookMask 側にあるため、観測済み事実も保持条件に含める
     else { sv.doneMask = 0; sv.obsMask = 0; sv.doneAt = null; sv.fails = 0; sv.hits = {}; sv.seen = {}; sv.nextIdx = 0; sv.lookMask = 0; sv.at = Date.now(); } // survey 案R (cycle2036): seen も hits と対で初期化 / 0-O1 (cyc2510): 観測被覆も対で初期化
   }
   // ラッチ済み sv は失効しても作り直さない: doneMask/doneAt/hits は保持し、wantAt/prio のみ更新する。
@@ -4675,7 +4810,7 @@ function tickMission(bot, owner, ctx, scan) {
             const prev = [...(r.lastPlanInspect.needs || [])].sort((a, b) => (a?.scope === "source" ? 0 : 1) - (b?.scope === "source" ? 0 : 1));
             for (const pn of prev) {
               const k = keyOf2cNeed(pn); if (!k || !bk || !isTwoCCandidate(r.inspect2c, bk, k)) continue;
-              if (pn.scope === "source") break; // GOAP-2C-STATE-01 case C stage 1: source is applied/consumed at build time; do not consume it in same-round derive, and keep the one-per-evaluation stop semantics
+              if (pn.scope === "source") continue; // GOAP-2C-DERIVE-SOURCE-BREAK-STARVE-01 (cyc2644): source is applied/consumed at build time, so never consume it in derive; but skipping it must not starve later scopes, so continue to the next need instead of breaking. The one-per-evaluation stop still applies after the first successful non-source application (the break below).
               const used = takeReturnFor(r.inspectReturn, k, r.lastPlan?.at ?? null);
               if (!used) continue;
               r.lastInspectReturnUsed = used;
@@ -5411,7 +5546,7 @@ function applyGaze(bot, owner, ctx, scan) {
     if (rot && r.shiverState) { try { const nowS = Date.now(); if (isShiverActive(r.shiverState.startedAtMs, nowS)) rot = { ...rot, y: applyShiverYaw(rot.y, nowS - r.shiverState.startedAtMs) }; } catch {} } // POLISH-ANIM-SHIVER-01 (cyc2355): ヨー重畳の最下位 (表示層のみ・実機確認待ち)
     if (rot && r.lastEatGlance) { try { rot = { ...rot, x: applyEatGlancePitch(rot.x, Date.now() - r.lastEatGlance.at, r.lastEatGlance.kind) }; } catch {} } // POLISH-ANIM-EATGLANCE-01: 重畳の最下位 (表示層のみ・実機確認待ち)
     if (rot && Number.isFinite(r.moveYaw) && Date.now() - (r.moveAt || 0) < 300) { let curY = 0; try { curY = bot.getRotation()?.y || 0; } catch {} rot = { x: Math.max(-25, Math.min(25, rot.x)), y: clampYawStep(curY, r.moveYaw, 30) }; } // ROT-SINGLE-WRITER-01 (v0.5.268): 移動中は体を進行方向へ (ピッチの glance は ±25° まで残す)。この後の見回し上書きは従来どおり優先する
-    if (rot && r.lookSweepNow?.length && !(gz.gaze === "danger" || gz.gaze === "danger_then_owner")) { const d = r.lookSweepNow[r.lookSweepNow.length - 1]; if (Number.isFinite(d.yawDeg)) rot = { x: d.pitchDeg, y: d.yawDeg }; r.lookSweepNow = null; } // FOV第2単位 (cyc2492): 見回し中は顔を実際にその方向へ向ける (見た目と観測の一致)。pitchDeg は setRotation x 空間で直接使う
+    if (rot && r.lookSweepNow?.length && !(gz.gaze === "danger" || gz.gaze === "danger_then_owner")) { const d = r.lookSweepNow.shift(); if (d && Number.isFinite(d.yawDeg)) rot = { x: d.pitchDeg, y: d.yawDeg }; if (!r.lookSweepNow.length) r.lookSweepNow = null; } // FOV第2単位 (cyc2492) + SURVEY-LOOKMASK-SWEEP-HALFSTEP-STARVE-01 是正 (cyc2644): 返された方向は先頭から1件ずつ全て実際に向く (末尾だけ適用すると各ペア先頭方向が一度も向かれず lookMask が半分で固定する)。pitchDeg は setRotation x 空間で直接使う
     if (rot) { try { bot.setRotation(rot); } catch {} }
   }
   if (gz.say && !r.gazeReplayCall && Math.random() < 0.4) sayAmbient(owner, bot, gz.say); // 0-E1: 視線再適用 (2tick) では環境発話を繰り返さない
@@ -5512,6 +5647,7 @@ system.runInterval(() => {
     let liqEsc = false; try { liqEsc = tickLiquidEscape(bot, p, r); } catch {} // LIQUID-STAND-ESCAPE-01
     if (!liqEsc && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
     if (!liqEsc && !consumed && tickSustainDescent(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-b: 持続採掘の降下駆動 (mission/longtask 稼働中は decide 側で譲るため、ここでは consumed のみを見る)
+    if (!liqEsc && !consumed && r.sustain?.phase === "at_depth" && tickSustainBranch(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-c2b: ブランチ幾何の駆動接続 (形B)。降下が手を離した at_depth でのみ幾何駆動へ渡す
     if (!consumed && r.buildPlan && r.buildPlan.stage === "gather" && tickGatherNoProgress(bot, p, r)) consumed = true; // GATHER-NOEXIT: suspended でも評価されるよう active ゲートの外・前
     if (r.mission && r.mission.status === "active") {
       const hm = r.mission.order.constraints.hostiles;
@@ -6465,7 +6601,7 @@ function handleChatMessage(p, rawIn) {
     if (onlySustain) {
       // 単位2-c1: sustain 単独の中止は状態を破棄せず suspended へ倒す (E5。鉱場は保持し、再開指示で resume_check から戻れる)。sustain 由来の leg と駆動フラグだけを畳む
       if (r.mineLeg && r.mineLeg.sustain) r.mineLeg = null;
-      r.sustainDescent = null; r.spiral = null;
+      r.sustainDescent = null; r.spiral = null; r.sustainGeom = null; r.sustainStorage = null; // 単位2-c2b/2-d: 揮発状態も畳む (鉱場状態は保存形で保持)
       suspendSustainState(bot, r);
       system.run(() => { say(p, bot, "分かりました。ブランチマイニングは止めました。鉱場の状態は残してあります", true); try { conv.hear(raw, "sustain_cancel"); } catch {} });
     } else if (onlyPending) {
@@ -6526,7 +6662,7 @@ function handleChatMessage(p, rawIn) {
       system.run(() => { say(p, bot, "ブランチマイニングは、まだできません。開始位置と次元を確認できませんでした。個別の鉱石なら、個数を言えば集めます", true); try { conv.hear(raw, "branch_mining_unsupported"); } catch {} });
       return;
     }
-    system.run(() => { say(p, bot, `ブランチマイニングを開始します。まず目標深度（${SUSTAIN_BRANCH_DEFAULT_DEPTH}）まで降ります。枝坑を掘り進める部分と、満杯時の保管はまだです。止める時は「やめて」とどうぞ`, true); try { conv.hear(raw, "branch_mining_start"); } catch {} });
+    system.run(() => { say(p, bot, `ブランチマイニングを開始します。まず目標深度（${SUSTAIN_BRANCH_DEFAULT_DEPTH}）まで降り、枝坑を掘り進めます。満杯になったら保管へ回ります。止める時は「やめて」とどうぞ`, true); try { conv.hear(raw, "branch_mining_start"); } catch {} });
     return;
   }
   if (/(露天掘り)/.test(raw) && /(して|をして|やって|開始|頼む|お願い)/.test(raw) && !/(教えて|方法|どう|？|\?)/.test(raw) && !/(しないで|しない|するな)/.test(raw)) {
