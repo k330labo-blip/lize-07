@@ -986,6 +986,7 @@ function buildContext(bot, owner) {
   // P6-01a (cyc2597): 破損/危機域スロットに対する所持予備の有無をスロット名配列で供給 (planner の viable 用)
   // 予備判定は classifyItem 優先 (slotForItem は武器/道具で null を返すため Mainhand を検出できない)
   c.x.equipSpareSlots = [];
+  c.x.equipFillSlots = [];
   c.x.maintainEquipCooling = Date.now() < (r.maintainEquipRetryUntil || 0);
   try {
     const slotOfId = (tid) => { try { return eqCore?.classifyItem?.(tid)?.slot || eqCore?.slotForItem?.(tid) || null; } catch { return null; } };
@@ -1007,7 +1008,16 @@ function buildContext(bot, owner) {
         if (supply && hasSpareFor(slot, null) && !(Date.now() < (r.maintainGiveUpUntilBySlot?.[slot] || 0))) c.x.equipSpareSlots.push(slot);
       }
     }
-  } catch { c.x.equipSpareSlots = []; }
+    if (eqCore) { // MAINTAIN-LATE-SPARE-01: 破損窓・危機と独立に「空スロット+予備」を供給する
+      for (const slot of ["Mainhand", "Head", "Chest", "Legs", "Feet"]) {
+        if (c.x.equipSpareSlots.includes(slot)) continue;
+        let cur = null; try { cur = eqCore.getEquipped(slot); } catch {}
+        if (cur) continue;
+        if (Date.now() < (r.maintainGiveUpUntilBySlot?.[slot] || 0)) continue; // A03-02 の見切り中は再供給しない
+        if (hasSpareFor(slot, null)) { c.x.equipSpareSlots.push(slot); c.x.equipFillSlots.push(slot); }
+      }
+    }
+  } catch { c.x.equipSpareSlots = []; c.x.equipFillSlots = []; }
   c.x.scanOk = scanOk;
   c.x.invOk = !!invOf(bot);
   // Phase1 Phase A: 観測メタの並行露出（追加のみ・既存フィールドと挙動は不変）。新規の読み手は 999/-1 を直接見ず obs と併せて解釈する
@@ -1569,6 +1579,7 @@ function tickAutonomy(bot, owner, ctx, effMove) {
   // Phase1 Phase D: buildPlannerMem アダプタ（M1〜M3＋knownContainers を一括解消）。getVisited(cx,cz) は単一レコード返しのため visited は recentChunks、危険は dangerNear、コンテナは knownContainers から組み立てる
   try { const wm = wmemOf(bot); if (wm) {
     if (wm.recentChunks) mem.visitedChunks = wm.recentChunks(16, bot.dimension.id).map((v) => `${v.dim === "minecraft:nether" ? "n" : v.dim === "minecraft:the_end" ? "e" : v.dim === "minecraft:overworld" ? "o" : (v.dim ?? "o")}:${v.cx},${v.cz}`); // v0.4.79: recentChunks の dim は完全ID、currentChunk は短縮形 (o/n/e)。形式を揃えないと既踏判定が常時 false になる
+    if (wm.getVisited && ctx?.x?.currentChunk) { try { const _cc = String(ctx.x.currentChunk); const _ci = _cc.indexOf(":"); const [_cx, _cz] = _cc.slice(_ci + 1).split(",").map(Number); if (Number.isFinite(_cx) && Number.isFinite(_cz)) { const _rec = wm.getVisited(_cx, _cz, bot.dimension.id); mem.currentChunkNovel = !!_rec && _rec.n === 1; } } catch {} } // cyc2607 EXPLORE-UNVISITED-BONUS-DEAD-01: recordVisit 先行後の訪問回数 n===1 が「今回の到達が初回」の印 (到達前基準)
     if (wm.dangerNear) mem.dangerSpots = wm.dangerNear(bot.location, bot.dimension.id, 32).map((s) => ({ x: s.x, z: s.z, r: 12, weight: s.weight, kind: s.kind }));
     if (wm.knownContainers) mem.knownContainers = wm.knownContainers(bot.dimension.id);
   } } catch {}

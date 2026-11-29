@@ -48,6 +48,7 @@ export function noteTwoCEval(state, rec) {
       }
       if (sup.has(k)) {
         if (at !== null && typeof e.lastAt === "number" && at - e.lastAt > TWO_C_TTL_MS) e.streak = 0;
+        if (at !== null) e.lastAt = at; // STARVE-01: suppressed でも need の観測時刻は進める (TTL は最終観測基準)
         out.streaks[k] = e.streak; continue;
       }
       if (at !== null && typeof e.lastAt === "number" && at - e.lastAt > TWO_C_TTL_MS) e.streak = 0;

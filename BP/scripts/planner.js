@@ -147,7 +147,7 @@ function uExploreNearby(c, mem) {
   const chunk = per(c, "currentChunk", null);
   const visited = Array.isArray(mem?.visitedChunks) ? mem.visitedChunks : [];
   if (!percKnown(c)) { /* chunk・距離が信頼できない時は未踏/資源ボーナスを付けない */ }
-  else if (chunk != null && !visited.includes(chunk)) u += 0.18; // 未踏のチャンクは知らない場所
+  else if (chunk != null && (typeof mem?.currentChunkNovel === "boolean" ? mem.currentChunkNovel : !visited.includes(chunk))) u += 0.18; // 未踏のチャンクは知らない場所 (cyc2607 EXPLORE-UNVISITED-BONUS-DEAD-01: 実配線では recordVisit 先行で現チャンクが常時 visited 化するため、到達前基準の初回到達印 currentChunkNovel が供給された場合はそちらを正とする)
   else if (visited.length > 0) u += 0.04;
   // 資源が見えないなら探す。ただし知覚v2自体が未提供のときは「見えない」と誤認しない
   const oreSeen = percDist(c, "nearestOreDist"), treeSeen = percDist(c, "nearestTreeDist");
@@ -189,6 +189,8 @@ function uMaintainEquip(c) {
   if (broke) return 0.92;
   const w = num(per(c, "weaponDurabilityPct", 1), 1), a = num(per(c, "armorDurabilityPct", 1), 1);
   if (Math.min(w, a) < 0.15) return 0.78;
+  const fill = per(c, "equipFillSlots", null); // MAINTAIN-LATE-SPARE-01: 窓切れ後の空スロット補充は破損/危機とは独立に拾う
+  if (Array.isArray(fill) && fill.length > 0) return 0.62;
   return 0;
 }
 function maintainEquipViable(c) {
