@@ -33,7 +33,12 @@ export function decideInspectSuppress(state, rec) {
     const distinct = new Map();
     for (const n of rec.needs) { const k = keyOfNeed(n); if (k && !distinct.has(k)) distinct.set(k, n); }
     for (const k of Object.keys(state.byKey)) {
-      if (!distinct.has(k)) { const e = state.byKey[k]; e.streak = 0; e.lastFireAt = null; e.cooldownUntil = null; }
+      if (distinct.has(k)) continue;
+      const e = state.byKey[k];
+      if (at !== null && typeof e.lastSeenAt === "number" && Number.isFinite(e.lastSeenAt)
+          && at - e.lastSeenAt > R7_MAX_COOLDOWN_MS) {
+        e.streak = 0; e.cooldownUntil = null;
+      }
     }
     const allowed = [], suppressed = [];
     for (const [key, need] of distinct) {
@@ -42,16 +47,16 @@ export function decideInspectSuppress(state, rec) {
         if (Object.keys(state.byKey).length >= R7_MAX_KEYS) {
           state.overflowDecisions += 1; state.totalAllowed += 1; allowed.push(need); continue;
         }
-        e = state.byKey[key] = { streak: 0, lastFireAt: null, cooldownUntil: null, scope: need.scope };
+        e = state.byKey[key] = { streak: 0, lastFireAt: null, cooldownUntil: null, lastSeenAt: null, scope: need.scope };
       }
+      if (at !== null) e.lastSeenAt = at;
       if (at !== null && e.streak >= R7_FREE_STREAK && e.lastFireAt !== null && at - e.lastFireAt < cooldownFor(e.streak)) {
         e.cooldownUntil = e.lastFireAt + cooldownFor(e.streak);
         state.totalSuppressed += 1;
         suppressed.push({ key, scope: need.scope, why: "cooldown", streak: e.streak, retryAt: e.cooldownUntil });
         continue;
       }
-      e.streak += 1;
-      if (at !== null) e.lastFireAt = at;
+      if (at !== null) { e.streak += 1; e.lastFireAt = at; }
       e.cooldownUntil = null;
       state.totalAllowed += 1;
       allowed.push(need);

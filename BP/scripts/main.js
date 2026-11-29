@@ -73,7 +73,8 @@ import { createRoutecheckState, noteRoutecheck, sampleRoutecheck } from "./route
 import { createInspectAgg, recordInspectEval, summarizeInspectAgg, formatInspectSummaryLines } from "./goap_inspect_agg.js";
 import { createInspectSuppress, decideInspectSuppress } from "./goap_inspect_suppress.js";
 import { handForNeed, planInspectHand } from "./inspect_hands.js"; // Phase6 段2 C2 (cyc2600): INSPECT 実行手の知識表+判断核 (束縛は runInspectHand・観測専用)
-import { createInspectReturn, noteInspectResult, takeReturnFor, keyOfInspectNeed } from "./goap_inspect_return.js"; // Phase6 段2前提 (cyc2600): inspect結果の計画復帰レコード (記録と消費のみ・factStatus上書きは2c裁定後) // Phase6 P6-04 R-7 (cyc2598): 反復抑制の影判定 (段Aは記録のみ・読み手なし) // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ (挙動不変) / S0-1.5 (cycle0252): 表示読み手
+import { createInspectReturn, noteInspectResult, takeReturnFor, keyOfInspectNeed } from "./goap_inspect_return.js";
+import { createInspect2c, noteTwoCEval, isTwoCCandidate, bindKeyOf, keyOf2cNeed, applyReturnToFactStatus } from "./goap_inspect_2c.js"; // Phase6 段2本体 (cyc2603) // Phase6 段2前提 (cyc2600): inspect結果の計画復帰レコード (記録と消費のみ・factStatus上書きは2c裁定後) // Phase6 P6-04 R-7 (cyc2598): 反復抑制の影判定 (段Aは記録のみ・読み手なし) // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ (挙動不変) / S0-1.5 (cycle0252): 表示読み手
 import { stashWorkProgress, takeStashedLeft, clearStashFor } from "./work_stash_math.js"; // A06-03 (cycle0224): r.work 差替で失われる掘削進捗の退避/復元 (純粋核)
 import { createCombatEndState, noteCombatEnd, sampleCombatEnd } from "./combatend_math.js"; // POLISH-ANIM-COMBATEND-01 (cycle0224): 戦闘終了確定時の息継ぎ (表示層のみ・実機確認待ち)
 import { createYieldState, noteYield, sampleYield } from "./yield_math.js"; // POLISH-ANIM-YIELD-01 (cycle0153): 狭い通路での半歩の譲り (表示層のみ・実機確認待ち) // POLISH-ANIM-ROUTECHECK-01 (cycle0117): 長距離移動中の進路確認 (表示層のみ・実機確認待ち) // POLISH-ANIM-FALLLAND-01 (cycle0057): 落下ポーズ+着地クッション (表示層のみ・実機確認待ち)
@@ -967,6 +968,7 @@ function buildContext(bot, owner) {
       const dur = durabilityPcts(bot);
       if (dur.weapon !== undefined) c.x.weaponDurabilityPct = dur.weapon;
       if (dur.armor !== undefined) c.x.armorDurabilityPct = dur.armor;
+      if (dur.armorBySlot !== undefined) c.x.armorDurabilityBySlot = dur.armorBySlot;
       try { let mh = null; try { mh = eqCore.getEquipped("Mainhand"); } catch {} const heldId = mh?.typeId || null; if (!r.swapSoundState) r.swapSoundState = createSwapSoundState(); const sd = noteHeldItem(r.swapSoundState, { typeId: heldId, nowMs: Date.now(), suppressed: false }); r.swapSoundState = sd.state; if (sd.decision && sd.decision.fire) r.lastSwapSound = { at: Date.now(), from: sd.decision.fromTypeId, to: sd.decision.toTypeId, kind: sd.decision.reason, volume: sd.decision.volume, pitch: sd.decision.pitch }; } catch {} // POLISH-FX-SWAP-01 (cycle2311): 持ち替えの辺を記録のみ (音 ID 未照合のため実音なし・表示層のみ)
     } catch {}
   }
@@ -989,12 +991,16 @@ function buildContext(bot, owner) {
       let curId = null; try { curId = eqCore.getEquipped("Mainhand")?.typeId || null; } catch {}
       if (hasSpareFor("Mainhand", curId)) c.x.equipSpareSlots.push("Mainhand");
     }
-    if (eqCore && c.x.armorBroke) {
+    if (eqCore && (c.x.armorBroke || c.x.armorDurabilityBySlot)) {
       for (const slot of ["Head", "Chest", "Legs", "Feet"]) {
         const slotUntil = r.armorBrokeUntilBySlot ? (r.armorBrokeUntilBySlot[slot] || 0) : (r.armorBrokeUntil || 0);
-        if (!(Date.now() < slotUntil)) continue; // INT-1 (cyc2600): 破損窓内にある部位だけを供給する
+        const brokeSlot = Date.now() < slotUntil;
+        const slotPct = c.x.armorDurabilityBySlot ? c.x.armorDurabilityBySlot[slot] : undefined;
+        const crisisSlot = typeof slotPct === "number" && slotPct < 0.15;
+        if (!brokeSlot && !crisisSlot) continue;
         let cur = null; try { cur = eqCore.getEquipped(slot); } catch {}
-        if (!cur && hasSpareFor(slot, null)) c.x.equipSpareSlots.push(slot);
+        const supply = (brokeSlot && !cur) || (crisisSlot && !!cur);
+        if (supply && hasSpareFor(slot, null)) c.x.equipSpareSlots.push(slot);
       }
     }
   } catch { c.x.equipSpareSlots = []; }
@@ -1615,14 +1621,15 @@ function tickAutonomy(bot, owner, ctx, effMove) {
             let cur = null; try { cur = core.getEquipped(slot); } catch {}
             const curId = cur?.typeId || null;
             if (curId && slot === "Mainhand" && ctx.x?.weaponBroke && !(typeof ctx.x?.weaponDurabilityPct === "number" && ctx.x.weaponDurabilityPct < 0.15)) { r.weaponBrokeUntil = 0; continue; }
-            const needSwap = !curId || (slot === "Mainhand" && typeof ctx.x?.weaponDurabilityPct === "number" && ctx.x.weaponDurabilityPct < 0.15);
+            const armorCrisisPct = slot !== "Mainhand" ? ctx.x?.armorDurabilityBySlot?.[slot] : undefined;
+            const needSwap = !curId || (slot === "Mainhand" && typeof ctx.x?.weaponDurabilityPct === "number" && ctx.x.weaponDurabilityPct < 0.15) || (typeof armorCrisisPct === "number" && armorCrisisPct < 0.15);
             if (!needSwap) continue;
-            const cand = invIds.find((tid) => tid !== curId && slotOfId(tid) === slot);
+            const cand = invIds.find((tid) => slotOfId(tid) === slot && (tid !== curId || typeof armorCrisisPct === "number"));
             if (!cand) continue;
             attempted = true;
             let okSwap = false;
             try { const sr = core.setEquip(slot, { typeId: cand, amount: 1 }); okSwap = !!sr?.ok; if (okSwap) { try { core.refresh(); } catch {} try { okSwap = core.getEquipped(slot)?.typeId === cand; } catch { okSwap = false; } } } catch { okSwap = false; }
-            if (okSwap) { swappedAny = true; if (slot === "Mainhand") r.weaponBrokeUntil = 0; else { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = 0; r.armorBrokeUntil = r.armorBrokeUntilBySlot ? Math.max(0, ...["Head", "Chest", "Legs", "Feet"].map((s) => r.armorBrokeUntilBySlot[s] || 0)) : 0; } } else if (slot !== "Mainhand") { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = Date.now() + 120000; r.armorBrokeUntil = Math.max(r.armorBrokeUntil || 0, Date.now() + 120000); } // INT-1 (cyc2600): 成功部位だけ解除し、失敗部位の窓は試行時刻から張り直す (P-5)
+            if (okSwap) { swappedAny = true; if (slot === "Mainhand") r.weaponBrokeUntil = 0; else { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = 0; r.armorBrokeUntil = r.armorBrokeUntilBySlot ? Math.max(0, ...["Head", "Chest", "Legs", "Feet"].map((s) => r.armorBrokeUntilBySlot[s] || 0)) : 0; } } else if (slot !== "Mainhand" && !curId) { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = Date.now() + 120000; r.armorBrokeUntil = Math.max(r.armorBrokeUntil || 0, Date.now() + 120000); } // INT-1 (cyc2600): 成功部位だけ解除し、失敗部位の窓は試行時刻から張り直す (P-5)
           }
         }
       } catch {}
@@ -3099,7 +3106,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
   return m;
 }
 // Phase3 stale是正 F2 (v0.4.22, cycle1301 A05/A16): ミッション終了・差替時に計画系レコードを無効化する。残留した allow を将来の読み手が使う事故を防ぐ (記録の掃除のみ、分岐には使わない)。
-function clearPlanRecords(r) { try { r.planRunner?.cancelCurrent("superseded"); } catch {} try { r.toolNeed = null; r.lastPlan = null; r.lastPlanGate = null; r.lastPlanGateP3 = null; r.lastPlanRevalP4 = null; r.lastPlanGateUnified = null; r.lastPlanRevalFull = null; r.lastPlanRevalAdopt = null; r.lastPlanRevalFullAdopt = null; r.lastPlanGateUnifiedAdopt = null; r.lastGoal = null; r.lastPlanInspect = null; r.inspectReturn = null; r.lastInspectReturnUsed = null; r.lastPlanAt = 0; r.planAdoptSeen = null; r.planAdoptShieldUsedFor = null; r.lastPlanAdoptEffect = null; r.tracePlanSeen = null; r.traceActSeen = null; } catch {} }
+function clearPlanRecords(r) { try { r.planRunner?.cancelCurrent("superseded"); } catch {} try { r.toolNeed = null; r.lastPlan = null; r.lastPlanGate = null; r.lastPlanGateP3 = null; r.lastPlanRevalP4 = null; r.lastPlanGateUnified = null; r.lastPlanRevalFull = null; r.lastPlanRevalAdopt = null; r.lastPlanRevalFullAdopt = null; r.lastPlanGateUnifiedAdopt = null; r.lastGoal = null; r.lastPlanInspect = null; r.inspectReturn = null; r.lastInspectReturnUsed = null; r.inspect2c = null; r.lastInspectCandidate = null; r.lastPlanAt = 0; r.planAdoptSeen = null; r.planAdoptShieldUsedFor = null; r.lastPlanAdoptEffect = null; r.tracePlanSeen = null; r.traceActSeen = null; } catch {} }
 function finishMission(bot, owner, r) {
   const finishedLegOnly = !!r.mission?.order?.legsOnly; // GEARSET-LEG-CHAIN-01 (v0.5.269): 長期タスクの工程ミッション完了では一式の次部位を始めない
   const prevWin = r.mission?.order?.constraints?.window || null; // WINDOW-END-CHAINPHASE-SCOPE-01 (cyc2432): mission を畳む前に window を捕捉し、次部位へ継承する
@@ -4522,13 +4529,29 @@ function tickMission(bot, owner, ctx, scan) {
           }
         } catch { try { r.lastFailBlend = { at: Date.now(), shadow: true, error: true }; } catch {} }
         // Phase6 UNKNOWN→INSPECT段1 (cycle1850, a05設計): UNKNOWN が計画を塞ぐ内訳を候補形で影記録 (分岐・実行・ゲートには使わない。読み手は 6-ML 層1 の source 限定・記録のみ接続のみ)
-        try { if (r.inspectReturn && r.lastPlanInspect?.needs) { for (const pn of r.lastPlanInspect.needs) { const used = takeReturnFor(r.inspectReturn, keyOfInspectNeed(pn), r.lastPlan?.at ?? null); if (used) { r.lastInspectReturnUsed = used; break; } } } } catch {} // Phase6 段2前提 (cyc2600): 復帰レコードの消費は記録のみ (factStatus上書きは2c裁定後の P-R3)
-        try { r.lastPlanInspect = { ...deriveInspectNeeds({ planOk: !!res?.ok, planReason: res?.ok ? null : (res?.reason || null), factStatus: ev?.meta?.factStatus ?? null, stationStatus: ev?.meta?.stationStatus ?? null, firstPre: r.lastPlan?.a1?.pre ?? null, chestObserved: (ev?.meta?.chest && Number.isFinite(ev.meta.chest.observed)) ? ev.meta.chest.observed : null, target: material.step.target }), planOk: !!res?.ok, at: r.lastPlan.at }; } catch { r.lastPlanInspect = null; }
+        let fsForDerive = ev?.meta?.factStatus ?? null; // Phase6 段2本体 (cyc2603): 2c成立キーのみ復帰を実消費する
+        try {
+          if (r.inspectReturn && r.inspect2c && r.lastPlanInspect?.needs) {
+            const bk = bindKeyOf({ missionId: material.mission.id ?? "m", stepIndex: material.mission.currentStep ?? 0, stepType: material.step.type, stepTarget: material.step.target, planOk: !!r.lastPlanInspect.planOk });
+            const prev = [...(r.lastPlanInspect.needs || [])].sort((a, b) => (a?.scope === "source" ? 0 : 1) - (b?.scope === "source" ? 0 : 1));
+            for (const pn of prev) {
+              const k = keyOf2cNeed(pn); if (!k || !bk || !isTwoCCandidate(r.inspect2c, bk, k)) continue;
+              const used = takeReturnFor(r.inspectReturn, k, r.lastPlan?.at ?? null);
+              if (!used) continue;
+              r.lastInspectReturnUsed = used;
+              const replaced = applyReturnToFactStatus(fsForDerive, pn.fact, used);
+              if (replaced) fsForDerive = replaced;
+              break;
+            }
+          }
+        } catch {}
+        try { r.lastPlanInspect = { ...deriveInspectNeeds({ planOk: !!res?.ok, planReason: res?.ok ? null : (res?.reason || null), factStatus: fsForDerive, stationStatus: ev?.meta?.stationStatus ?? null, firstPre: r.lastPlan?.a1?.pre ?? null, chestObserved: (ev?.meta?.chest && Number.isFinite(ev.meta.chest.observed)) ? ev.meta.chest.observed : null, target: material.step.target }), planOk: !!res?.ok, at: r.lastPlan.at }; } catch { r.lastPlanInspect = null; }
         // 6-ML INSPECT 層1 (cycle1940): 影記録の直後に source スコープ (via === "inspect_block_near") の need 先頭1件だけ inspectBlockNear へ渡し、EXP 記録を開始する。戻り値は分岐・実行・ゲートに使わない (記録のみ)。chest/station スコープは対象外
         try { const needs = (r.lastPlanInspect?.needs || []).filter((n) => n && typeof n.item === "string" && n.item); const need1 = needs.find((n) => n.via === "inspect_block_near"); if (need1) { const out1 = inspectBlockNear(bot, r, need1.item); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need1), resultState: out1?.state ?? "unknown", source: out1?.source ?? null, confidence: out1?.confidence ?? 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } const need2 = needs.find((n) => n.via !== "inspect_block_near" && handForNeed(n)); if (need2 && !need1) { const out2 = runInspectHand(bot, r, need2); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need2), resultState: out2?.state ?? "unknown", source: "hand", confidence: out2?.state === "present" ? 1 : 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } } catch {}
         // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ。別 try で1点だけ接続し、戻り値は分岐・計画・ゲートへ渡さない。clearPlanRecords には登録しない (mission 終了で集計が消えないため)
         try { if (!r.inspectAgg) r.inspectAgg = createInspectAgg(); recordInspectEval(r.inspectAgg, r.lastPlanInspect); } catch {}
         try { if (!r.inspectSuppress) r.inspectSuppress = createInspectSuppress(); r.lastInspectSuppress = decideInspectSuppress(r.inspectSuppress, r.lastPlanInspect); } catch {}
+        try { if (!r.inspect2c) r.inspect2c = createInspect2c(); const bk2 = bindKeyOf({ missionId: material.mission.id ?? "m", stepIndex: material.mission.currentStep ?? 0, stepType: material.step.type, stepTarget: material.step.target, planOk: !!r.lastPlanInspect?.planOk }); if (bk2 && r.lastPlanInspect) { const supKeys = (r.lastInspectSuppress?.suppressed || []).map((s) => s?.key).filter((x) => typeof x === "string"); const presKeys = []; try { if (r.inspectReturn?.byKey) for (const pn of (r.lastPlanInspect.needs || [])) { const k = keyOf2cNeed(pn); if (k && r.inspectReturn.byKey[k] && !r.inspectReturn.byKey[k].consumed) presKeys.push(k); } } catch {} const c2 = noteTwoCEval(r.inspect2c, { bindKey: bk2, keys: (r.lastPlanInspect.needs || []).map((n) => keyOf2cNeed(n)).filter(Boolean), suppressedKeys: supKeys, presentKeys: presKeys, at: r.lastPlanInspect.at ?? Date.now() }); if (c2?.candidates?.length) r.lastInspectCandidate = { keys: c2.candidates.map((c) => c.key), bindKey: bk2, at: Date.now() }; } } catch {} // Phase6 段2本体 (cyc2603): 2c観測
       };
       const runner = r.planRunner;
       let issuedAsync = false;

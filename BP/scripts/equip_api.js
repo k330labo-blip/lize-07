@@ -120,13 +120,13 @@ export function durabilityPcts(bot) {
     const c = bot.getComponent("minecraft:equippable"); if (!c) return out;
     const mh = c.getEquipment(EquipmentSlot.Mainhand);
     if (mh) { const d = mh.getComponent("minecraft:durability"); if (d && d.maxDamage > 0) out.weapon = (d.maxDamage - d.damage) / d.maxDamage; }
-    let min = null;
+    let min = null; const bySlot = {};
     for (const s of ["Head", "Chest", "Legs", "Feet"]) {
       const it = c.getEquipment(EquipmentSlot[s]); if (!it) continue;
       const d = it.getComponent("minecraft:durability");
-      if (d && d.maxDamage > 0) { const p = (d.maxDamage - d.damage) / d.maxDamage; min = min === null ? p : Math.min(min, p); }
+      if (d && d.maxDamage > 0) { const p = (d.maxDamage - d.damage) / d.maxDamage; bySlot[s] = p; min = min === null ? p : Math.min(min, p); }
     }
-    if (min !== null) out.armor = min;
+    if (min !== null) { out.armor = min; out.armorBySlot = bySlot; }
   } catch {}
   return out;
 }
