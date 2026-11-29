@@ -9,12 +9,14 @@
 // (3) signal/eligible の一過性 false は gap-hold+pause (上限10秒) で保持し、周期ちらつきで時計が消えない。
 // 持続 false は上限超過で従来どおり畳む。到達・移動進捗の畳みは gap 中でも即時。
 export const FOLLOW_FAIL_LIMIT_MS = 45000;
+export const FOLLOW_ANCHOR_FOLD_LIMIT = 3; // FOLLOW-FAIL-ANCHOR-MOVE-STARVE-01 (cyc2615): dist_progress を伴わないアンカー畳みの連続上限 (統括裁定 cyc2616 で 3 回を採用)
 export const FOLLOW_ARRIVE_DIST = 1.0; // nav_radius_math の follow 到達半径1と同値 (到達側は数えない)
 export const FOLLOW_DIST_PROGRESS = 2.0; // 開始時 dist からこの値以上縮んだら進捗 (cyc2503 A13 裁定で固定)
 export const FOLLOW_FAIL_GAP_GRACE_MS = 10000; // signal/eligible 一過性 false の保持上限 (cyc2503 A06)
 
 // state: { followFailSince, followFailKey, followFailAnchor, followFail, followNotifiedKey,
-//          followTrackId, followStartDist, followNotifiedAnchorKey, followFailGapSince, followFailGapKind } (rt の部分集合)
+//          followTrackId, followStartDist, followNotifiedAnchorKey, followFailGapSince, followFailGapKind,
+//          followAnchorFolds, followAnchorFoldKey } (rt の部分集合)
 // input: { eligible, signal, targetKey, dist, pos:{x,y,z}|null, partial, stuckSec, trackId?, dim? }
 // 戻り: { action: "none"|"tracking"|"fire"|"reset"|"suppressed"|"exit_silent", reason }
 // exit_silent (FOLLOW-SUPPRESSED-NOEXIT-01): 通知済みアンカーでの再未到達。通知は出さないが
@@ -25,8 +27,9 @@ export function noteFollowFail(state, input, nowMs) {
     if (!state || typeof state !== "object") return { action: "none", reason: "invalid" };
     const now = (typeof nowMs === "number" && Number.isFinite(nowMs)) ? nowMs : null;
     if (now === null || !input || typeof input !== "object") return { action: "none", reason: "invalid" };
-    const clearTrack = () => { state.followFailSince = 0; state.followFailKey = ""; state.followFailAnchor = null; state.followTrackId = ""; state.followStartDist = null; state.followFailGapSince = 0; state.followFailGapKind = ""; };
-    const fold = (reason) => { clearTrack(); return { action: "reset", reason }; };
+    const foldsOf = () => (typeof state.followAnchorFolds === "number" && Number.isFinite(state.followAnchorFolds) && state.followAnchorFolds > 0) ? Math.floor(state.followAnchorFolds) : 0;
+    const clearTrack = (keepFolds = false) => { state.followFailSince = 0; state.followFailKey = ""; state.followFailAnchor = null; state.followTrackId = ""; state.followStartDist = null; state.followFailGapSince = 0; state.followFailGapKind = ""; if (!keepFolds) { state.followAnchorFolds = 0; state.followAnchorFoldKey = ""; } };
+    const fold = (reason) => { clearTrack(reason === "progress"); return { action: "reset", reason }; };
     const key = typeof input.targetKey === "string" ? input.targetKey : "";
     const identity = (typeof input.trackId === "string" && input.trackId) ? input.trackId : key;
     const dim = typeof input.dim === "string" ? input.dim : "";
@@ -45,8 +48,14 @@ export function noteFollowFail(state, input, nowMs) {
         return fold("arrived");
       }
       // アンカーから1.0以上動けた = 進捗 (watchdogホップ成功・移動再開)
+      // FOLLOW-FAIL-ANCHOR-MOVE-STARVE-01 (cyc2615): 方向・距離を見ない畳みのため、非進捗移動の
+      // 反復で 45 秒出口が無期限に先延ばしになる。dist_progress を伴わないアンカー畳みの連続回数に
+      // 上限を設け、上限到達時は畳まず dist_progress 判定と resumeCheck へ落として時計を継続させる。
       const a = state.followFailAnchor, p = input.pos;
-      if (a && p && Math.hypot(p.x - a.x, p.y - a.y, p.z - a.z) >= 1.0) return fold("progress");
+      if (a && p && Math.hypot(p.x - a.x, p.y - a.y, p.z - a.z) >= 1.0) {
+        if (foldsOf() >= FOLLOW_ANCHOR_FOLD_LIMIT) { /* capped: fallthrough */ }
+        else { state.followAnchorFolds = foldsOf() + 1; state.followAnchorFoldKey = identity; return fold("progress"); }
+      }
       // dist が開始時基準から 2.0 以上縮んだ = 進捗 (主人が近づいた場合も含む)
       if (distOk && typeof state.followStartDist === "number" && state.followStartDist - input.dist >= FOLLOW_DIST_PROGRESS) return fold("dist_progress");
     } else if (distOk && input.dist <= FOLLOW_ARRIVE_DIST) {
@@ -71,23 +80,27 @@ export function noteFollowFail(state, input, nowMs) {
       else state.followFailSince += gapLen; // pause: gap 区間は45秒に数えない
       if (!state.followFailSince) { /* folded above */ }
       else if (state.followTrackId !== identity) { /* identity changed during gap: retrack below */ }
-      else return resumeCheck(state, input, now, identity, key, anchorKeyOf, distOk);
+      else return resumeCheck(state, input, now, identity, key, anchorKeyOf, distOk, clearTrack);
     }
     if (!state.followFailSince || state.followTrackId !== identity) {
+      // FOLLOW-FAIL-ANCHOR-MOVE-STARVE-01 (cyc2615): アンカー畳み直後の再開始 (同一 identity で
+      // foldKey 一致) ではカウンタを保持する。それ以外の新規開始は foldKey が消えているか
+      // identity が違うため 0 から始まる (到達/dist_progress/発火後の開始を含む)。
+      if (state.followAnchorFoldKey !== identity) { state.followAnchorFolds = 0; state.followAnchorFoldKey = ""; }
       state.followFailSince = now; state.followTrackId = identity; state.followFailKey = key;
       state.followFailAnchor = input.pos ? { x: input.pos.x, y: input.pos.y, z: input.pos.z } : null;
       state.followStartDist = distOk ? input.dist : null;
       state.followFailGapSince = 0; state.followFailGapKind = "";
       return { action: "tracking", reason: "start" };
     }
-    return resumeCheck(state, input, now, identity, key, anchorKeyOf, distOk);
+    return resumeCheck(state, input, now, identity, key, anchorKeyOf, distOk, clearTrack);
   } catch { return { action: "none", reason: "invalid" }; }
 }
 
-function resumeCheck(state, input, now, identity, key, anchorKeyOf, distOk) {
+function resumeCheck(state, input, now, identity, key, anchorKeyOf, distOk, clearTrack) {
   if (now - state.followFailSince < FOLLOW_FAIL_LIMIT_MS) return { action: "tracking", reason: "waiting" };
   const aKey = anchorKeyOf();
-  const foldTrack = () => { state.followFailSince = 0; state.followFailKey = ""; state.followFailAnchor = null; state.followTrackId = ""; state.followStartDist = null; state.followFailGapSince = 0; state.followFailGapKind = ""; };
+  const foldTrack = () => { if (typeof clearTrack === "function") clearTrack(false); else { state.followFailSince = 0; state.followFailKey = ""; state.followFailAnchor = null; state.followTrackId = ""; state.followStartDist = null; state.followFailGapSince = 0; state.followFailGapKind = ""; state.followAnchorFolds = 0; state.followAnchorFoldKey = ""; } };
   const notified = aKey ? (state.followNotifiedAnchorKey === aKey) : !!(state.followNotifiedKey && state.followNotifiedKey === key);
   if (notified) {
     // FOLLOW-SUPPRESSED-NOEXIT-01: 通知の抑止と出口の抑止を分離する。通知済みキーは保持し

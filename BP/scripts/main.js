@@ -367,7 +367,7 @@ function rt(bot) {
     nav: null, navDim: null, navMode: "direct", mission: undefined, missionKills: 0, deliveredFlag: false, conv: null, fallbackStreak: 0, lastCtx: null, lastChatAt: 0, lastPraiseAt: 0, lastDangerAt: 0, sideState: { cooldowns: {}, now: 0 }, sideTask: null, sideChase: null, sideHeldTask: null, sideContinuation: false, mTargetLoc: null, mTargetType: null, mTargetEntity: null, mTargetKind: null, mFound: false, mAtReturn: false, mScan: null, percOpps: [], buildPlan: null, hyst: null, suspendNotified: false, usedHonesty: [],
     lastAmbientAt: 0, equipCore: null, equipRestored: false, equipChanged: null, equipChangedAt: 0, equipFromOwner: false, justHealedAt: 0, lastAmmoCount: 0, lastHealCount: 0,
     // v0.3.9: 飛行・目標固定・ウォッチドッグ
-    fly: null, flyDim: null, flyMode: "ground", ownerPosCache: null, moveTracker: null, moveDim: null, moveState: null, moveEvents: [], surfacebreathState: null, workglanceState: null, workglanceSeenAt: 0, chestglanceState: null, lastChestGlance: null, // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行 (状態は遅延生成 createChestGlanceState) catchsightState: null, catchsightPrevItemIds: null, catchsightPending: [], lastCatchSight: null, toolcheckState: null, loadpostureState: null, partnercheckState: null, ownerreturnState: null, idleState: null, lastIdle: null, idleSinceMs: null, idleAnchor: null, toolcheckSample: null, mTargetKey: "", mTargetSince: 0, mLastHave: -1, mBanKey: "", mBanUntil: 0, takeBan: null, pickupBanKey: "", pickupBanSince: 0, pickupBanBest: -1, watchHist: [], watchAt: 0, lastHopAt: 0, followFailSince: 0, followFailKey: "", followFailAnchor: null, followFail: null, followNotifiedKey: "", followTrackId: "", followStartDist: null, followNotifiedAnchorKey: "", followFailGapSince: 0, followFailGapKind: "",
+    fly: null, flyDim: null, flyMode: "ground", ownerPosCache: null, moveTracker: null, moveDim: null, moveState: null, moveEvents: [], surfacebreathState: null, workglanceState: null, workglanceSeenAt: 0, chestglanceState: null, lastChestGlance: null, // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行 (状態は遅延生成 createChestGlanceState) catchsightState: null, catchsightPrevItemIds: null, catchsightPending: [], lastCatchSight: null, toolcheckState: null, loadpostureState: null, partnercheckState: null, ownerreturnState: null, idleState: null, lastIdle: null, idleSinceMs: null, idleAnchor: null, toolcheckSample: null, mTargetKey: "", mTargetSince: 0, mLastHave: -1, mBanKey: "", mBanUntil: 0, takeBan: null, pickupBanKey: "", pickupBanSince: 0, pickupBanBest: -1, watchHist: [], watchAt: 0, lastHopAt: 0, followFailSince: 0, followFailKey: "", followFailAnchor: null, followFail: null, followNotifiedKey: "", followTrackId: "", followStartDist: null, followNotifiedAnchorKey: "", followFailGapSince: 0, followFailGapKind: "", followAnchorFolds: 0, followAnchorFoldKey: "",
     // v0.4.0: 長期自律タスク
     longtask: undefined, ltLegActive: false, mineLeg: null, mineDir: null, spiral: null, d2Anchor: null, // 0-D2 G2: 螺旋入口は tunnel と分離して保持 (破棄は abandonTunnel/resetPlaceState 等)
     // v0.4.1: 失敗記録・装備破損の監視
@@ -1806,6 +1806,22 @@ function applyDoors(bot, res, r) {
   for (const d of res.openDoors || []) setDoor(bot.dimension, d, true);
   for (const d of res.closeDoors || []) setDoor(bot.dimension, d, false);
 }
+// PHASE2-STEP1A: 通常移動 (A分類) の teleport 発行入口。段1a で 3箇所 (direct/fly/nav) を集約。
+// 前提検査 (liftFeet / nav の行き先検査 / flyTick の判定) は呼び出し側に残し、本関数は
+// 「検査済みの次位置へ1歩進める」ことだけを担う。teleport_gate (guardedTeleport) は
+// hop/place/tunnel 専用であり、通常ステップは通さない (hold/shift の意味論を持ち込まない)。
+// yaw が数値のときだけ moveYaw/moveAt を記録する (ROT-SINGLE-WRITER-01: 回転自体は視線層が書く。
+// teleport に rotation は渡さない)。moveStepTp は shadow カウンタ (記録のみ・判定に使わない)。
+// 戻り値: 発行できたら true、teleport 例外時は false (現行どおり記録もカウンタも進めない)。
+function moveStepTeleport(bot, r, dest, yaw, kind) {
+  try { bot.teleport(dest); } catch { return false; }
+  if (typeof yaw === "number") { r.moveYaw = yaw; r.moveAt = Date.now(); }
+  if (!r.moveStepTp) r.moveStepTp = { total: 0, byKind: {}, lastAt: 0 };
+  r.moveStepTp.total += 1;
+  r.moveStepTp.byKind[kind] = (r.moveStepTp.byKind[kind] || 0) + 1;
+  r.moveStepTp.lastAt = Date.now();
+  return true;
+}
 // 現行方式の直接移動（nav のフォールバックとして温存）
 function moveDirect(bot, r) {
   if (!r.target) return;
@@ -1817,7 +1833,7 @@ function moveDirect(bot, r) {
   const ny = Math.max(Math.min(ngy, p.y + 1.25), p.y - 2.5);
   // v0.4.66/69: 足元が固ければ上面へ持ち上げ、それでも体・目が入らないなら動かない (岩の中へのテレポート＝窒息を防ぐ)
   let liftedY = ny; try { const lf = liftFeet(bot.dimension, { x: nx, y: ny, z: nz }); if (!lf || lf.y > p.y + 1.25) { r.stuckSec += 0.1; r.lastPos = { ...p }; return; } liftedY = lf.y; } catch {}
-  try { if (hd > 0.5) { bot.teleport({ x: nx, y: liftedY, z: nz }); r.moveYaw = yawToward(dx, dz); r.moveAt = Date.now(); } else bot.teleport({ x: nx, y: liftedY, z: nz }); } catch {} // ROT-SINGLE-WRITER-01 (v0.5.268): 回転は視線層 (applyGaze) が単独で書く。移動側は希望ヨー (moveYaw) を記録するだけ (teleport の rotation と setRotation が 2tick 周期で競合し体が小刻みに揺れる実機症状の是正)
+  moveStepTeleport(bot, r, { x: nx, y: liftedY, z: nz }, hd > 0.5 ? yawToward(dx, dz) : null, "direct"); // ROT-SINGLE-WRITER-01 (v0.5.268): 回転は視線層 (applyGaze) が単独で書く。移動側は希望ヨー (moveYaw) を記録するだけ
   // ハマり検出
   if (r.lastPos && Math.hypot(p.x - r.lastPos.x, p.z - r.lastPos.z) < 0.05 && mainStuckCounts((typeof t.y === "number" ? Math.hypot(p.x - t.x, p.y - t.y, p.z - t.z) : hd), r.moveAct, r.navPartial)) r.stuckSec += 0.1; else r.stuckSec = 0; // queue0-A bug1 (cycle1728): 3D distance / NAV-RADIUS-BRAINACT-01 R4 (cyc2499): direct 降格後も partial が立っている間は ≦1.4 静止を数える
   r.lastPos = { ...p };
@@ -2074,7 +2090,7 @@ system.runInterval(() => {
     if (FLY_ENABLE && !WALK_DEFAULT) { try { fres = flyTick(flyOf(bot, r), pos0, 0.1, { ownerPos: r.ownerPosCache || null }); } catch (err) { try { recordMoveExp(r, { ok: false, reason: "API_ERROR" }, "fly"); } catch {} noteFail(bot, "flyTick", err, { expDone: true }); } } // 6-ML U4: 例外は MOVE 失敗として commit 済みのため fail軸 EXP は二重記録回避
     if (fres) { const fr = fres.reason || ""; if (fr && fr !== r.lastFlyReason) r.flyReasonCount = (r.flyReasonCount || 0) + 1; if (fr) r.lastFlyReason = fr; if (fres.arrived) { r.flyArrivedAt = Date.now(); try { recordMoveExp(r, { ok: true }, "fly"); } catch {} } } // Phase2: fly理由の回収（追加のみ・挙動不変） // 6-ML U4: 到着は MOVE 成功として記録
     if (fres && fres.mode === "fly") {
-      if (fres.move) { try { bot.teleport(fres.move); r.moveYaw = fres.move.yaw; r.moveAt = Date.now(); } catch {} } // ROT-SINGLE-WRITER-01 (v0.5.268): 回転は視線層が単独で書く
+      if (fres.move) { moveStepTeleport(bot, r, fres.move, fres.move.yaw, "fly"); } // ROT-SINGLE-WRITER-01 (v0.5.268): 回転は視線層が単独で書く
       else { try { clearPathAhead(bot, r, ["dest_blocked", "flight_blocked", "no_progress"].includes(fres.reason) || r.stuckSec >= 1); } catch {} } if (fres.move && r.stuckSec >= 1) { try { clearPathAhead(bot, r, true); } catch {} } // queue0-A bug1 (cycle1728): hover move issued but stuck -> still try digging rescue // v0.4.68: 塞がれて動けない時は掘って進む
       const t = r.target; const td = Math.hypot(t.x - pos0.x, t.y - pos0.y, t.z - pos0.z);
       if (r.lastPos && Math.hypot(pos0.x - r.lastPos.x, pos0.y - r.lastPos.y, pos0.z - r.lastPos.z) < 0.05 && mainStuckCounts(td, r.moveAct, false)) r.stuckSec += 0.1; else r.stuckSec = 0; // NAV-NEAR-BAND-01 (cyc2490) / NAV-RADIUS-BRAINACT-01 R4 (cyc2499): partial は nav 概念のため fly では false 固定 = 従来と完全同値。式の統一のみ
@@ -2095,7 +2111,7 @@ system.runInterval(() => {
     if (res && res.mode === "path" && res.move) {
       const p0 = bot.location;
       const lifted = liftFeet(bot.dimension, { x: res.move.x, y: res.move.y, z: res.move.z }); // v0.4.69: 段差で下半身が埋まらない
-      if (lifted) { try { bot.teleport(lifted); r.moveYaw = res.move.yaw; r.moveAt = Date.now(); } catch {} } else { try { navClearGoal(navOf(bot, r)); } catch {} } // 体が入らないなら動かず経路を引き直す // ROT-SINGLE-WRITER-01 (v0.5.268): 回転は視線層が単独で書く
+      if (lifted) { moveStepTeleport(bot, r, lifted, res.move.yaw, "nav"); } else { try { navClearGoal(navOf(bot, r)); } catch {} } // 体が入らないなら動かず経路を引き直す // ROT-SINGLE-WRITER-01 (v0.5.268): 回転は視線層が単独で書く
       const t = r.target; const hd = Math.hypot(t.x - p0.x, t.z - p0.z);
       if (r.lastPos && Math.hypot(p0.x - r.lastPos.x, p0.z - r.lastPos.z) < 0.05 && mainStuckCounts((typeof t.y === "number" ? Math.hypot(p0.x - t.x, p0.y - t.y, p0.z - t.z) : hd), r.moveAct, r.navPartial)) r.stuckSec += 0.1; else r.stuckSec = 0; // queue0-A bug1 (cycle1728): 3D distance / NAV-RADIUS-BRAINACT-01 R4 (cyc2499): partial 時は到達成立距離の外側なら ≦1.4 でも加算 (盲点解消)、非 partial は従来 >1.4 のみ
       r.lastPos = { ...p0 };
