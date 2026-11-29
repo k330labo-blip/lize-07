@@ -1254,9 +1254,10 @@ function gearEnumCountOf(text, fromIndex) {
  *         constraints:{hostiles:'ignore'|'engage'|'avoid'|'default', dimension?, biome?},
  *         sideTasks:[{target, amount}], returnTo:'owner'|'home', raw }
  */
-export function parseOrder(input) {
+export function parseOrder(input, opts = null) {
   const raw = String(input ?? "");
   let text = normalize(raw);
+  const irNeg = Array.isArray(opts?.ir?.negations) ? opts.ir.negations : null; void irNeg; const irNormMismatch = !!(opts?.ir && typeof opts.ir.normalized === "string" && opts.ir.normalized !== text); void irNormMismatch; // R01 U3a (cyc2593): IR受け口・保持のみ
   if (!text) return null;
 
   const constraints = { hostiles: "default" };
@@ -1799,7 +1800,7 @@ export default parseOrder;
 // 深さ1: ここで作る order が再び clarify になる場合は呼び出し側が unmatched として扱う。
 // ============================================================
 const CLARIFY_CANCEL_RE = /やっぱいい|なんでもない|忘れて|キャンセル|中止|やめて/;
-export function resumeClarifyOrder(pc, text) {
+export function resumeClarifyOrder(pc, text, ir = null) { void ir;
   if (!pc || typeof pc !== "object") return { action: "unmatched" };
   const t = String(text || "").trim();
   if (!t) return { action: "unmatched" };
@@ -1869,7 +1870,7 @@ export function resumeClarifyOrder(pc, text) {
   if (idx >= 0 && cands[idx]?.target) { const ca = amtFor(cands[idx]); if (ca?.zero) return { action: "unmatched" }; return { action: "order", reason: "answered", order: candOrder(cands[idx], ca ? ca.amount : amtInText, ca?.amountMeta ?? null) }; }
   // 候補名を含む完全でない回答（例: 「銅10個」）は候補照合で拾う。それ以外は新規発話として再パース
   let parsed = null;
-  try { parsed = parseOrder(t); } catch { parsed = null; }
+  try { parsed = parseOrder(t, { ir: null }); } catch { parsed = null; }
   if (parsed && parsed.kind !== "clarify" && parsed.target) {
     const tid = parsed.target?.item || parsed.target?.block || parsed.target?.entity;
     if (!negIds.has(tid)) {

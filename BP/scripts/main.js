@@ -30,7 +30,7 @@ import { orderAmountOrDefault } from "./qty_default_math.js"; // 0-N1 QTY-DEFAUL
 import { isSmeltStationId, selectKnownSmeltStation, rankKnownSmeltStations, hasSmeltStationBeyondCap, classifyKnownSmeltOutcome } from "./station_math.js";
 import { acceptPersistObject, stampPersistVersion } from "./persist_registry.js"; // PERSIST-REGISTRY-01 第2段2a (cyc2497): 帯域内 v:1 の判定・付与 (純粋核) // SMELT-STATION-LIT-01 (cyc2477): 精錬設備集合の単一の正 (純粋核)
 import { shearDisclosureFor, shearForbidBlockFor, SHEAR_DISCLOSURE_NOTE, SHEAR_FORBID_BLOCK_NOTE } from "./shear_honest_math.js"; // 0-N5 SHEAR-HONEST-01 (cyc2452): 羊毛刈りの方式明示 (純粋核)。否定併記形の開始抑止 (cyc2458)
-import { resolveItem } from "./decomposer.js"; // 倉庫 W3-TEACH (cyc2355): 素材名→typeId の単一の正 (注文経路と共用)
+import { resolveItem, decompose } from "./decomposer.js"; // 倉庫 W3-TEACH (cyc2355): 素材名→typeId の単一の正 (注文経路と共用)
 import { resolveRequestedTool, toolItemIdOf } from "./tool_request_math.js"; // 0-C4 R-C4-1 (cyc2375): 道具指定の実行側 reader 純粋核
 import { resolvePlacement, linkedPlacementCells, placementItemIdOf } from "./placement_resolve.js"; // 0-C4 R-C4-2 (cyc2376): 設置位置の実行側 reader 純粋核
 import { isCropMature, CROP_MATURITY_MAX, isCropBlock, cropBreakGate } from "./crop_maturity.js";
@@ -41,7 +41,8 @@ import { canObserve, gateScanResults, canObserveEntity } from "./observability.j
 import { emptyVisualDanger, noteVisualHostile, noteDangerCue, dangerCueSnapshot, deriveSafetyDanger } from "./danger_xray_math.js"; // 0-O2 DANGER-XRAY-01 (cyc2515): danger visual/cue/safety 分離の純粋核 // 0-P (cyc2483 S0/S1): 観測可能性ゲート (純粋核)。生走査を意味情報へ出す入口をここへ一本化する (X-ray防止)
 import { arriveRadiusFor, mainStuckCounts } from "./nav_radius_math.js"; // NAV-RADIUS-BRAINACT-01 (cyc2499): act→nav到達半径の単一の正 (純粋核) + R4 main stuck 判定
 import { createTorchGuardState, noteTorchFailure, noteTorchSuccess, isTorchCooling } from "./torch_guard_math.js"; // TORCH-SPACING-01/RETRY (cyc2500): 自律松明の失敗冷却 (純粋核)
-import { noteFollowFail } from "./follow_fail_math.js"; // FOLLOW-WALK-NOEXIT-01 縮小形 (cyc2501): 純follow未到達の見切り判定 (純粋核)
+import { noteFollowFail } from "./follow_fail_math.js";
+import { gatherSnapOf, gatherProgressLayers, closureHighWater, l3CapExceeded } from "./gather_progress_math.js"; // GATHER-PROGRESS-BLIND-01 (cyc2593) // FOLLOW-WALK-NOEXIT-01 縮小形 (cyc2501): 純follow未到達の見切り判定 (純粋核)
 import { gazeRotation } from "./gaze_math.js"; // POLISH-ANIM-LOOK-01 (cycle0821): 視線ピッチ連動の純粋計算
 import { applyInspectPitch, isInspectActive, shouldInspect } from "./inspect_math.js"; // POLISH-ANIM-INSPECT-01 (cycle1003): 依頼品入手時の検分 (表示層のみ)
 import { applyNodPitch, isNodActive, shouldNod } from "./nod_math.js";
@@ -3027,7 +3028,7 @@ function foldGatherBuildPlan(bot, owner, r, reason, dyingMission) {
   try { say(owner, bot, `建築を中断しました。${bp.name}の材料、${miss ? nameOfItem(miss.item) : "材料"}が集めきれませんでした`, true); } catch {}
   try { noteFail(bot, "place:build_gather_folded", new Error(`build gather folded: reason=${reason} missingIdx=${bp.missingIdx}/${bp.missing?.length ?? 0} item=${miss?.item ?? "?"}`)); } catch {}
   r.buildPlan = null;
-  r.buildStallKey = null; r.buildStallSince = 0; r.buildStallBest = null; r.buildDangerSince = null; r.buildDangerNoted = false; r.buildDimSince = null; r.buildDimNoted = false; r.buildProgressAt = null; r.buildProgressIdx = null; r.buildProgressPlaced = null; r.buildUnknownSince = null; r.buildUnknownNoted = false;
+  r.buildStallKey = null; r.buildStallSince = 0; r.buildStallBest = null; r.buildDangerSince = null; r.buildDangerNoted = false; r.buildDimSince = null; r.buildDimNoted = false; r.buildProgressAt = null; r.buildProgressIdx = null; r.buildProgressPlaced = null; r.buildUnknownSince = null; r.buildUnknownNoted = false; r.buildGatherProgSnap = null; r.buildGatherHw = null; r.buildGatherL3BaseAt = null; r.buildGatherSuspendSince = null;
   return true;
 }
 
@@ -4558,7 +4559,7 @@ function startBuild(bot, owner, r, name, cells, origin, gatherFirst, win = null)
   try { const blockedBuildItem = Object.keys(summary).find((it) => isBuildAllowedByAllowOnly(r.allowOnly, it) === false); if (blockedBuildItem) { say(owner, bot, `その建築は開始できません。許可されている対象だけに限定されています`, true); return; } } catch {}
   const missing = computeMissing(bot, owner, summary);
   r.buildPlan = { name, cells, origin: { x: Math.floor(origin.x), y: Math.floor(origin.y), z: Math.floor(origin.z) }, dim: (() => { try { return owner?.dimension?.id || null; } catch { return null; } })(), idx: 0, placed: 0, skipped: [], stage: gatherFirst && missing.length ? "gather" : "build", missing, missingIdx: 0, window: win ? { raw: win.raw || "", kind: win.kind } : null }; // buildPlan次元ガード (cycle0821) + cyc2429 window 写し保持
-  r.buildStallKey = null; r.buildStallSince = 0; r.buildStallBest = null; r.buildDangerSince = null; r.buildDangerNoted = false; r.buildDimSince = null; r.buildDimNoted = false; r.buildProgressAt = Date.now(); r.buildProgressIdx = 0; r.buildProgressPlaced = 0; r.buildGatherProgIdx = 0; r.buildGatherProgInv = 0; r.buildUnknownSince = null; r.buildUnknownNoted = false; try { if (r.buildGateHold) clearBuildGateHold(r.buildGateHold); if (r.buildGateSkipStreak) clearBuildGateSkipStreak(r.buildGateSkipStreak); } catch {} // BUILD-GATE-STATE-LEAK-01 (cyc2427): gate見切り2状態も開始時に掃除し別建築へ持ち越さない + 基礎 R-3 (v0.4.81, cycle0417-a04): 前の建築の stall/危険時計を持ち越さない + BUILD-HOLD-NOEXIT (cycle1343): 無進捗時計の起点 + GATHER-NOEXIT snapshot + F1 (cycle2200): buildUnknown も開始時に掃除する
+  r.buildStallKey = null; r.buildStallSince = 0; r.buildStallBest = null; r.buildDangerSince = null; r.buildDangerNoted = false; r.buildDimSince = null; r.buildDimNoted = false; r.buildProgressAt = Date.now(); r.buildProgressIdx = 0; r.buildProgressPlaced = 0; r.buildGatherProgIdx = 0; r.buildGatherProgInv = 0; r.buildGatherProgSnap = null; r.buildGatherHw = null; r.buildGatherL3BaseAt = null; r.buildGatherSuspendSince = null; r.buildUnknownSince = null; r.buildUnknownNoted = false; try { if (r.buildGateHold) clearBuildGateHold(r.buildGateHold); if (r.buildGateSkipStreak) clearBuildGateSkipStreak(r.buildGateSkipStreak); } catch {} // BUILD-GATE-STATE-LEAK-01 (cyc2427): gate見切り2状態も開始時に掃除し別建築へ持ち越さない + 基礎 R-3 (v0.4.81, cycle0417-a04): 前の建築の stall/危険時計を持ち越さない + BUILD-HOLD-NOEXIT (cycle1343): 無進捗時計の起点 + GATHER-NOEXIT snapshot + F1 (cycle2200): buildUnknown も開始時に掃除する
   if (r.buildPlan.stage === "gather") { say(owner, bot, `承知しました。${name}ですね。材料が${missing.length}種、足りません。先に集めてきます`, true); startNextGather(bot, owner, r); }
   else say(owner, bot, `承知しました。${name}を建てます。場所は、あなたの今の位置です`, true);
 }
@@ -4566,6 +4567,8 @@ function startNextGather(bot, owner, r) {
   const bp = r.buildPlan; if (!bp) return;
   const miss = bp.missing[bp.missingIdx];
   if (!miss) { bp.stage = "build"; say(owner, bot, `材料が揃いました。${bp.name}を建て始めます`, true); return; }
+  try { const dec = decompose(miss.item, miss.amount, { inventory: countInv(bot) }); const items = new Set([miss.item]); for (const q of dec?.requirements || []) if (q?.item) items.add(q.item); for (const st of dec?.steps || []) if (st?.item) items.add(st.item); if (dec?.target?.item) items.add(dec.target.item); bp.gatherClosure = [...items]; } catch { bp.gatherClosure = [miss.item]; }
+  r.buildGatherProgSnap = null; r.buildGatherHw = null; r.buildGatherL3BaseAt = null; r.buildGatherSuspendSince = null;
   say(owner, bot, `材料集めです。${nameOfItem(miss.item)}を${miss.amount}個、集めてきます`, true);
   const gatherStarted = startMission(bot, owner, r, { kind: "gather", target: miss.item, amount: miss.amount, constraints: { hostiles: "avoid", forbiddenTargets: (() => { try { return unionForbiddenIds([], r.sessionForbids, "gather"); } catch { return []; } })() }, sideTasks: [], returnTo: "owner", legsOnly: true }, false, { noLongTask: true }); // BLD-01 (cycle1133)
   if (!gatherStarted && !r.mission) foldGatherBuildPlan(bot, owner, r, "forbidden_gather", null); // cycle0117 G2 出口B: 禁止材料では建築材料集めを畳む: legsOnly で完了時の全量納品を止め、集めた材料をリゼが保持したまま build へ進む
@@ -4579,9 +4582,26 @@ function tickGatherNoProgress(bot, owner, r) {
   const bp = r.buildPlan; if (!bp || bp.stage !== "gather") return false;
   const nowG = Date.now();
   const miss = bp.missing?.[bp.missingIdx];
-  let invN = 0; try { invN = miss ? (countInv(bot)[miss.item] || 0) : 0; } catch {}
-  if (r.buildProgressAt == null) { r.buildProgressAt = nowG; r.buildGatherProgIdx = bp.missingIdx; r.buildGatherProgInv = invN; return false; }
-  if (bp.missingIdx > (r.buildGatherProgIdx ?? 0) || invN > (r.buildGatherProgInv ?? 0)) { r.buildProgressAt = nowG; r.buildGatherProgIdx = bp.missingIdx; r.buildGatherProgInv = invN; return false; }
+  let invMap = null; try { invMap = countInv(bot); } catch {}
+  const invN = miss && invMap ? (invMap[miss.item] || 0) : 0;
+  const mNow = r.mission;
+  // SUSP limited (cyc2592 A03裁定): only cannot_recover/inv_unreadable are excluded (they have tickSuspendedResume 180s exit); other reasons keep counting to avoid permanent hold
+  if (mNow && mNow.status === "suspended" && (mNow.suspendReason === "cannot_recover" || mNow.suspendReason === "inv_unreadable") && mNow.order?.legsOnly === true && miss && mNow.order?.target === miss.item) {
+    if (r.buildGatherSuspendSince == null) r.buildGatherSuspendSince = nowG;
+    return false;
+  }
+  if (r.buildGatherSuspendSince != null) { const heldMs = nowG - r.buildGatherSuspendSince; r.buildGatherSuspendSince = null; if (r.buildProgressAt != null && heldMs > 0) r.buildProgressAt += heldMs; if (r.buildGatherL3BaseAt != null && heldMs > 0) r.buildGatherL3BaseAt += heldMs; }
+  const closure = Array.isArray(bp.gatherClosure) && bp.gatherClosure.length ? bp.gatherClosure : (miss ? [miss.item] : []);
+  const hwRes = closureHighWater(r.buildGatherHw, invMap || {}, closure); r.buildGatherHw = hwRes.hw;
+  const mOk = mNow && mNow.order?.legsOnly === true && miss && mNow.order?.target === miss.item ? mNow : null;
+  const st = mOk && Array.isArray(mOk.steps) ? (mOk.steps[mOk.currentStep] || null) : null;
+  const lb = r.lastBreak;
+  const cur = gatherSnapOf({ idx: bp.missingIdx, step: mOk ? (mOk.currentStep ?? -1) : -1, have: st?.have || 0, banked: st?.banked || 0, doneSteps: mOk && Array.isArray(mOk.steps) ? mOk.steps.filter((s) => s && s.status === "done").length : 0, hw: hwRes.hw, breakAt: lb && lb.ok === true && typeof lb.at === "number" ? lb.at : 0, tSteps: r.tunnel?.steps || 0, sK: r.spiral && Number.isFinite(r.spiral.k) ? r.spiral.k : -1, workLeft: r.work && Number.isFinite(r.work.left) ? r.work.left : null });
+  if (r.buildProgressAt == null || !r.buildGatherProgSnap) { r.buildProgressAt = nowG; r.buildGatherProgIdx = bp.missingIdx; r.buildGatherProgInv = invN; r.buildGatherProgSnap = cur; r.buildGatherL3BaseAt = nowG; return false; }
+  const prev = r.buildGatherProgSnap; const layers = gatherProgressLayers(prev, cur);
+  r.buildGatherProgSnap = { idx: Math.max(prev.idx, cur.idx), step: Math.max(prev.step, cur.step), have: Math.max(prev.have, cur.have), banked: Math.max(prev.banked, cur.banked), doneSteps: Math.max(prev.doneSteps, cur.doneSteps), hwSum: Math.max(prev.hwSum, cur.hwSum), breakAt: Math.max(prev.breakAt, cur.breakAt), tSteps: Math.max(prev.tSteps, cur.tSteps), sK: Math.max(prev.sK, cur.sK), workLeft: prev.workLeft !== null && cur.workLeft !== null ? Math.min(prev.workLeft, cur.workLeft) : cur.workLeft };
+  if (layers.l1 || layers.l2) { r.buildProgressAt = nowG; r.buildGatherL3BaseAt = nowG; r.buildGatherProgIdx = bp.missingIdx; r.buildGatherProgInv = Math.max(r.buildGatherProgInv ?? 0, invN); return false; }
+  if (layers.l3 && !l3CapExceeded(nowG, r.buildGatherL3BaseAt ?? nowG, BUILD_NO_PROGRESS_TIMEOUT_MS * 2)) { r.buildProgressAt = nowG; return false; }
   if (nowG - r.buildProgressAt > BUILD_NO_PROGRESS_TIMEOUT_MS) {
     const dying = r.mission;
     const folded = foldGatherBuildPlan(bot, owner, r, "gather_no_progress", dying) || foldGatherBuildPlan(bot, owner, r, "gather_no_progress", null);
@@ -4589,10 +4609,9 @@ function tickGatherNoProgress(bot, owner, r) {
     return folded;
   }
   if (bp.missingIdx !== (r.buildGatherProgIdx ?? 0)) { r.buildGatherProgIdx = bp.missingIdx; r.buildGatherProgInv = invN; }
-  // 純増形: invN の減少へは snapshot を追随させない。buildGatherProgInv は現在の対象材料について
-  // 到達済みの最大値 (high-water) であり、上回る純増だけが進捗になる (10->9->10 の回復は進捗でない)。
   return false;
 }
+
 function tickBuild(bot, owner, r, ctx) {
   const bp = r.buildPlan; if (!bp || bp.stage !== "build") return false;
   if (!bp.dim) { try { bp.dim = bot.dimension.id; } catch {} } // buildPlan次元ガード (cycle0821): dim 欠落の計画は現在次元を採用して捨てない (移行形)
@@ -4704,7 +4723,7 @@ function tickBuild(bot, owner, r, ctx) {
 function tryFactoryRequest(p, bot, r, rawText) {
   if (!gateFactory(rawText).fire) return false;
   let goalItem = null;
-  try { const o = parseOrder(rawText); if (o?.target?.item) goalItem = o.target.item; } catch {}
+  try { const o = parseOrder(rawText, { ir: null }); if (o?.target?.item) goalItem = o.target.item; } catch {}
   if (!goalItem) for (const [alias, id] of Object.entries(GOAL_ALIASES)) { if (rawText.includes(alias)) { goalItem = id; break; } }
   if (!goalItem) { say(p, bot, "自動化の対象が分かりませんでした。対象の名前を入れて、もう一度どうぞ", true); return true; }
   const design = designFactory({ item: goalItem });
@@ -6130,7 +6149,7 @@ function handleChatMessage(p, rawIn) {
 
   // ① ミッション操作コマンド（調停より優先）
   if (r.mission && r.mission.status === "active") {
-    if (gateCancel(raw).fire) { system.run(() => { cancelMission(bot, p, r); try { conv.hear(raw, "mission_cancel"); } catch {} }); return; }
+    if (gateCancel(und?.normalized || raw).fire) { system.run(() => { cancelMission(bot, p, r); try { conv.hear(raw, "mission_cancel"); } catch {} }); return; }
     if (/進捗|どうなってる|状況は/.test(raw)) {
       const s = missionSummary(r.mission); const cs = s?.currentStep;
       system.run(() => { say(p, bot, `進捗です。${nameOfItem(s.target)}${cs ? ` ${cs.have}/${cs.need}` : ""}。段階は ${s.stepsDone}/${s.stepsTotal} まで進んでいます`, true); try { conv.hear(raw, "mission_status"); } catch {} });
@@ -6138,12 +6157,12 @@ function handleChatMessage(p, rawIn) {
     }
   }
   // PENDING-CANCEL-SUSPENDED-GAP-01: suspended は① (active 限定) と①.4 (!mission) の両方から落ち、中止が届かなかった。単発の suspended に限り cancelMission (保留も畳む) へ届ける
-  if (!r.longtask && r.mission && r.mission.status === "suspended" && gateCancel(raw).fire) {
+  if (!r.longtask && r.mission && r.mission.status === "suspended" && gateCancel(und?.normalized || raw).fire) {
     system.run(() => { cancelMission(bot, p, r); try { conv.hear(raw, "mission_cancel"); } catch {} });
     return;
   }
   // ①.4 E-02: 仕事が無く条件保留だけがある状態でも、中止発話で保留を取り下げられる出口
-  if (!r.mission && r.pendingConditionOrder && gateCancel(raw).fire) {
+  if (!r.mission && r.pendingConditionOrder && gateCancel(und?.normalized || raw).fire) {
     clearPendingCondition(bot, r);
     system.run(() => { say(p, bot, "分かりました。条件の指示は取り下げました", true); try { conv.hear(raw, "pending_condition_cancel"); } catch {} });
     return;
@@ -6207,7 +6226,7 @@ function handleChatMessage(p, rawIn) {
   try {
     const pc = conv && conv.getPendingClarify ? conv.getPendingClarify() : null;
     if (pc) {
-      const res = resumeClarifyOrder(pc, und?.normalized || raw);
+      const res = resumeClarifyOrder(pc, und?.normalized || raw, langIR);
       if (res.action === "cancelled") {
         conv.clearPendingClarify("cancelled"); persistConv(bot, r);
         system.run(() => { say(p, bot, "分かりました。なかったことにします", true); try { conv.hear(raw, "clarify_cancel"); } catch {} });
@@ -6237,11 +6256,11 @@ function handleChatMessage(p, rawIn) {
   } catch {}
 
   // ② 工場自動化リクエスト
-  if (tryFactoryRequest(p, bot, r, raw)) { try { conv.hear(raw, "factory"); } catch {} return; }
+  if (tryFactoryRequest(p, bot, r, und?.normalized || raw)) { try { conv.hear(raw, "factory"); } catch {} return; }
 
   // ③ 提案収集
   const proposals = [];
-  let parsed = null; try { parsed = parseOrder(und?.normalized || raw); } catch {}
+  let parsed = null; try { parsed = parseOrder(und?.normalized || raw, { ir: langIR }); } catch {}
   try { r.lastLangIR = langIR ? { ir: langIR, cmp: compareLangIR(langIR, parsed), at: now } : null; } catch { r.lastLangIR = null; } // R01 U1
   // P5-R03 (cyc2584): 参照で聞き返しになった注文だけ、会話状態の表示名で置換して再解析する (解決できなければ従来どおり聞き返し)
   try {
@@ -6249,7 +6268,7 @@ function handleChatMessage(p, rawIn) {
       const ref = conv?.resolveReference ? conv.resolveReference(raw) : null;
       if (ref && (ref.kind === "item" || ref.kind === "enemy") && ref.target?.name) {
         const replaced = String(und?.normalized || raw).replace(/さっきの|あの|その|それ|あれ/, ref.target.name);
-        const reparsed = parseOrder(replaced);
+        const reparsed = parseOrder(replaced, { ir: null });
         if (reparsed && reparsed.kind !== "clarify") parsed = reparsed;
       }
     }
@@ -6278,7 +6297,7 @@ function handleChatMessage(p, rawIn) {
       return;
     }
     if (co && co.rest) {
-      const restParsed = parseOrder(co.rest);
+      const restParsed = parseOrder(co.rest, { ir: null });
       if (restParsed && restParsed.kind !== "clarify" && restParsed.target) {
         const area = { x: co.x, y: co.y, z: co.z, dim: (() => { try { return bot.dimension.id; } catch { return null; } })() };
         const ord = { ...restParsed, area, raw };
@@ -6288,9 +6307,9 @@ function handleChatMessage(p, rawIn) {
     }
   } catch {}
   // 0-C7 (cycle1337): 未対応の依頼は知識・計算・別作業へ流さず、その場で「できないこと」を返す (調停より前)
-  const uns = (() => { try { return detectUnsupportedIntent(raw, { parsedKind: parsed?.kind ?? null, hasTarget: !!parsed?.target }); } catch { return null; } })();
+  const uns = (() => { try { return detectUnsupportedIntent(und?.normalized || raw, { parsedKind: parsed?.kind ?? null, hasTarget: !!parsed?.target }); } catch { return null; } })();
   if (uns) { system.run(() => { say(p, bot, uns.reply, true); try { conv.hear(raw, "unsupported_" + uns.kind); } catch {} }); return; }
-  const ordProp = (isHowToRequest(raw) || classifyNonCommand(raw)) ? null : adaptOrder(parsed); if (ordProp) proposals.push(ordProp);
+  const ordProp = (isHowToRequest(und?.normalized || raw) || classifyNonCommand(und?.normalized || raw)) ? null : adaptOrder(parsed); if (ordProp) proposals.push(ordProp);
   let latest = null; try { latest = detectLatestTopic(raw); } catch {}
   if (latest) {
     let line = null; try { line = pickHonestyLine(latest, r.usedHonesty || []); } catch {}
