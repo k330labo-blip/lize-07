@@ -70,7 +70,8 @@ import { createOwnerfalltrackState, noteOwnerfalltrack, ownerfalltrackCurrent } 
 import { createFallLandState, onVerticalStep, falllandCurrent } from "./fallland_math.js";
 import { createLandEnvState, noteLandEnv, landEnvCurrent } from "./land02_math.js"; // POLISH-ANIM-LAND-02 (cycle0252): 着地表現の環境差 (記録のみ先行・実機確認待ち)
 import { createRoutecheckState, noteRoutecheck, sampleRoutecheck } from "./routecheck_math.js";
-import { createInspectAgg, recordInspectEval, summarizeInspectAgg, formatInspectSummaryLines } from "./goap_inspect_agg.js"; // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ (挙動不変) / S0-1.5 (cycle0252): 表示読み手
+import { createInspectAgg, recordInspectEval, summarizeInspectAgg, formatInspectSummaryLines } from "./goap_inspect_agg.js";
+import { createInspectSuppress, decideInspectSuppress } from "./goap_inspect_suppress.js"; // Phase6 P6-04 R-7 (cyc2598): 反復抑制の影判定 (段Aは記録のみ・読み手なし) // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ (挙動不変) / S0-1.5 (cycle0252): 表示読み手
 import { stashWorkProgress, takeStashedLeft, clearStashFor } from "./work_stash_math.js"; // A06-03 (cycle0224): r.work 差替で失われる掘削進捗の退避/復元 (純粋核)
 import { createCombatEndState, noteCombatEnd, sampleCombatEnd } from "./combatend_math.js"; // POLISH-ANIM-COMBATEND-01 (cycle0224): 戦闘終了確定時の息継ぎ (表示層のみ・実機確認待ち)
 import { createYieldState, noteYield, sampleYield } from "./yield_math.js"; // POLISH-ANIM-YIELD-01 (cycle0153): 狭い通路での半歩の譲り (表示層のみ・実機確認待ち) // POLISH-ANIM-ROUTECHECK-01 (cycle0117): 長距離移動中の進路確認 (表示層のみ・実機確認待ち) // POLISH-ANIM-FALLLAND-01 (cycle0057): 落下ポーズ+着地クッション (表示層のみ・実機確認待ち)
@@ -974,6 +975,25 @@ function buildContext(bot, owner) {
   pollEquipBreakage(bot, r);
   c.x.weaponBroke = Date.now() < (r.weaponBrokeUntil || 0);
   c.x.armorBroke = Date.now() < (r.armorBrokeUntil || 0);
+  // P6-01a (cyc2597): 破損/危機域スロットに対する所持予備の有無をスロット名配列で供給 (planner の viable 用)
+  // 予備判定は classifyItem 優先 (slotForItem は武器/道具で null を返すため Mainhand を検出できない)
+  c.x.equipSpareSlots = [];
+  c.x.maintainEquipCooling = Date.now() < (r.maintainEquipRetryUntil || 0);
+  try {
+    const slotOfId = (tid) => { try { return eqCore?.classifyItem?.(tid)?.slot || eqCore?.slotForItem?.(tid) || null; } catch { return null; } };
+    const invIds = Object.keys(countInv(bot) || {});
+    const hasSpareFor = (slot, curId) => invIds.some((tid) => tid !== curId && slotOfId(tid) === slot);
+    if (eqCore && (c.x.weaponBroke || (typeof c.x.weaponDurabilityPct === "number" && c.x.weaponDurabilityPct < 0.15))) {
+      let curId = null; try { curId = eqCore.getEquipped("Mainhand")?.typeId || null; } catch {}
+      if (hasSpareFor("Mainhand", curId)) c.x.equipSpareSlots.push("Mainhand");
+    }
+    if (eqCore && c.x.armorBroke) {
+      for (const slot of ["Head", "Chest", "Legs", "Feet"]) {
+        let cur = null; try { cur = eqCore.getEquipped(slot); } catch {}
+        if (!cur && hasSpareFor(slot, null)) c.x.equipSpareSlots.push(slot);
+      }
+    }
+  } catch { c.x.equipSpareSlots = []; }
   c.x.scanOk = scanOk;
   c.x.invOk = !!invOf(bot);
   // Phase1 Phase A: 観測メタの並行露出（追加のみ・既存フィールドと挙動は不変）。新規の読み手は 999/-1 を直接見ず obs と併せて解釈する
@@ -1578,6 +1598,34 @@ function tickAutonomy(bot, owner, ctx, effMove) {
       break; }
     case "explore_nearby": wanderTo(r, bot, owner); break;
     case "return_home": { const h = homeOf(bot); const ep = homeEntryPoint(bot, h); if (ep) r.target = ep; else { try { r.target = behindOf(owner, 2); } catch {} } break; }
+    case "maintain_equip": {
+      // P6-01a (cyc2597): 所持予備への持替えだけを行う。新規クラフト/調達は bootstrap・長期タスク計画の仕事。
+      let swappedAny = false, attempted = false;
+      try {
+        const core = equipCoreOf(bot, r);
+        const slots = Array.isArray(ctx.x?.equipSpareSlots) && ctx.x.equipSpareSlots.length ? ctx.x.equipSpareSlots : ["Mainhand", "Head", "Chest", "Legs", "Feet"];
+        if (core) {
+          const slotOfId = (tid) => { try { return core.classifyItem?.(tid)?.slot || core.slotForItem?.(tid) || null; } catch { return null; } };
+          const invIds = Object.keys(countInv(bot) || {});
+          for (const slot of slots) {
+            let cur = null; try { cur = core.getEquipped(slot); } catch {}
+            const curId = cur?.typeId || null;
+            if (curId && slot === "Mainhand" && ctx.x?.weaponBroke && !(typeof ctx.x?.weaponDurabilityPct === "number" && ctx.x.weaponDurabilityPct < 0.15)) { r.weaponBrokeUntil = 0; continue; }
+            const needSwap = !curId || (slot === "Mainhand" && typeof ctx.x?.weaponDurabilityPct === "number" && ctx.x.weaponDurabilityPct < 0.15);
+            if (!needSwap) continue;
+            const cand = invIds.find((tid) => tid !== curId && slotOfId(tid) === slot);
+            if (!cand) continue;
+            attempted = true;
+            let okSwap = false;
+            try { const sr = core.setEquip(slot, { typeId: cand, amount: 1 }); okSwap = !!sr?.ok; if (okSwap) { try { core.refresh(); } catch {} try { okSwap = core.getEquipped(slot)?.typeId === cand; } catch { okSwap = false; } } } catch { okSwap = false; }
+            if (okSwap) { swappedAny = true; if (slot === "Mainhand") r.weaponBrokeUntil = 0; else r.armorBrokeUntil = 0; }
+          }
+        }
+      } catch {}
+      if (!swappedAny) {
+        try { r.maintainEquipRetryUntil = Date.now() + 30000; if (attempted) noteFail(bot, "planner:maintain_equip_failed", new Error("spare swap failed")); } catch {}
+      }
+      break; }
     case "rest_recover": {
       const h = homeOf(bot);
       if (!h) {
@@ -4437,6 +4485,7 @@ function tickMission(bot, owner, ctx, scan) {
         try { const need1 = (r.lastPlanInspect?.needs || []).find((n) => n && n.via === "inspect_block_near" && typeof n.item === "string" && n.item); if (need1) inspectBlockNear(bot, r, need1.item); } catch {}
         // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ。別 try で1点だけ接続し、戻り値は分岐・計画・ゲートへ渡さない。clearPlanRecords には登録しない (mission 終了で集計が消えないため)
         try { if (!r.inspectAgg) r.inspectAgg = createInspectAgg(); recordInspectEval(r.inspectAgg, r.lastPlanInspect); } catch {}
+        try { if (!r.inspectSuppress) r.inspectSuppress = createInspectSuppress(); r.lastInspectSuppress = decideInspectSuppress(r.inspectSuppress, r.lastPlanInspect); } catch {}
       };
       const runner = r.planRunner;
       let issuedAsync = false;

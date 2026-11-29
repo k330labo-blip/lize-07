@@ -181,6 +181,22 @@ function restViable(c) {
 }
 function guardViable(c) { return true; } // 警戒は位置取り自体が作用で、資源・拠点を要しない
 
+// P6-01a (cyc2597): 装備維持。閾値は bootstrap の DURABILITY_CRITICAL (0.15) と揃える (二重基準を作らない)。
+// 対象は「破損した」か「残耐久が危機域」の装備で、所持済み予備がある場合だけ (viable が担保)。
+// 新規クラフト/調達はしない (それは bootstrap・長期タスク計画の仕事)。
+function uMaintainEquip(c) {
+  const broke = per(c, "weaponBroke", false) || per(c, "armorBroke", false);
+  if (broke) return 0.92;
+  const w = num(per(c, "weaponDurabilityPct", 1), 1), a = num(per(c, "armorDurabilityPct", 1), 1);
+  if (Math.min(w, a) < 0.15) return 0.78;
+  return 0;
+}
+function maintainEquipViable(c) {
+  if (per(c, "maintainEquipCooling", false)) return false;
+  const spares = per(c, "equipSpareSlots", null);
+  if (!Array.isArray(spares)) return true;
+  return spares.length > 0;
+}
 function uRestRecover(c) {
   const hp = num(c.self?.hpPct, 1);
   if (hp >= 0.95) return 0;
@@ -235,6 +251,7 @@ function uIdleNearOwner(c) {
 // ---------- 目標定義（配列順 = 同点時の優先順） ----------
 export const GOALS = [
   { id: "rest_recover", score: uRestRecover, noDecay: true, viable: restViable, reason: () => "少し、休ませてください。……無理は、しません" },
+  { id: "maintain_equip", score: uMaintainEquip, noDecay: true, viable: maintainEquipViable, reason: () => "装備が限界です。予備へ持ち替えます" },
   { id: "guard_owner", score: uGuardOwner, noDecay: true, viable: guardViable, reason: () => "敵影を確認。あなたの周囲を固めます" },
   { id: "pickup_drops", score: uPickupDrops, reason: (c) => num(c.drops?.ownerDroppedDist, -1) >= 0 ? "あなたの落とし物です。先に回収します" : "落ちている物を回収します。放置は、勿体ないので" },
   { id: "deposit_at_home", score: uDepositAtHome, reason: () => "荷物がいっぱいです。拠点へ預けてきます" },
