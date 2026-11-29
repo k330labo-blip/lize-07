@@ -329,7 +329,9 @@ function f1ResumeDecision(bot, r) {
   const m = r.mission, now = Date.now(), cur = f1ProgressSnap(bot, r), prev = r.f1ProgSnap || null;
   const lb = r.lastBreak; cur.breakAt = (lb && lb.ok === true && typeof lb.at === "number") ? lb.at : 0;
   if (!prev) { r.f1ProgSnap = cur; r.f1NoProgResumes = 0; r.f1ProgAt = now; return (m.suspendCount || 0) >= F1_SUSPEND_TOTAL_BACKSTOP ? "terminate" : "resume"; }
-  if (f1Progressed(prev, cur) || cur.breakAt > (prev.breakAt || 0)) { r.f1NoProgResumes = 0; m.suspendCount = 0; r.f1ProgAt = now; } else r.f1NoProgResumes = (r.f1NoProgResumes || 0) + 1;
+  if ((m.suspendCount || 0) >= F1_SUSPEND_TOTAL_BACKSTOP) return "terminate"; // F1-BREAKAT-BLIND-01 是正 (b)+: backstop を !prev 初回だけでなく毎回評価する (snap 保持中の再開ループにも出口を持たせる)
+  const snapProg = f1Progressed(prev, cur), breakProg = cur.breakAt > (prev.breakAt || 0);
+  if (snapProg) { r.f1NoProgResumes = 0; m.suspendCount = 0; r.f1ProgAt = now; } else if (breakProg) { r.f1NoProgResumes = 0; r.f1ProgAt = now; } else r.f1NoProgResumes = (r.f1NoProgResumes || 0) + 1;
   r.f1ProgSnap = { ...cur, y: Math.min(prev.y, cur.y), tSteps: Math.max(prev.tSteps, cur.tSteps), sK: Math.max(prev.sK, cur.sK), breakAt: Math.max(prev.breakAt || 0, cur.breakAt) };
   if (!r.f1ProgAt) r.f1ProgAt = now;
   return now - r.f1ProgAt > F1_NO_PROGRESS_MS ? "terminate" : "resume";
@@ -2895,7 +2897,7 @@ function findMissionTarget(bot, r, scan, step, scanUnknown = false) {
   const tail = String(target || "").split(":").pop();
   if ((step.type === "gather_block" || step.type === "side_collect") && (tail === "log" || tail.endsWith("_log"))) {
     const ids = allowedLogIds(target, LOG_BLOCK_IDS);
-    try { if (Array.isArray(r.treeCands) && r.treeCands.length) { const liveT = []; for (const c of r.treeCands) { let t = null; try { t = bot.dimension.getBlock(c.loc)?.typeId || null; } catch {} if (t && t === c.typeId && ids.includes(t)) liveT.push({ loc: c.loc, typeId: t }); else if (!t) liveT.push(c); } const liveTB = filterBanned(liveT, r.mBanKey, r.mBanUntil, Date.now()); r.treeCands = liveTB.filter((c) => { try { return !!bot.dimension.getBlock(c.loc)?.typeId; } catch { return true; } }); const treeSel = r.workBan ? filterWorkBanned(liveTB, r.workBan, Date.now()) : liveTB; const tp = veinPickNearest(treeSel, bot.location); if (tp) return { found: true, kind: "block", loc: tp.loc, typeId: tp.typeId, detail: { state: "present", via: "tree" } }; } } catch {} // 0-D3 R1 + LOG-SCAN-BAN-SHADOW-01 (cyc2456): 鉱脈型ガードつき workBan で選定
+    try { if (Array.isArray(r.treeCands) && r.treeCands.length) { const liveT = []; for (const c of r.treeCands) { let t = null; try { t = bot.dimension.getBlock(c.loc)?.typeId || null; } catch {} if (t && t === c.typeId && ids.includes(t)) liveT.push({ loc: c.loc, typeId: t }); else if (!t) liveT.push(c); } const liveTB = filterBanned(liveT, r.mBanKey, r.mBanUntil, Date.now()); const liveReadable = liveTB.filter((c) => { try { return !!bot.dimension.getBlock(c.loc)?.typeId; } catch { return true; } }); r.treeCands = liveReadable; const treeSel = r.workBan ? filterWorkBanned(liveReadable, r.workBan, Date.now()) : liveReadable; const tp = veinPickNearest(treeSel, bot.location); if (tp) return { found: true, kind: "block", loc: tp.loc, typeId: tp.typeId, detail: { state: "present", via: "tree" } }; } } catch {} // 0-D3 R1 + LOG-SCAN-BAN-SHADOW-01 (cyc2456): 鉱脈型ガードつき workBan で選定
     // v0.4.64: 全樹種を1回の走査で確定させる (scanBlocksNear)。どれか1種でも stale なら一括走査し、
     // 全種の状態が必ず揃うため pending は発生しない。unknown (走査失敗過半) の扱いは従来どおり。
     if (ids.some((id) => scanCachePeek(r, id).state === "stale")) scanBlocksNear(bot, r, ids);

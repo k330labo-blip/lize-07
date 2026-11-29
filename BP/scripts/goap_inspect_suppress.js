@@ -37,7 +37,7 @@ export function decideInspectSuppress(state, rec) {
       const e = state.byKey[k];
       if (at !== null && typeof e.lastSeenAt === "number" && Number.isFinite(e.lastSeenAt)
           && at - e.lastSeenAt > R7_MAX_COOLDOWN_MS) {
-        e.streak = 0; e.cooldownUntil = null;
+        delete state.byKey[k]; // R7-SUPPRESS-KEYSAT-01 (cyc2626): 失効時にエントリを削除しスロットを解放する
       }
     }
     const allowed = [], suppressed = [];
