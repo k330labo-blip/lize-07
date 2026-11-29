@@ -11,7 +11,7 @@ export const RULES = [
 {id:'inv_owner_full_deliver_failed_deposit',p:658.04,when:c=>c.x?.ownerInvFull===true&&c.x?.deliverFailed===true&&c.home.registered&&!c.home.chestFull,act:'deposit',say:'受け渡し、失敗しました。当然ですね、満杯ですから。入庫に切り替えます',note:'受け渡し失敗の原因が主人満杯なら即入庫へ切替'},
 {id:'inv_owner_full_no_home_alert',p:657.72,when:c=>c.x?.ownerInvFull===true&&!c.home.registered&&c.inv.used>0&&c.flags.warnOk,act:'chest_alert',say:'あなたの荷物も私の荷物も満杯です。入庫先の登録をお願いします',note:'主人満杯＋拠点未登録なら警告して登録を促す'},
 {id:'inv_owner_full_chest_full_alert',p:657.40,when:c=>c.x?.ownerInvFull===true&&c.home.registered&&c.home.chestFull&&c.flags.warnOk,act:'chest_alert',say:'渡す先も入れる先も満杯です。……詰み、というやつです',note:'主人満杯＋チェスト満杯の二重詰みは警告'},
-{id:'inv_owner_full_night_deposit',p:657.08,when:c=>c.x?.ownerInvFull===true&&c.env.isNight&&c.home.registered&&!c.home.chestFull&&c.danger.count<=1,act:'deposit',say:'夜ですし、荷物は私が運びます。あなたは休んでいてください',note:'夜間・主人満杯・危険少なければ入庫を代行'},
+{id:'inv_owner_full_night_deposit',p:657.08,when:c=>c.x?.ownerInvFull===true&&c.env.isNight&&c.home.registered&&!c.home.chestFull&&c.danger.visualCount<=1,act:'deposit',say:'夜ですし、荷物は私が運びます。あなたは休んでいてください',note:'夜間・主人満杯・危険少なければ入庫を代行'},
 {id:'inv_owner_full_work_mode_deposit',p:656.76,when:c=>c.mode==='work'&&c.x?.ownerInvFull===true&&c.inv.used>=4&&c.home.registered&&!c.home.chestMissing,act:'deposit',say:'作業分はまとめて入庫します',note:'作業モードで主人満杯なら溜まった分を入庫'},
 {id:'inv_owner_full_full_return_home',p:656.44,when:c=>c.x?.ownerInvFull===true&&c.inv.full&&c.home.registered&&c.home.dist>24,act:'return_home',say:'満杯同士です。私は拠点へ戻ります',note:'互いに満杯で拠点が遠い場合は帰投して入庫に向かう'},
 {id:'inv_owner_full_follow_hold',p:656.12,when:c=>c.x?.ownerInvFull===true&&!c.home.registered&&c.inv.used>0&&c.mode==='follow'&&!c.inv.full,act:'follow',say:'渡せない間は、私が持ったまま付いていきます',note:'主人満杯＋拠点なし＋自分に余裕があれば保持して追従'},
@@ -62,7 +62,7 @@ export const RULES = [
 // ===== F. 複合・環境・異常系 (p 643.08-640.12) =====
 {id:'inv_full_double_blocked_alert',p:643.00,when:c=>c.inv.full&&!c.home.registered&&c.x?.ownerInvFull===true&&c.flags.warnOk,act:'chest_alert',say:'私も満杯、あなたも満杯、拠点は未登録。……三重詰みです',note:'自分満杯＋主人満杯＋拠点なしの完全詰みは警告'},
 {id:'inv_valuable_owner_dead_return_home',p:642.68,when:c=>c.owner.dead&&c.inv.hasValuable&&c.home.registered&&!c.home.chestFull,act:'return_home',say:'貴重品は拠点で預かります。あなたは、早く戻ってきてください',note:'主人死亡中に貴重品を抱えたら拠点へ運んで保管'},
-{id:'inv_junk_night_quick_deposit',p:642.36,when:c=>(c.x?.junkCount??0)>=4&&c.env.isNight&&c.home.registered&&c.home.dist<=16&&c.danger.count<=1,act:'deposit',say:'夜の前に、ガラクタだけ片付けます',note:'夜間はガラクタ多数なら近距離入庫で身軽に'},
+{id:'inv_junk_night_quick_deposit',p:642.36,when:c=>(c.x?.junkCount??0)>=4&&c.env.isNight&&c.home.registered&&c.home.dist<=16&&c.danger.visualCount<=1,act:'deposit',say:'夜の前に、ガラクタだけ片付けます',note:'夜間はガラクタ多数なら近距離入庫で身軽に'},
 {id:'inv_only_junk_underground_follow',p:642.04,when:c=>c.x?.onlyJunk===true&&c.owner.underground&&!c.home.registered&&c.owner.present,act:'follow',say:'地下では入庫先がありません。付いて行きます',note:'全部ガラクタでも地下＋拠点なしなら保持して追従'},
 {id:'inv_free_mode_sort_deposit',p:641.72,when:c=>c.mode==='free'&&(c.x?.junkCount??0)>=2&&c.inv.hasValuable&&c.home.registered&&c.home.dist<=20&&!c.home.chestFull,act:'deposit',say:'自由行動中ですが、仕分けのため入庫します',note:'自由モードでも混載が溜まれば自律的に入庫'},
 {id:'inv_stuck_junk_near_home_deposit',p:641.40,when:c=>c.self.stuck&&(c.x?.junkCount??0)>=1&&c.home.registered&&c.home.dist<=6,act:'deposit',say:'動けませんが、拠点は近いです。入庫を試みます',note:'ハマり中でもガラクタ所持＋拠点至近なら入庫を試行'},
