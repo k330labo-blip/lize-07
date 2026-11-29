@@ -2314,7 +2314,7 @@ function tickSustainDescent(bot, owner, r, ctx) {
       missionActive: !!(r.mission && r.mission.status === "active"), longtaskActive: !!r.longtask,
       existingLeg: r.mineLeg, spiralActive: !!(r.spiral && r.mineLeg && r.spiral.key === `${r.mineLeg.item || ""}@${r.mineLeg.depth ?? ""}`),
       driving: !!r.sustainDescent,
-      suspendAgeMs: (r.sustainSuspendedAt && !r.sustainUserStopped) ? Date.now() - r.sustainSuspendedAt : null }); // SUSTAIN-END-01: ユーザー中止の保留は自動再開しない
+      suspendAgeMs: (r.sustainSuspendedAt && !r.sustainUserStopped && !(st && st.stopped)) ? Date.now() - r.sustainSuspendedAt : null }); // SUSTAIN-END-01/SUSTAIN-STOP-PERSIST-01: ユーザー中止の保留は自動再開しない // SUSTAIN-END-01: ユーザー中止の保留は自動再開しない
     if (dec.action === "none") return false;
     if (dec.action === "revive") { r.sustainSuspendedAt = null; r.sustain = { ...st, phase: "resume_check" }; persistSustain(bot, r, true); return false; } // resume_check 経由で次元再確認を通す (保存された予定の直接実行はしない S2/S5 を維持)。駆動は次 tick の drive が担う
     if (dec.action === "suspend") { r.sustainDescent = null; r.spiral = null; if (bestPickLevel(bot) === 0 && tickSustainTool(bot, owner, r, ctx)) return true; suspendSustainState(bot, r); return false; } // 単位2-e: ツルハシ喪失が原因なら保留でなく再作成へ。それ以外は従来どおり E5 で保持する // E5: 鉱場状態は保存形で保持する
@@ -2324,6 +2324,9 @@ function tickSustainDescent(bot, owner, r, ctx) {
       if (st.phase !== "at_depth") { r.sustain = { ...st, phase: "at_depth" }; persistSustain(bot, r, true); }
       return false; // 深度到達後の枝坑幾何 (間隔3・枝長16) は単位2-c が担う。本単位はここで手を離す
     }
+    // SUSTAIN-DIM-GUARD-01 (v0.5.304 追補): active の降下途中を含め、駆動 (tickBranchMine) の直前に鉱場の次元を照合する。
+    // 別次元では一度も掘らずに保留へ倒す (E5)。resume_check の既存照合より前に置き、全 phase で同じ判定にする。
+    if (sustainDimMismatch(bot, st)) { r.sustainDescent = null; r.spiral = null; if (r.mineLeg && r.mineLeg.sustain) r.mineLeg = null; noteFail(bot, "sustain:dim_mismatch", new Error("descent")); suspendSustainState(bot, r); return true; }
     // drive: resume_check なら単位2-a の計画をここで消費し、現状態の読み直し (次元一致) を通してから降下する (保存された予定をそのまま実行しない S2/S5)
     if (st.phase === "resume_check") {
       takeSustainResumePlan(r); // recheck_site → return_to_site → resume_work の消費 (戻り値の steps は tickBranchMine 駆動が resume_work に相当する)
@@ -2387,18 +2390,24 @@ function tickSustainEnd(bot, owner, r) {
 // 幾何は sustain_math (pitLayerCells: 層ごとの蛇行順、外周の螺旋段を床として残す) が単一の正。掘削は通常の作業層
 // (startWork/tickWork: 立ち位置・掘削ゲート・溶岩安全層) へ委ね、直書きしない。人工物・容器・構造物・岩盤は掘らない。
 // E3: 掘る層かその上の面に液体が見えたら進めず保留 (decideLayerHazard)。層を掘り終えたら、新しく露出した外壁の鉱石を拾ってから次の層へ。
+// SUSTAIN-DIM-GUARD-01 (v0.5.304): 稼働中 (at_depth) も移動・掘削・保管の直前に鉱場の次元を照合する。
+// 別次元では動かず保留へ倒す (E5)。保留は通常保留なので、元の次元へ戻れば revive→resume_check の既存経路で再開する。
+function sustainDimMismatch(bot, st) {
+  try { const cur = String(bot.dimension?.id || ""); const want = st?.origin?.dim; if (!want || !cur) return false; return !(cur === want || cur.endsWith(want) || want.endsWith(cur)); } catch { return false; }
+}
 function tickSustainPit(bot, owner, r, ctx) {
   try {
     const st = r.sustain;
     if (!st || st.kind !== "pit") return false;
     const now = Date.now();
-    if (st.phase === "suspended") { if (r.sustainSuspendedAt && !r.sustainUserStopped && now - r.sustainSuspendedAt >= 60000) { r.sustain = { ...st, phase: "resume_check" }; r.sustainSuspendedAt = null; persistSustain(bot, r, true); } return false; }
+    if (st.phase === "suspended") { if (r.sustainSuspendedAt && !r.sustainUserStopped && !st.stopped && now - r.sustainSuspendedAt >= 60000) { r.sustain = { ...st, phase: "resume_check" }; r.sustainSuspendedAt = null; persistSustain(bot, r, true); } return false; }
     if (st.phase === "resume_check" || st.phase === "active") {
       const curDim = String(bot.dimension?.id || "");
       if (st.origin?.dim && curDim && curDim !== st.origin.dim && !curDim.endsWith(st.origin.dim)) return false; // 別次元では動かない (戻ったら再開)
       r.sustain = { ...st, phase: "at_depth" }; persistSustain(bot, r, true); return false;
     }
     if (st.phase !== "at_depth") return false;
+    if (sustainDimMismatch(bot, st)) { r.work = null; r.sustainStorage = null; r.target = null; noteFail(bot, "sustain:dim_mismatch", new Error("pit")); suspendSustainState(bot, r); return true; } // SUSTAIN-DIM-GUARD-01
     if (r.sustainStorage || ctx?.inv?.full) { if (tickSustainStorage(bot, owner, r, ctx)) return true; if (r.sustainStorage) return true; }
     if (r.sustainTool || bestPickLevel(bot) === 0) { if (tickSustainTool(bot, owner, r, ctx)) return true; if (r.sustainTool) return true; }
     if (r.mission && r.mission.status === "active") return false;
@@ -2415,32 +2424,39 @@ function tickSustainPit(bot, owner, r, ctx) {
     const skip = r.pitSkip;
     if (r.work) { tickWork(bot, owner, r, ctx); return true; } // 掘削中のセルを最後まで
     const pos = bot.location;
+    let unread = 0; // PIT-UNREAD-01 (v0.5.304): 読めなかった (未確認) セルと掘り終わった (空気) セルを分ける。未確認が残る層は完了させない
     const minable = (c) => {
       const k = `${c.x},${c.y},${c.z}`; if (skip.keys.has(k)) return null;
-      let b = null; try { b = dim.getBlock(c); } catch { return null; }
-      if (!b || b.typeId === "minecraft:air" || b.isLiquid) return null;
+      let b = null; try { b = dim.getBlock(c); } catch { unread++; return null; }
+      if (!b || typeof b.typeId !== "string") { unread++; return null; }
+      if (b.typeId === "minecraft:air" || b.isLiquid) return null;
       const id = b.typeId;
       if (id === "minecraft:bedrock" || isArtificialId(id) || isContainerBlock(id) || structureGuard(dim, c) || requiredPickLevel(id) > bestPickLevel(bot)) { skip.keys.add(k); return null; }
       return { ...c, typeId: id };
     };
     let next = null, bestD = Infinity;
     for (const c of cells) { const m = minable(c); if (!m) continue; const d = Math.hypot(c.x + 0.5 - pos.x, c.y - pos.y, c.z + 0.5 - pos.z); if (d < bestD) { bestD = d; next = m; } }
+    if (!next && unread > 0) { r.target = null; return true; } // PIT-UNREAD-01: 未確認セルが残る間は層を進めない (読めるまで待つ。長引けば SUSTAIN-END の5分無進捗で打ち切り)
     if (!next) {
       // 層の掘り終わり: 外壁で新しく露出した鉱石 (内側が空いた面) を拾う
       if (!skip.wall) {
+        let wallUnread = 0;
         skip.wall = [];
         const ox = Math.floor(st.origin.x), oz = Math.floor(st.origin.z), y = Math.floor(st.origin.y) - layer;
         for (let i = -1; i <= size; i++) for (const [dx, dz] of [[i, -1], [i, size], [-1, i], [size, i]]) {
           if ((dx === -1 || dx === size) && (dz === -1 || dz === size)) continue;
           const c = { x: ox + dx, y, z: oz + dz };
-          let b = null; try { b = dim.getBlock(c); } catch {}
-          if (b && /_ore$/.test(b.typeId || "") && !lavaNear(dim, c)) skip.wall.push({ ...c, typeId: b.typeId });
+          let b = null; try { b = dim.getBlock(c); } catch { b = null; }
+          if (!b || typeof b.typeId !== "string") { wallUnread++; continue; }
+          if (/_ore$/.test(b.typeId) && !lavaNear(dim, c)) skip.wall.push({ ...c, typeId: b.typeId });
         }
+        if (wallUnread > 0) { skip.wall = null; r.target = null; return true; } // PIT-UNREAD-01: 外壁も未確認と区別する。読めるまで判定を確定しない
       }
       while (skip.wall.length) {
         const w = skip.wall[0];
-        let b = null; try { b = dim.getBlock(w); } catch {}
-        if (!b || b.typeId !== w.typeId) { skip.wall.shift(); continue; }
+        let b = null; try { b = dim.getBlock(w); } catch { b = null; }
+        if (!b || typeof b.typeId !== "string") { r.target = null; return true; } // PIT-UNREAD-01: 読めない間は待つ (掘り終わり扱いにしない)
+        if (b.typeId !== w.typeId) { skip.wall.shift(); continue; }
         if (startWork(bot, r, w)) { tickWork(bot, owner, r, ctx); return true; }
         skip.wall.shift();
       }
@@ -2533,6 +2549,7 @@ function tickSustainBranch(bot, owner, r, ctx) {
   try {
     const st = r.sustain;
     if (!st || st.phase !== "at_depth" || st.kind !== "branch") return false; // pit は tickSustainPit が担う (v0.5.303)
+    if (sustainDimMismatch(bot, st)) { r.sustainStorage = null; r.sustainReturn = null; r.target = null; if (r.mineLeg && r.mineLeg.sustain) r.mineLeg = null; r.spiral = null; noteFail(bot, "sustain:dim_mismatch", new Error("branch")); suspendSustainState(bot, r); return true; } // SUSTAIN-DIM-GUARD-01 (v0.5.304): 稼働中も鉱場の次元を照合する
     if (r.sustainStorage || ctx?.inv?.full) { if (tickSustainStorage(bot, owner, r, ctx)) return true; if (r.sustainStorage) return true; } // 単位2-d: 満杯時は幾何より先に保管を処理する。保管中は幾何へ進まない
     if (r.sustainTool || bestPickLevel(bot) === 0) { if (tickSustainTool(bot, owner, r, ctx)) return true; if (r.sustainTool) return true; } // 単位2-e (SUSTAIN-TOOL-REMAKE-01): ツルハシが無ければ幾何より先に再作成を処理する。再作成中は幾何へ進まない
     if (r.sustainReturn) { if (tickSustainReturn(bot, owner, r, ctx)) return true; if (r.sustainReturn) return true; } // 単位2-e: 保管で作業面を離れた後は、戻るまで掘らない
@@ -3673,7 +3690,7 @@ function refreshWarehouseCandidates(bot, r) {
 }
 function startLongTask(bot, owner, r, mo, plan, announce = true) {
   const ltName = (plan.target.name && !String(plan.target.name).includes(":")) ? plan.target.name : (mo.name || lname(plan.target.item)); // v0.4.67(外部): ID のまま表示しない
-  r.longtask = { target: plan.target.item, name: ltName, amount: plan.target.count, legs: plan.legs, legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], startedAt: Date.now(), baseForbiddenTargets: Array.isArray(mo.baseForbiddenTargets) ? mo.baseForbiddenTargets : null, tool: mo.tool ?? null, placement: mo.placement ?? null, window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null }; // 0-C4 (cyc2020): 長期タスクでも道具指定・設置位置を保持する (従来は脱落していた) / WINDOW-END-LONGTASK-SCOPE-01 (cyc2426): window 写しも保持する (saveLongTask の JSON 永続化に同梱され DP 往復でも落ちない)
+  r.longtask = { target: plan.target.item, name: ltName, amount: plan.target.count, legs: plan.legs, fallbackLegs: Array.isArray(plan.fallbackLegs) ? plan.fallbackLegs : null, legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], startedAt: Date.now(), baseForbiddenTargets: Array.isArray(mo.baseForbiddenTargets) ? mo.baseForbiddenTargets : null, tool: mo.tool ?? null, placement: mo.placement ?? null, window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null }; // 0-C4 (cyc2020): 長期タスクでも道具指定・設置位置を保持する (従来は脱落していた) / WINDOW-END-LONGTASK-SCOPE-01 (cyc2426): window 写しも保持する (saveLongTask の JSON 永続化に同梱され DP 往復でも落ちない)
   r.mission = null; clearPlanRecords(r); r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
   try { if (mo.tool) { applyRequestedTool(bot, owner, r, mo.tool); r.toolAppliedLegIdx = 0; } } catch {} // R-C4-1: 長期タスクでも指定道具を装備へ接続する (調達は plan の工程に任せ、ここでは装備のみ) / RG-6 (cyc2377): 開始時適用済みの印を立て、初回 tick での二重適用を防ぐ
   persistMission(bot, r, true); saveLongTask(bot, r);
@@ -4205,7 +4222,7 @@ function tickLongTask(bot, owner, r, ctx) {
       if (bc && oc && want > 0) {
         const used = consumeFrom(bc, lt.target, want);
         const n = used ? Object.values(used).reduce((a, v) => a + v, 0) : 0;
-        if (n > 0) { const left = addTo(oc, lt.target, n); delivered = n - left; if (left > 0) addTo(bc, lt.target, left); } // 入らなかった分は自分の手元へ戻す（消さない）
+        if (n > 0) delivered = giveUsedBreakdown(bc, oc, used); // GROUP-ALIAS-01 (v0.5.304): 消費した実ID内訳のまま渡す (総称 ID を生成しない)。入らなかった分は同じ内訳で手元へ戻す
       }
       if (have < lt.amount) {
         if (delivered > 0) completeLongTask(bot, owner, r, true, "", `長期タスク、ここまでです。${lt.name}は${lt.amount}個のうち${delivered}個しか集まらなかったので、その分をお渡ししました`);
@@ -4234,7 +4251,7 @@ function tickLongTask(bot, owner, r, ctx) {
     if (!toolCapReached) { try { const sub = planLongTask({ target: pickId, amount: 1, constraints: { forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) } }, countInv(bot), invDurabilityOf(bot)); if (sub && sub.feasible && sub.legs && sub.legs.length) ins = sub.legs; } catch {} }
     r.toolNeed = null; // 成否どちらでも消費する (同じ不足で毎tick差し込み続けない)
     if (!ins && toolCapReached) {
-      say(owner, bot, `長期タスクを中断しました。ツルハシを用意できませんでした`, true); return abortLongTask(bot, owner, r); // TOOLPREP-CAP-ORPHAN-01 (cyc2431) は TOOLCHAIN-LT-RESIDUE-01 (cyc2444) の共通畳みへ集約
+      if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。ツルハシを用意できませんでした`, true); return abortLongTask(bot, owner, r); // TOOLPREP-CAP-ORPHAN-01 (cyc2431) は TOOLCHAIN-LT-RESIDUE-01 (cyc2444) の共通畳みへ集約
     }
     if (ins) {
       lt.toolPrepFails = 0; r.toolPrepFailTotal = 0; // 成功で streak を解消する
@@ -4252,6 +4269,7 @@ function tickLongTask(bot, owner, r, ctx) {
     lt.toolPrepFails = (lt.toolPrepFails || 0) + 1; r.toolPrepFailTotal = lt.toolPrepFails;
     if (lt.toolPrepFails >= 3) {
       noteFail(bot, "longtask:tool_prep_exhausted", new Error(pickId));
+      if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true;
       say(owner, bot, `長期タスクを中断しました。${nameOfItem(pickId)}を用意する手順が、3回続けて組み立てられませんでした`, true);
       return abortLongTask(bot, owner, r);
     }
@@ -4276,7 +4294,7 @@ function tickLongTask(bot, owner, r, ctx) {
         if (f1ResumeDecision(bot, r) === "terminate") { noteFail(bot, "longtask:suspend_no_progress_exhausted", new Error(`${r.mission.suspendReason || ""}:${r.mission.suspendCount || 0}`)); }
         else { r.mission.status = "active"; r.mission.suspendReason = null; persistMission(bot, r, true); return false; }
       }
-      { say(owner, bot, `長期タスクを中断しました。${SUSPEND_JP[r.mission.suspendReason] || "進めなくなりました"}`, true); return abortLongTask(bot, owner, r); }
+      { if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。${SUSPEND_JP[r.mission.suspendReason] || "進めなくなりました"}`, true); return abortLongTask(bot, owner, r); }
     }
     else return false; // 実行中は tickMission に任せる
   }
@@ -4307,7 +4325,7 @@ function tickLongTask(bot, owner, r, ctx) {
         let ins = null;
         if (knownReason !== "cap_over" && !hasItem(bot, stationId) && leg.stationRepairs <= 3 && lt.legs.length <= 60) { try { const sub = planLongTask({ target: stationId, amount: 1, constraints: { forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) } }, countInv(bot), invDurabilityOf(bot)); if (sub && sub.feasible && sub.legs && sub.legs.length) ins = sub.legs; } catch {} }
         if (ins) { lt.legs.splice(lt.legIdx, 0, ...ins); saveLongTask(bot, r); continue; }
-        say(owner, bot, `長期タスクを中断しました。${leg.type === "smelt" ? "かまど" : "作業台"}を用意できませんでした`, true); return abortLongTask(bot, owner, r);
+        if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。${leg.type === "smelt" ? "かまど" : "作業台"}を用意できませんでした`, true); return abortLongTask(bot, owner, r);
       }
       const execLeg = shrinkLegToRemain(leg, countOfGroup(countInv(bot), leg.item)) || leg;
       const res = leg.type === "craft" ? executeCraftLeg(invOf(bot), execLeg) : executeSmeltLeg(invOf(bot), execLeg, restNeedsAfter(lt.legs, lt.legIdx));
@@ -4336,6 +4354,7 @@ function tickLongTask(bot, owner, r, ctx) {
         leg.repairs = (leg.repairs || 0) + 1;
         if (leg.repairs > 3 || lt.legs.length > 60) {
           noteFail(bot, "longtask:repair_exhausted", new Error(`${leg.item} missing ${res.missing}`));
+          if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true;
           say(owner, bot, `長期タスクを中断しました。${lname(res.missing)}の見積もりが合わず、材料を揃えきれませんでした`, true);
           return abortLongTask(bot, owner, r);
         }
@@ -4348,7 +4367,7 @@ function tickLongTask(bot, owner, r, ctx) {
         lt.legs.splice(lt.legIdx, 0, ...ins);
         saveLongTask(bot, r); continue;
       }
-      say(owner, bot, `長期タスクを中断しました。${res.reason || "工程に失敗しました"}`, true); return abortLongTask(bot, owner, r);
+      if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。${res.reason || "工程に失敗しました"}`, true); return abortLongTask(bot, owner, r);
     }
     lt.legIdx++;
   }
@@ -4359,6 +4378,26 @@ function tickLongTask(bot, owner, r, ctx) {
 // 従来は経路ごとに掃除が手書きされ、保留 (pendingAfterTool/pendingGearSet) の clear が全経路で漏れて
 // 無関係な次 mission の完了時に中断したはずの注文が復活していた。掃除範囲は8経路の和集合で
 // completeLongTask の正規形へ整列する。pendingAfterTool があった場合のみ、:2916 と同一文で破棄を明示する (RG-5 U1 先例)。
+// INVEST-FALLBACK-01 (v0.5.304 改): 効率投資の工程 (leg.invest) で詰まったら、長期タスクを中断せず必須計画 (fallbackLegs:
+// 採取に最低限要る道具だけ、無ければ素手) へ1回だけ切り替える。採取可能性は投資の成否に依存させない。
+// 既に持っている道具・材料を作る工程は飛ばす。切り替え後の失敗は通常どおり中断する (二重の救済はしない)。
+function ltInvestFallback(bot, owner, r) {
+  try {
+    const lt = r.longtask;
+    if (!lt || lt.fellBack || !Array.isArray(lt.fallbackLegs) || !lt.fallbackLegs.length) return false;
+    const leg = Array.isArray(lt.legs) ? lt.legs[lt.legIdx] : null;
+    if (!leg || !leg.invest) return false;
+    const inv = (() => { try { return countInv(bot); } catch { return {}; } })();
+    const legs = lt.fallbackLegs.map((l) => ({ ...l })).filter((l) => !(l.type === "craft" && /_(pickaxe|axe|shovel|hoe|sword)$/.test(l.item || "") && countOfGroup(inv, l.item) >= (l.need || 1)));
+    noteFail(bot, "longtask:invest_fallback", new Error(`${leg.type}:${leg.item}`));
+    if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); }
+    lt.legs = legs; lt.legIdx = 0; lt.fellBack = true; lt.fallbackLegs = null;
+    r.ltLegActive = false; r.mineLeg = null; r.spiral = null; r.f1ProgSnap = null; r.f1NoProgResumes = 0; r.f1ProgAt = 0;
+    saveLongTask(bot, r);
+    try { say(owner, bot, `効率のための道具の準備がうまくいかないので、今ある道具で${lt.name}を集めます`, true); } catch {}
+    return true;
+  } catch { return false; }
+}
 function abortLongTask(bot, owner, r) {
   const _pt = r.pendingAfterTool || null;
   if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); }
@@ -4415,6 +4454,18 @@ function handleMissionSay(bot, owner, r, d) {
 // O5-KURE-GIVE-01 (cyc2517): 対象個数だけの受け渡し。長期タスク deliver 相 (addTo 往復形) が正で、
 // transferFiltered (全量寄せ) は使わない (所持の余りまで渡すと give の契約に反する)。
 // 主人へ n 個入れ、入らなかった分はリゼへ戻す。戻り値は実際に渡せた個数。
+// GROUP-ALIAS-01 (v0.5.304, LizeBench 修正3 deliver_mix PASS 形): consumeFrom の内訳 { 実ID: 個数 } をそのまま相手へ加え、
+// 入らなかった分は同じ実IDで自分へ戻す (消さない・総称 ID を作らない)。戻り値は渡せた合計。
+function giveUsedBreakdown(from, to, used) {
+  let delivered = 0;
+  for (const [id, k] of Object.entries(used || {})) {
+    if (!(k > 0)) continue;
+    const left = addTo(to, id, k);
+    delivered += k - left;
+    if (left > 0) addTo(from, id, left);
+  }
+  return delivered;
+}
 function deliverAmountToOwner(bot, owner, target, amount) {
   try { if (owner.dimension.id !== bot.dimension.id) return 0; } catch { return 0; }
   const bc = invOf(bot), oc = invOf(owner);
@@ -4425,10 +4476,7 @@ function deliverAmountToOwner(bot, owner, target, amount) {
   const used = consumeFrom(bc, target, want);
   const n = used ? Object.values(used).reduce((a, v) => a + v, 0) : 0;
   if (n <= 0) return 0;
-  const left = addTo(oc, target, n);
-  const delivered = n - left;
-  if (left > 0) addTo(bc, target, left); // 入らなかった分は自分の手元へ戻す (消さない)
-  return delivered;
+  return giveUsedBreakdown(bc, oc, used); // GROUP-ALIAS-01: 実ID内訳のまま渡す
 }
 function doDeliver(bot, owner, r, m) {
   if (m.order.returnTo === "home") { execArrive(bot, owner, { act: "deposit" }, r.lastCtx || {}, null); if (r.justDeposited) { r.deliveredFlag = true; r.deliverFail = false; } return; }
@@ -6990,6 +7038,7 @@ function handleChatMessage(p, rawIn) {
       if (r.mineLeg && r.mineLeg.sustain) r.mineLeg = null;
       r.sustainDescent = null; r.spiral = null; r.sustainGeom = null; r.sustainStorage = null; r.sustainReturn = null; r.sustainTool = null; // 単位2-c2b/2-d: 揮発状態も畳む (鉱場状態は保存形で保持)
       const stopLabel = r.sustain?.kind === "pit" ? "露天掘り" : "ブランチマイニング";
+      if (r.sustain) r.sustain = { ...r.sustain, stopped: true }; // SUSTAIN-STOP-PERSIST-01 (v0.5.304): 中止の印を保存形へ (再読込後も再開しない)
       suspendSustainState(bot, r);
       r.sustainUserStopped = true; // SUSTAIN-END-01 (v0.5.303): 「やめて」で止めた保留は、60秒冷却の自動再開 (revive) の対象にしない。再開は再指示のみ
       system.run(() => { say(p, bot, `分かりました。${stopLabel}は止めました。鉱場の状態は残してあります`, true); try { conv.hear(raw, "sustain_cancel"); } catch {} });
@@ -7041,7 +7090,7 @@ function handleChatMessage(p, rawIn) {
       return;
     }
     if (r.sustain && r.sustain.phase === "suspended") { // 保留中の再指示は新規開始でなく再開とする (鉱場を捨てない E5)。resume_check へ戻し、現状態の読み直しは tickSustainDescent 側の既存経路に委ねる
-      r.sustain = { ...r.sustain, phase: "resume_check" }; r.sustainPlan = resumePlan(r.sustain); r.sustainUserStopped = false; persistSustain(bot, r, true);
+      r.sustain = { ...r.sustain, phase: "resume_check", stopped: false }; r.sustainPlan = resumePlan(r.sustain); r.sustainUserStopped = false; persistSustain(bot, r, true);
       system.run(() => { say(p, bot, "ブランチマイニングを再開します。鉱場の状態を確認してから降ります", true); try { conv.hear(raw, "branch_mining_resume"); } catch {} });
       return;
     }
@@ -7059,7 +7108,7 @@ function handleChatMessage(p, rawIn) {
     if (r.mission || r.longtask) { system.run(() => { say(p, bot, "今は別の作業中です。終わるか、中止してからどうぞ。露天掘りは開始していません", true); try { conv.hear(raw, "open_pit_busy"); } catch {} }); return; }
     if (r.sustain && r.sustain.kind !== "pit") { system.run(() => { say(p, bot, "別の持続採掘の状態が残っています。そちらを先にどうぞ。露天掘りは開始していません", true); try { conv.hear(raw, "open_pit_busy"); } catch {} }); return; }
     if (r.sustain && r.sustain.phase !== "suspended") { system.run(() => { say(p, bot, "露天掘りは、既に動いています。止める時は「やめて」とどうぞ", true); try { conv.hear(raw, "open_pit_already"); } catch {} }); return; }
-    if (r.sustain && r.sustain.phase === "suspended") { r.sustain = { ...r.sustain, phase: "resume_check" }; r.sustainSuspendedAt = null; r.sustainUserStopped = false; persistSustain(bot, r, true); system.run(() => { say(p, bot, "露天掘りを再開します。続きの層から掘ります", true); try { conv.hear(raw, "open_pit_resume"); } catch {} }); return; }
+    if (r.sustain && r.sustain.phase === "suspended") { r.sustain = { ...r.sustain, phase: "resume_check", stopped: false }; r.sustainSuspendedAt = null; r.sustainUserStopped = false; persistSustain(bot, r, true); system.run(() => { say(p, bot, "露天掘りを再開します。続きの層から掘ります", true); try { conv.hear(raw, "open_pit_resume"); } catch {} }); return; }
     let startedPit = null;
     try {
       const loc = bot.location, dim = bot.dimension?.id;

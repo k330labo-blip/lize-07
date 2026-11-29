@@ -5,7 +5,7 @@
 // を合成して「工程（leg）の列」に変換する。実行は main.js の tickLongTask が担い、
 // 採取 leg は既存ミッション、工程 leg は crafting.js が実行する。
 import { decompose } from "./decomposer.js";
-import { planBootstrap, requiredLevelFor, TIERS, TIER_LEVEL, GROUPS, bestToolTierFromCounts, toolItemId } from "./bootstrap.js";
+import { planBootstrap, requiredLevelFor, TIERS, TIER_LEVEL, GROUPS, bestToolTierFromCounts, toolItemId, normalizeGroupId } from "./bootstrap.js";
 import { decideToolInvestment, timePerBlock } from "./tool_invest_math.js";
 
 export { GROUPS };
@@ -29,11 +29,12 @@ export function mineDepthFor(item) {
 // グループ（group:logs 等）・素のIDどちらの在庫数も数える
 export function countOfGroup(inv, itemOrGroup) {
   if (!itemOrGroup) return 0;
-  if (itemOrGroup.startsWith("group:")) {
-    const members = GROUPS[itemOrGroup] || [];
-    return members.reduce((a, id) => a + (inv[id] || 0), 0);
+  const id = normalizeGroupId(itemOrGroup); // GROUP-ALIAS-01 (v0.5.304): 素の "log" 等も group: として数える (従来は inv["log"]=0)
+  if (id.startsWith("group:")) {
+    const members = GROUPS[id] || [];
+    return members.reduce((a, m) => a + (inv[m] || 0), 0);
   }
-  return inv[itemOrGroup] || 0;
+  return inv[id] || 0;
 }
 
 // 採取 leg を通常ミッションへ渡すときの対象ID
@@ -269,6 +270,9 @@ export function planLongTask(order, invCounts, invDurability) { // cycle2311: �
   let inv = null;
   try { inv = decideLongtaskInvestment(dec, order, invCounts || {}, invDurability || {}, reqLevel); } catch { inv = null; }
   const investTierArg = inv ? (inv.invest && inv.candidate ? fromInvestTier(inv.candidate.tier) : null) : undefined;
+  // INVEST-FALLBACK-01 (v0.5.304 改): BODY-FIX-1 の一律 wood 上限は暫定扱いとして撤回し、大量採取の投資仕様 (0-J) は維持する。
+  // 代わりに「採取可能性」(reqTier だけで組む必須計画) と「効率投資」(investTier を足した計画) を分け、投資だけの工程に印 (invest) を付け、
+  // 必須計画を fallbackLegs として添える。実行側 (main.js ltInvestFallback) は投資工程で失敗したら中断せず必須計画へ切り替える (下位道具・素手)。
   const investKindArg = (investTierArg && inv?.candidate?.toolClass) ? inv.candidate.toolClass : undefined; // SHOVEL-INVEST-DROP-01 (cyc2420): worth 時のみ種も中継する。判定層が決めた種を捨てると dig 系は bootstrap の kinds が空になり投資計画が落ちる
 
   let boot = null;
@@ -281,13 +285,30 @@ export function planLongTask(order, invCounts, invDurability) { // cycle2311: �
   // cycle1940 案A': 板材 leg の跨層合体 (判定より前に置く — 正規化後の legs で判定する)
   const finalLegs = normalizePlankLegs(legs, invCounts || {});
 
+  // INVEST-FALLBACK-01: 効率投資を外した必須計画 (採取可能性) を別に組み、投資だけの工程に印を付ける
+  let fallbackLegs = null;
+  if (investTierArg) {
+    let bootReq = null;
+    try { bootReq = planBootstrap({ invCounts: invCounts || {}, invDurability: invDurability || {}, goal: { targetItem: dec.target.item, ...(reqTier ? { targetTier: reqTier } : {}), investTier: null } }); } catch { bootReq = null; }
+    if (bootReq && bootReq.status !== "impossible") {
+      const reqLegs = [];
+      if (bootReq.status !== "ready" && Array.isArray(bootReq.steps)) for (const s of bootReq.steps) reqLegs.push(normalizeBootStep(s));
+      for (const s of dec.steps) reqLegs.push(normalizeDecStep(s));
+      const reqFinal = normalizePlankLegs(reqLegs, invCounts || {});
+      const reqKeys = new Set(reqFinal.map((l) => `${l.type}|${l.item}`));
+      let anyInvest = false;
+      for (const l of finalLegs) { if (!reqKeys.has(`${l.type}|${l.item}`)) { l.invest = true; anyInvest = true; } }
+      if (anyInvest) fallbackLegs = reqFinal;
+    }
+  }
+
   // 長期タスクにする条件：工程がある／ツール自作が要る／地下へ掘り進む採取がある。
   // どれも無い純粋な地表採取だけ通常ミッションに任せる。
   const hasProcess = finalLegs.some((l) => l.type === "craft" || l.type === "smelt");
   const hasBoot = boot && boot.status !== "ready" && Array.isArray(boot.steps) && boot.steps.length > 0;
   const hasMine = finalLegs.some((l) => l.depth != null);
   if (!hasProcess && !hasBoot && !hasMine) return null;
-  return { feasible: true, target: dec.target, legs: finalLegs, warnings: dec.warnings || [], totals: dec.totals || null };
+  return { feasible: true, target: dec.target, legs: finalLegs, warnings: dec.warnings || [], totals: dec.totals || null, ...(fallbackLegs ? { fallbackLegs } : {}) };
 }
 
 // 工程の短い表示名（節目報告・名札用）

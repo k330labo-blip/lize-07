@@ -11,7 +11,7 @@
 // - 消費の残りは clone() で作る（new ItemStack(typeId) は付加情報＝エンチャント・名前・耐久を捨てる）。
 // - addTo はスタック上限（maxAmount）で分割して入れる（上限超えの一括生成は例外で全量失敗する）。
 import { ItemStack } from "@minecraft/server";
-import { GROUPS } from "./bootstrap.js";
+import { GROUPS, groupMembersOf } from "./bootstrap.js";
 import { FUEL_TABLE, FUEL_CONTAINER_RETURN } from "./recipes.js";
 
 // 原木→板材の樹種対応（グループ成果物の樹種を材料に合わせる）
@@ -30,7 +30,7 @@ export const FUEL_FALLBACK = [["minecraft:coal", FUEL_VALUE["minecraft:coal"] ??
 
 export function countIn(cont, itemOrGroup) {
   if (!cont) return 0;
-  const members = itemOrGroup.startsWith("group:") ? (GROUPS[itemOrGroup] || []) : [itemOrGroup];
+  const members = groupMembersOf(itemOrGroup); // GROUP-ALIAS-01: 素の総称名も group: と同じ内訳で数える
   let n = 0;
   for (let i = 0; i < cont.size; i++) {
     const it = cont.getItem(i);
@@ -50,7 +50,7 @@ function cloneStack(it) {
 export function consumeFrom(cont, itemOrGroup, n) {
   if (!cont || n <= 0) return Object.create(null);
   if (countIn(cont, itemOrGroup) < n) return null;
-  const members = itemOrGroup.startsWith("group:") ? (GROUPS[itemOrGroup] || []) : [itemOrGroup];
+  const members = groupMembersOf(itemOrGroup); // GROUP-ALIAS-01
   const used = Object.create(null);
   const touched = []; // { slot, before } — ロールバック用の消費前スナップショット
   const rollback = () => { for (const t of touched) { try { cont.setItem(t.slot, t.before ?? undefined); } catch {} } };

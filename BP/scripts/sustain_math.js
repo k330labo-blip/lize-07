@@ -17,7 +17,7 @@ export const SUSTAIN_VERSION = 1;
 export const SUSTAIN_DP_KEY = "cb_sustain";
 export const SUSTAIN_KINDS = Object.freeze(["branch", "pit"]);
 export const SUSTAIN_FIELDS = Object.freeze([
-  "v", "kind", "origin", "dir", "targetDepth", "progress", "containers", "storageFails", "goal", "area", "phase",
+  "v", "kind", "origin", "dir", "targetDepth", "progress", "containers", "storageFails", "goal", "area", "stopped", "phase",
 ]); // storageFails: SUSTAIN-2D-STORAGE-FAIL-EXIT-01 (v0.5.302)。保管の恒常失敗回数。旧保存に無ければ 0 (版上げ不要)
 
 export const PIT_DEFAULT_SIZE = 8, PIT_MIN_SIZE = 4, PIT_MAX_SIZE = 16;
@@ -51,6 +51,7 @@ export function makeSustainState(input) {
     containers: Array.isArray(input.containers)
       ? input.containers.filter(validLoc).map(normLoc) : [],
     storageFails: Number.isInteger(input.storageFails) && input.storageFails > 0 ? input.storageFails : 0, // SUSTAIN-2D-STORAGE-FAIL-EXIT-01
+    stopped: input.stopped === true, // SUSTAIN-STOP-PERSIST-01 (v0.5.304): ユーザー中止の印。保存形に含め、復元しても自動再開しない
     goal: normGoal(input.goal), // SUSTAIN-END-01 (v0.5.303): 目標 (例: ダイヤ10個)。無ければ null (区画の掘り尽くし・無進捗・中止で終わる)
     area: Number.isInteger(input.area) && input.area >= PIT_MIN_SIZE && input.area <= PIT_MAX_SIZE ? input.area : (input.kind === "pit" ? PIT_DEFAULT_SIZE : null), // SUSTAIN-PIT-01: 露天掘りの一辺
     phase: "active",
@@ -72,7 +73,7 @@ export function restoreSustain(raw) {
   if (!validLoc(raw.origin)) return { ok: false, reason: "origin_dim" };
   const s = makeSustainState(raw);
   if (!s) return { ok: false, reason: "shape" };
-  s.phase = "resume_check";
+  s.phase = s.stopped ? "suspended" : "resume_check"; // SUSTAIN-STOP-PERSIST-01: ユーザー中止は明示の再指示まで止め続ける (満杯・液体・別次元などの通常保留は従来どおり再開確認へ)
   return { ok: true, state: s };
 }
 

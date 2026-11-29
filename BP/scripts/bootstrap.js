@@ -86,6 +86,11 @@ export const PLANK_ITEMS = [
 ];
 export const COBBLE_ITEMS = ["minecraft:cobblestone", "minecraft:cobbled_deepslate", "minecraft:blackstone"];
 export const GROUPS = { "group:logs": LOG_ITEMS, "group:planks": PLANK_ITEMS, "group:cobble": COBBLE_ITEMS };
+// GROUP-ALIAS-01 (v0.5.304, LizeBench 修正3 の統合): 総称の素の名前 (例: 長期タスク・ミッションの "log") を group: へ寄せる。
+// 数え・消費・生成の全てがこの1か所を通る (素の "log" を inv["log"] として引くと 0 になっていた)。実在の ID はそのまま返す。
+const GROUP_ALIASES = { "log": "group:logs", "logs": "group:logs", "minecraft:log": "group:logs", "planks": "group:planks", "minecraft:planks": "group:planks", "cobble": "group:cobble" };
+export function normalizeGroupId(id) { return typeof id === "string" && Object.prototype.hasOwnProperty.call(GROUP_ALIASES, id) ? GROUP_ALIASES[id] : id; }
+export function groupMembersOf(id) { const g = normalizeGroupId(id); return typeof g === "string" && g.startsWith("group:") ? (GROUPS[g] || []) : [g]; }
 
 // 対象アイテム → 採取に必要な収穫レベル（ドロップ条件）。0 = 素手で可。
 // 出典: バニラ統合版のドロップ条件（鉄鉱石=石以上、ダイヤ/金/レッドストーン/エメラルド=鉄以上、黒曜石/古代の残骸=ダイヤ）。
