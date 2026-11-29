@@ -10,6 +10,24 @@ function s(v) { return typeof v === "string" ? v : ""; }
 
 const COORD_TRIPLE_RE = /-?\d{1,6}[\s,、]+-?\d{1,6}[\s,、]+-?\d{1,6}/;
 const MOVE_VERB_RE = /来て|来い|行って|移動して|向かって|集合して/;
+// R08 (P5): 座標三つ組の抽出。COORD_TRIPLE_RE は整数部だけに一致するため抽出には流用しない。
+const COORD_EXTRACT_RE = /(-?\d+(?:\.\d+)?)[\s,、]+(-?\d+(?:\.\d+)?)[\s,、]+(-?\d+(?:\.\d+)?)/;
+export function extractCoordOrder(text) {
+  try {
+    const t = s(text);
+    if (!t) return null;
+    if (/[？?]/.test(t) || /教えて|ですか/.test(t)) return null;
+    const m = COORD_EXTRACT_RE.exec(t);
+    if (!m) return null;
+    const after = t.slice(m.index + m[0].length);
+    const vm = MOVE_VERB_RE.exec(after);
+    if (!vm) return null;
+    const x = Number(m[1]), y = Number(m[2]), z = Number(m[3]);
+    if (![x, y, z].every((v) => Number.isFinite(v))) return null;
+    const rest = (t.slice(0, m.index) + after.slice(vm.index + vm[0].length)).replace(/^(座標|へ|まで|に|、|。|\s)+/, "").trim();
+    return { x, y, z, rest };
+  } catch { return null; }
+}
 const COND_PREFIX_RE = /たら|なったら|になったら|降ったら|やんだら|止んだら|れば|ている間|てる間/; // P5-R06
 const COND_ACTION_RE = /戻って|帰って|帰還|来て|待って|寝て|休んで/;
 const CONTAINER_RE = /チェスト|倉庫|トラップチェスト|樽|バレル|シュルカー/;

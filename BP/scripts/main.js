@@ -160,12 +160,13 @@ import { createOrderLookState, noteOrderAccepted, sampleOrderLook } from "./orde
 import { createHomebowState, noteHomeArrival, sampleHomebow } from "./homebow_math.js"; // POLISH-ANIM-HOMEBOW-01 (cyc1908): 拠点入庫完了直後の小さな一礼 (表示層のみ・実機確認待ち)
 import { evalCondition, conditionExpired, isEvaluableCondition, conditionRole, evalWindowEnd, latchMetAt, pendingFireShouldStart } from "./condition_math.js"; // 0-C2 読み手 (cycle1337): 条件付き注文の発火判定。R-C2-4 (cyc2380): window 終了判定
 import { serializePendingCondition, deserializePendingCondition, normalizePendingCondition } from "./pending_condition_math.js"; // E-01 (cycle1722): 条件保留を DP cb_pending_condition へ永続化し、再起動・回収・死亡での無言消失を防ぐ
-import { detectUnsupportedIntent } from "./unsupported_intent.js"; // 0-C7 (cycle1337): 未対応依頼への明示返答ゲート
+import { detectUnsupportedIntent, extractCoordOrder } from "./unsupported_intent.js"; // 0-C7 (cycle1337): 未対応依頼への明示返答ゲート
 import { BLUEPRINTS, buildOrderOf, materialsSummaryOf, resolveMaterialItem } from "./blueprints.js";
 import { designFactory, GOAL_ALIASES } from "./factory_design.js";
 import { simulate } from "./factory_sim.js";
 import { layoutToBuild } from "./layout_build.js";
 import { understand } from "./understanding.js";
+import { buildLangIR, compareLangIR } from "./lang_ir_math.js"; // Phase5 R01 U1: tokens 中間表現の影記録 (分岐不変)
 import { arbitrate, adaptOrder, adaptQA, adaptTool, adaptKnowledge, adaptChat, adaptFollowup } from "./chat_arbiter.js";
 import { createConversation } from "./conversation.js";
 import { composeFallback } from "./composer.js";
@@ -250,7 +251,7 @@ function recordEquipExp(r, res, via) {
 }
 function recordTake(r, via, o) { try { r.lastTake = { act: "TAKE", via, ok: !!o.ok, reason: o.reason || null, taken: o.taken || 0, partial: !!o.partial, item: o.item || null, at: Date.now() }; commitLastAction(r, r.lastTake); } catch {} }
 function noteTakeFull(bot, r, key, typeId) { const now = Date.now(); if (r.takeFullKey === key && now - (r.takeFullAt || 0) < 60000) return; r.takeFullKey = key; r.takeFullAt = now; noteFail(bot, "bts_take:inventory_full", new Error("inventory full: " + typeId)); }
-function noteTakeBan(r, entityId, typeId) { try { if (!r.takeBan) r.takeBan = createTakeBanState(); recordTakeBan(r.takeBan, entityId, typeId, Date.now()); } catch {} } // TR2136-01 (cycle2200): 記録専用 (noteFail は呼ばない＝失敗ログの二重計上をしない)
+function noteTakeBan(r, entityId, typeId, sticky = false) { try { if (!r.takeBan) r.takeBan = createTakeBanState(); recordTakeBan(r.takeBan, entityId, typeId, Date.now(), sticky); } catch {} } // TR2136-01 (cycle2200): 記録専用 (noteFail は呼ばない＝失敗ログの二重計上をしない)
 function recordStore(r, kind, res) { try { const moved = res?.moved || 0; const failed = !!res?.failed; const partial = failed && moved > 0; // Phase2 STORE語彙是正 (v0.4.11, cycle-1001 a06 裁定): ok/reason は契約 REASONS のみ。空振りは失敗でなく ok+detail.empty、部分移送は ok+detail.partial、全滅は INVENTORY_FULL+detail.side:"target"。量と完全性は detail へ分離する
   r.lastStore = { act: "STORE", kind, ok: moved > 0 || !failed, reason: moved === 0 && failed ? "INVENTORY_FULL" : null, moved, partial, detail: { empty: moved === 0 && !failed, partial, side: moved === 0 && failed ? "target" : null }, at: Date.now() }; commitLastAction(r, r.lastStore); } catch {} }
 function recordWithdraw(bot, r, res) { try { const d = res?.detail || {}; r.lastWithdraw = { act: "WITHDRAW", ok: !!res?.ok, reason: res?.reason || null, taken: d.taken || 0, partial: !!d.partial, item: d.item || null, at: Date.now() }; commitLastAction(r, r.lastWithdraw); if (res && !res.ok && res.reason) noteFail(bot, "bts_withdraw:" + String(res.reason).toLowerCase(), new Error("withdraw failed: " + res.reason), {expDone: true}); } catch {} }
@@ -363,7 +364,7 @@ function rt(bot) {
     nav: null, navDim: null, navMode: "direct", mission: undefined, missionKills: 0, deliveredFlag: false, conv: null, fallbackStreak: 0, lastCtx: null, lastChatAt: 0, lastPraiseAt: 0, lastDangerAt: 0, sideState: { cooldowns: {}, now: 0 }, sideTask: null, sideChase: null, sideHeldTask: null, sideContinuation: false, mTargetLoc: null, mTargetType: null, mTargetEntity: null, mTargetKind: null, mFound: false, mAtReturn: false, mScan: null, percOpps: [], buildPlan: null, hyst: null, suspendNotified: false, usedHonesty: [],
     lastAmbientAt: 0, equipCore: null, equipRestored: false, equipChanged: null, equipChangedAt: 0, equipFromOwner: false, justHealedAt: 0, lastAmmoCount: 0, lastHealCount: 0,
     // v0.3.9: 飛行・目標固定・ウォッチドッグ
-    fly: null, flyDim: null, flyMode: "ground", ownerPosCache: null, moveTracker: null, moveDim: null, moveState: null, moveEvents: [], surfacebreathState: null, workglanceState: null, workglanceSeenAt: 0, chestglanceState: null, lastChestGlance: null, // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行 (状態は遅延生成 createChestGlanceState) catchsightState: null, catchsightPrevItemIds: null, catchsightPending: [], lastCatchSight: null, toolcheckState: null, loadpostureState: null, partnercheckState: null, ownerreturnState: null, idleState: null, lastIdle: null, idleSinceMs: null, idleAnchor: null, toolcheckSample: null, mTargetKey: "", mTargetSince: 0, mLastHave: -1, mBanKey: "", mBanUntil: 0, takeBan: null, watchHist: [], watchAt: 0, lastHopAt: 0, followFailSince: 0, followFailKey: "", followFailAnchor: null, followFail: null, followNotifiedKey: "", followTrackId: "", followStartDist: null, followNotifiedAnchorKey: "", followFailGapSince: 0, followFailGapKind: "",
+    fly: null, flyDim: null, flyMode: "ground", ownerPosCache: null, moveTracker: null, moveDim: null, moveState: null, moveEvents: [], surfacebreathState: null, workglanceState: null, workglanceSeenAt: 0, chestglanceState: null, lastChestGlance: null, // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行 (状態は遅延生成 createChestGlanceState) catchsightState: null, catchsightPrevItemIds: null, catchsightPending: [], lastCatchSight: null, toolcheckState: null, loadpostureState: null, partnercheckState: null, ownerreturnState: null, idleState: null, lastIdle: null, idleSinceMs: null, idleAnchor: null, toolcheckSample: null, mTargetKey: "", mTargetSince: 0, mLastHave: -1, mBanKey: "", mBanUntil: 0, takeBan: null, pickupBanKey: "", pickupBanSince: 0, pickupBanBest: -1, watchHist: [], watchAt: 0, lastHopAt: 0, followFailSince: 0, followFailKey: "", followFailAnchor: null, followFail: null, followNotifiedKey: "", followTrackId: "", followStartDist: null, followNotifiedAnchorKey: "", followFailGapSince: 0, followFailGapKind: "",
     // v0.4.0: 長期自律タスク
     longtask: undefined, ltLegActive: false, mineLeg: null, mineDir: null, spiral: null, d2Anchor: null, // 0-D2 G2: 螺旋入口は tunnel と分離して保持 (破棄は abandonTunnel/resetPlaceState 等)
     // v0.4.1: 失敗記録・装備破損の監視
@@ -2940,7 +2941,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
     } catch {}
   }
   // 工程（クラフト/精錬/ツール自作）が要る注文は、長期自律タスクとして自分で手段を組み立てる
-  if (!opts.noLongTask && !mo.legsOnly) {
+  if (!opts.noLongTask && !mo.legsOnly && mo.kind !== "goto") {
     let ltPlan = null;
     try { ltPlan = planLongTask(mo, countInv(bot), invDurabilityOf(bot)); } catch { ltPlan = null; }
     // v0.4.67: 計画処理は ID によって minecraft: が無いと失敗する (stone_axe 等)。読み取り側は付けないので付けて再試行
@@ -2970,11 +2971,11 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
   persistMission(bot, r, true);
   dps(bot, "cb_order", JSON.stringify(stampPersistVersion({ ...mo, startedAt: Date.now() }))); // PERSIST 2a: v:1 付与
   if (announce) {
-    const plan = planFor(mo.target, { count: mo.amount });
+    const plan = mo.kind === "goto" ? null : planFor(mo.target, { count: mo.amount });
     const h = mo.constraints?.hostiles;
     const ht = h === "ignore" ? "敵は無視して進みます。" : h === "fight" ? "敵は倒しながら行きます。" : "敵は避けて通ります。";
     const sides = (mo.sideTasks || []).map((s) => nameOfItem(s.target)).join("、");
-    let line = `承知しました。${nameOfItem(mo.target)}を${mo.amount}個、集めます。${ht}${sides ? `途中で${sides}も集めながら行きます。` : ""}${mo.returnTo === "home" ? "集めたら拠点へ入庫します。" : ""}`;
+    let line = (mo.kind === "goto" && mo.area) ? `承知しました。座標（${mo.area.x}, ${mo.area.y}, ${mo.area.z}）へ向かいます。` : `承知しました。${nameOfItem(mo.target)}を${mo.amount}個、集めます。${ht}${sides ? `途中で${sides}も集めながら行きます。` : ""}${mo.returnTo === "home" ? "集めたら拠点へ入庫します。" : ""}`;
     if (r.toolUseNote) { line += r.toolUseNote; r.toolUseNote = null; } // R-C4-1: 指定道具を装備できた場合のみ受理発話へ足す
     if (r.amountCapNote) { line += `上限は10,000個です。${nameOfItem(mo.target)}は10,000個で受けます。`; r.amountCapNote = null; }     if (mo.shearHonest) line += SHEAR_DISCLOSURE_NOTE; // SHEAR-HONEST-01 (0-N5, cyc2452): 毛刈りでなく討伐方式であることを受理時に明示する
     if (plan?.support === "gather_only") line += "精錬の工程は未対応です。原料の回収まで行います。";
@@ -3726,9 +3727,10 @@ function handleMissionSay(bot, owner, r, d) {
   if (d.reason === "step_complete") { if (!m.order.legsOnly) say(owner, bot, `${nameOfItem(m.order.target)}、必要数は揃いました。……悪くない進みです`); return; }
   if (d.reason === "mission_complete") {
     if (!m.order.legsOnly) {
-      if (r.deliverFail) say(owner, bot, `集めたのですが、${m.order.returnTo === "home" ? "拠点へ入庫できませんでした" : "お渡しできませんでした"}。相手側の空きがないか、チェストが見つかりませんでした`, true);
+      if (m.order.kind === "goto") { const a = m.order.area || (m.steps || []).find((st) => st?.type === "goto_area")?.target || null; say(owner, bot, a ? `座標（${a.x}, ${a.y}, ${a.z}）に着きました` : "指定の場所に着きました", true); }
+      else if (r.deliverFail) say(owner, bot, `集めたのですが、${m.order.returnTo === "home" ? "拠点へ入庫できませんでした" : "お渡しできませんでした"}。相手側の空きがないか、チェストが見つかりませんでした`, true);
       else say(owner, bot, `指示、完了しました。${nameOfItem(m.order.target)}を${m.order.amount}個、${m.order.returnTo === "home" ? "拠点へ入庫しました" : "お渡ししました"}`, true);
-      if (!r.deliverFail && m.order.returnTo === "home") { try { if (!r.homebowState) r.homebowState = createHomebowState(); const hb = noteHomeArrival(r.homebowState, { nowMs: Date.now(), deposited: true, danger: false, falling: r.selfFalling === true }); r.homebowState = hb.state; if (hb.fired) r.lastHomebow = { at: Date.now() }; } catch {} } // POLISH-ANIM-HOMEBOW-01 feeder (表示層のみ・実機確認待ち)
+      if (m.order.kind !== "goto" && !r.deliverFail && m.order.returnTo === "home") { try { if (!r.homebowState) r.homebowState = createHomebowState(); const hb = noteHomeArrival(r.homebowState, { nowMs: Date.now(), deposited: true, danger: false, falling: r.selfFalling === true }); r.homebowState = hb.state; if (hb.fired) r.lastHomebow = { at: Date.now() }; } catch {} } // POLISH-ANIM-HOMEBOW-01 feeder (表示層のみ・実機確認待ち)
     }
     r.deliverFail = false;
     finishMission(bot, owner, r);
@@ -4438,15 +4440,15 @@ function tickMission(bot, owner, ctx, scan) {
   } catch {}
   if (ft.found) { try { if (r.lookSweepState) noteSweepFound(r.lookSweepState, Date.now()); } catch {} const key = ft.loc ? `${ft.loc.x},${ft.loc.y},${ft.loc.z}` : ""; if (key !== r.mTargetKey) { r.mTargetKey = key; r.mTargetSince = Date.now(); } r.mTargetLoc = ft.loc; r.mTargetType = ft.typeId; r.mTargetEntity = ft.entity || null; r.mTargetKind = ft.kind; if (ft.kind === "fill_medium") { if (ft.fillItem) r.mTargetFillItem = ft.fillItem; if (ft.mediumKind) r.mTargetMediumKind = ft.mediumKind; r.mTargetFillStand = ft.stand || null; } else { r.mTargetFillItem = null; r.mTargetMediumKind = null; r.mTargetFillStand = null; } }
   // Phase2 INSPECT Step 3c-2 (v0.4.34, U4): 位置スナップショットと距離・帰還判定を1つの try で確定させる。位置が読めなければ posKnown=false とし、捏造値ではなく既存定義 (nearestDist 不明=-1 / atReturn=false) で obs を作って advance へ届ける
-  let rp = null, nearestDist = -1, posSnap = null, dimSnap = null, posKnown = true;
+  let rp = null, nearestDist = -1, posSnap = null, dimSnap = null, posKnown = true, gotoHoriz = -1, gotoDy = -1;
   try {
     posSnap = { x: bot.location.x, y: bot.location.y, z: bot.location.z };
     dimSnap = bot.dimension.id;
     rp = returnPoint(bot, owner, m);
-    if (step?.type === "goto_area" && step.target && typeof step.target === "object") nearestDist = dist(posSnap, step.target);
+    if (step?.type === "goto_area" && step.target && typeof step.target === "object") { nearestDist = dist(posSnap, step.target); gotoHoriz = Math.hypot(posSnap.x - step.target.x, posSnap.z - step.target.z); gotoDy = Math.abs(posSnap.y - step.target.y); }
     if (step?.type === "return" || step?.type === "deliver") nearestDist = dist(posSnap, rp);
     r.mAtReturn = dist(posSnap, rp) <= 3.2; // 到着信号は return/goto と共用の 3.2 を維持 (v0.4.79 で狭小化と deliverInRange 分離供給の双方を試行したが digdown E2E シナリオB が回帰したため不採用。帯域 2.6<d<=3.2 は applyDirective が毎tick target を張り続けて接近し、出口は mission deliver の trackStall が担保する)
-  } catch { posKnown = false; nearestDist = -1; r.mAtReturn = false; posSnap = null; dimSnap = null; }
+  } catch { posKnown = false; nearestDist = -1; gotoHoriz = -1; gotoDy = -1; r.mAtReturn = false; posSnap = null; dimSnap = null; }
   // 原木の進捗 (0-D3 是正): 総称指定では全樹種を合算するが、樹種指定ではその樹種だけを数える (別樹種の所持・拾得で進捗しない)
   let invCounts = ctx.x?.items || {};
   if (step && (step.type === "gather_block" || step.type === "side_collect") && step.target) {
@@ -4486,7 +4488,7 @@ function tickMission(bot, owner, ctx, scan) {
   const wCand = buildWithdrawCandidate(bot, r, m, step);
   const obs = {
     regionSearch, searchExhausted,
-    invCounts, kills: r.missionKills || 0, nearestDist,
+    invCounts, kills: r.missionKills || 0, nearestDist, gotoHoriz, gotoDy,
     dangerDist: ctx.danger.safetyNearestDist, pos: posSnap, dim: dimSnap,
     foundTarget: !!ft.found, foundSide: r.sideTask ? r.sideTask.itemType : null, sideContinuation: r.sideContinuation === true,
     selfHpPct: ctx.self.hpPct, invFull: ctx.inv.full, atReturn: r.mAtReturn, delivered: !!r.deliveredFlag, posKnown, // Step 3c-2: 位置が測れていない間は true にならない
@@ -5138,7 +5140,7 @@ function statusTagOf(bot, r, effAct) {
         if (cs.type === "gather_block") return `${nameOfItem(cs.target || s.target)}を集めています ${cs.have}/${cs.need}`;
         if (cs.type === "hunt_entity") return `${nameOfItem(cs.target || s.target)}を狩っています ${cs.have}/${cs.need}`;
         if (cs.type === "side_collect") return `寄り道中：${nameOfItem(cs.target || s.target)} ${cs.have}/${cs.need}`;
-        if (cs.type === "goto_area") return `${nameOfItem(s.target)}を探しに向かっています`;
+        if (cs.type === "goto_area") { const a = cs.target; return (a && typeof a === "object" && Number.isFinite(a.x)) ? `座標（${a.x}, ${a.y}, ${a.z}）へ向かっています` : `${nameOfItem(s.target)}を探しに向かっています`; }
         if (cs.type === "return") return "戻っています";
         if (cs.type === "deliver") return `${nameOfItem(s.target)}をお届け中`;
         if (cs.type === "report") return "報告の準備中";
@@ -5276,6 +5278,20 @@ system.runInterval(() => {
           dps(bot, "cb_mode", "stay");
           try { const bl = bot.location; setAnchor(bot, r, { x: bl.x, y: groundY(bot.dimension, bl.x, bl.z, bl.y, bl.y), z: bl.z }, bot.dimension.id); } catch { setAnchor(bot, r, { ...bot.location }, bot.dimension.id); }
         }
+      } catch {}
+      // PICKUP-REACH-BAN-01 (cyc2588 A03): 脳ルール回収が同一対象へ45秒未到達なら sticky takeBan で60秒除外する。
+      try {
+        const pbAct = r.moveAct;
+        const pbItem = pbAct === "pickup_valuable" ? (scan?.valuableItem || scan?.nearestItem) : pbAct === "pickup_food" ? (scan?.foodItem || scan?.nearestItem) : pbAct === "pickup_owner_drops" ? scan?.ownerItem : pbAct === "pickup_nearest" ? scan?.nearestItem : null;
+        if (pbItem) {
+          const pbDist = dist(bot.location, pbItem.location);
+          if (pbDist < 1.9) { r.pickupBanKey = ""; r.pickupBanSince = 0; r.pickupBanBest = -1; }
+          else if (r.pickupBanKey !== pbItem.id) { r.pickupBanKey = pbItem.id; r.pickupBanSince = Date.now(); r.pickupBanBest = pbDist; }
+          else {
+            if (pbDist < r.pickupBanBest - 1) { r.pickupBanBest = pbDist; r.pickupBanSince = Date.now(); }
+            else if (Date.now() - r.pickupBanSince > 45000) { let pbType = null; try { pbType = pbItem.getComponent("minecraft:item")?.itemStack?.typeId ?? null; } catch {} noteTakeBan(r, pbItem.id, pbType, true); r.pickupBanKey = ""; r.pickupBanSince = 0; r.pickupBanBest = -1; }
+          }
+        } else if (typeof pbAct !== "string" || !pbAct.startsWith("pickup_")) { r.pickupBanKey = ""; r.pickupBanSince = 0; r.pickupBanBest = -1; }
       } catch {}
       setTag(bot, r, statusTagOf(bot, r, eff.act));
       execArrive(bot, p, eff, ctx, scan);
@@ -5776,7 +5792,7 @@ function parserOrderToMission(o) {
   // SHEAR-HONEST-01 (0-N5, cyc2452): 毛刈り意図の羊毛注文は、使わないハサミ指定を消費し
   // (調達・装備・「ハサミでやります」を出さない)、方式明示の印だけを mission へ保持する。
   const shearDisc = shearDisclosureFor({ tool: o.tool, target: t.item || t.block || null, raw: o.raw, kind: o.kind });
-  return { kind: o.kind === "hunt" ? "hunt" : "gather", give: o.kind === "give", target: t.item || t.block || t.entity || null, amount: orderAmountOrDefault(o), constraints: { hostiles, forbiddenTargets, caps: Array.isArray(o.caps) ? o.caps : [], window: o.constraints?.window ? { raw: o.constraints.window.raw || "", kind: o.constraints.window.kind || "" } : null, allowOnly: aoId ? { target: aoId, verb: o.allowOnly.verb ?? null } : null }, sideTasks, returnTo: o.returnTo === "home" ? "home" : "owner", name: t.name || null, tool: shearDisc ? null : (o.tool ?? null), shearHonest: !!shearDisc, placement: o.placement ?? null, gearSet: Array.isArray(o.gearSet) ? o.gearSet : null }; // 0-C2 (cycle1215): caps を mission 制約へ同梱 (保持のみ)。0-C4 (cycle1321): 道具と設置位置も保持する。R-C2-4 (cyc2380): window 写しも保持する。R-C2-6 U6-2 (cyc2384): 注文自身の allowOnly も写す (永続化はしない)
+  return { kind: o.kind === "hunt" ? "hunt" : o.kind === "goto" ? "goto" : "gather", give: o.kind === "give", target: t.item || t.block || t.entity || null, amount: orderAmountOrDefault(o), constraints: { hostiles, forbiddenTargets, caps: Array.isArray(o.caps) ? o.caps : [], window: o.constraints?.window ? { raw: o.constraints.window.raw || "", kind: o.constraints.window.kind || "" } : null, allowOnly: aoId ? { target: aoId, verb: o.allowOnly.verb ?? null } : null }, sideTasks, returnTo: o.returnTo === "home" ? "home" : "owner", name: t.name || null, tool: shearDisc ? null : (o.tool ?? null), shearHonest: !!shearDisc, placement: o.placement ?? null, gearSet: Array.isArray(o.gearSet) ? o.gearSet : null, area: (o.area && Number.isFinite(o.area.x) && Number.isFinite(o.area.y) && Number.isFinite(o.area.z)) ? { x: o.area.x, y: o.area.y, z: o.area.z, dim: o.area.dim ?? null } : null }; // 0-C2 (cycle1215): caps を mission 制約へ同梱 (保持のみ)。0-C4 (cycle1321): 道具と設置位置も保持する。R-C2-4 (cyc2380): window 写しも保持する。R-C2-6 U6-2 (cyc2384): 注文自身の allowOnly も写す (永続化はしない)
 }
 
 // Phase5 否定配線 (NEGW): 禁止・聞き返しは mission を作らない。記録と復唱/聞き返しのみ。
@@ -6082,7 +6098,7 @@ function startOrderFromParser(p, bot, r, o) {
     return;
   }
   const mo = parserOrderToMission(o);
-  if (!mo.target) { say(p, bot, "対象が分かりませんでした。素材の名前を入れて、もう一度どうぞ", true); return; }
+  if (!mo.target && mo.kind !== "goto") { say(p, bot, "対象が分かりませんでした。素材の名前を入れて、もう一度どうぞ", true); return; }
   if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return false; } // SUSPENDED-ORDER-REPLACE-SILENT-01 (cyc2471)
   // forbids G5-b (cycle0855): 混在注文の negations もセッション禁止へ記録する (単独 forbid・clarify 除外と統一する裁定)。
   // 肯定対象自身は parserOrderToMission と同じく除外する (自己禁止の防止)。記録は mission が実際に始まる直前でのみ行う。
@@ -6108,6 +6124,7 @@ function handleChatMessage(p, rawIn) {
   const msg = raw.toLowerCase();
   const conv = convOf(r);
   let und = null; try { und = understand(raw); } catch {}
+  let langIR = null; try { langIR = buildLangIR(und); } catch { langIR = null; } // R01 U1
   if (und?.features?.praise) r.lastPraiseAt = now;
   const ctx = r.lastCtx || buildContext(bot, p).ctx;
 
@@ -6225,6 +6242,7 @@ function handleChatMessage(p, rawIn) {
   // ③ 提案収集
   const proposals = [];
   let parsed = null; try { parsed = parseOrder(und?.normalized || raw); } catch {}
+  try { r.lastLangIR = langIR ? { ir: langIR, cmp: compareLangIR(langIR, parsed), at: now } : null; } catch { r.lastLangIR = null; } // R01 U1
   // P5-R03 (cyc2584): 参照で聞き返しになった注文だけ、会話状態の表示名で置換して再解析する (解決できなければ従来どおり聞き返し)
   try {
     if (parsed?.kind === "clarify" && (parsed.unresolved || []).some((u) => u?.reason === "reference_unresolved")) {
@@ -6246,6 +6264,25 @@ function handleChatMessage(p, rawIn) {
         const ord = { kind: "gather", target: null, amount: null, constraints: _bo.constraints || { hostiles: "default" }, sideTasks: [], negations: [], unresolved: [], returnTo: _bo.returnTo || "owner", raw, correctionOfMission: _corr };
         if (_corr.type === "target") { ord.target = _corr.target; ord.amount = _corr.amount ?? _bo.amount ?? null; ord.kind = _bo.kind || "gather"; }
         system.run(() => { startOrderFromParser(p, bot, r, ord); try { conv.hear(raw, "correction_replace"); } catch {} });
+        return;
+      }
+    }
+  } catch {}
+  // R08 (P5): 指定座標への移動は座標注文として変換し、gate の明示拒否へ落とさない。
+  try {
+    const co = extractCoordOrder(raw);
+    if (co && !co.rest && !(parsed && parsed.target)) {
+      const area = { x: co.x, y: co.y, z: co.z, dim: (() => { try { return bot.dimension.id; } catch { return null; } })() };
+      const ord = { kind: "goto", target: null, amount: 1, area, sideTasks: [], negations: [], unresolved: [], returnTo: "owner", raw };
+      system.run(() => { startOrderFromParser(p, bot, r, ord); try { conv.hear(raw, "goto_coord"); } catch {} });
+      return;
+    }
+    if (co && co.rest) {
+      const restParsed = parseOrder(co.rest);
+      if (restParsed && restParsed.kind !== "clarify" && restParsed.target) {
+        const area = { x: co.x, y: co.y, z: co.z, dim: (() => { try { return bot.dimension.id; } catch { return null; } })() };
+        const ord = { ...restParsed, area, raw };
+        system.run(() => { startOrderFromParser(p, bot, r, ord); try { conv.hear(raw, "goto_then_order"); } catch {} });
         return;
       }
     }

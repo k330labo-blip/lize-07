@@ -130,11 +130,16 @@ export function createMission(order, sourcing = null) {
   const capsNorm = normalizeCaps(o.constraints?.caps); // 0-C2 読み手 (cycle1337): 上限を mission 制約へ保持する (従来は生成時に脱落していた)
   const amountEff = o.kind === "hunt" ? clampHuntNeed(num(o.amount, 1), capsNorm, o.target ?? null, "hunt") : clampNeed(num(o.amount, 1), capsNorm, o.target ?? null, "gather"); // 0-C2 (cyc2043): 採取も上限で clamp
   const area = sourcing?.area || o.area || null;
+  const isPureGoto = o.kind === "goto" && !!area;
   if (area) steps.push({ type: "goto_area", kind: "goto", target: area, need: 0, have: 0, base: null, status: "pending", searchStage: 0, searchObs: 0, stallObs: 0, lastHave: 0 });
+  if (isPureGoto) {
+    steps.push({ type: "report", kind: "report", target: null, need: 0, have: 0, base: null, status: "pending", searchStage: 0, searchObs: 0, stallObs: 0, lastHave: 0 });
+  } else {
   steps.push(stepFor({ ...o, amount: amountEff }, false));
   for (const side of Array.isArray(o.sideTasks) ? o.sideTasks : []) { if (isForbiddenId(side?.target)) continue; steps.push(stepFor(side, true)); }
+  }
   // legsOnly: 長期タスクの1工程として使う場合、帰還・納品・報告は付けない（親タスクが担う）
-  if (!o.legsOnly) {
+  if (!o.legsOnly && !isPureGoto) {
     steps.push({ type: "return", kind: "return", target: o.returnTo ?? "owner", need: 0, have: 0, base: null, status: "pending", searchStage: 0, searchObs: 0, stallObs: 0, lastHave: 0 });
     steps.push({ type: "deliver", kind: "deliver", target: o.returnTo ?? "owner", need: 0, have: 0, base: null, status: "pending", searchStage: 0, searchObs: 0, stallObs: 0, lastHave: 0 });
     steps.push({ type: "report", kind: "report", target: null, need: 0, have: 0, base: null, status: "pending", searchStage: 0, searchObs: 0, stallObs: 0, lastHave: 0 });
@@ -154,6 +159,7 @@ export function createMission(order, sourcing = null) {
       legsOnly: !!o.legsOnly, // v0.4.67: 長期タスクの途中工程か (完了時に「お渡ししました」と言わないため。以前は書き写していなかった)
       tool: o.tool ?? null, // 0-C4 (cyc2020): 道具指定を mission 本体へ保持する (従来は生成時に脱落し、永続化・復元でも道具指定が消えていた)
       placement: o.placement ?? null, // 0-C4 (cyc2020): 設置位置 (絶対/相対) も同様に保持する
+      area: area ?? null, // R08: 座標注文の座標を保持する (完了発話・永続化・復元で参照)
       name: o.name ?? null, // 0-C4 (cyc2020): 表示名も保持する
       gearSet: Array.isArray(o.gearSet) ? [...o.gearSet] : null, // 0-F2 (cyc2020): 防具一式の部位列も保持する
       give: !!o.give, // O5-KURE-GIVE-01 (cyc2517): 受け渡し要求の印。納品を要求個数へ限定する (doDeliver が読む)
@@ -247,6 +253,17 @@ function trackStall(m, s, obs) {
       }
     }
   } catch { /* 壊れた候補材料では進捗にせず、従来の停滞計上へ落とす */ }
+  // R08 GOTO-STALL-NOPROGRESS-01 (cyc2590 A01): goto_area では目標への距離短縮も進捗に数える。
+  // WITHDRAW 接近と同じアンカー方式 (最良距離が EPS 超縮んだ時だけ進捗とし、アンカーを張り直す)。
+  try {
+    if (s.type === "goto_area") {
+      const gd = (typeof obs?.gotoHoriz === "number" && obs.gotoHoriz >= 0) ? obs.gotoHoriz : (typeof obs?.nearestDist === "number" && obs.nearestDist >= 0 ? obs.nearestDist : null);
+      if (gd !== null && Number.isFinite(gd)) {
+        if (typeof s.gotoBestDist !== "number" || !Number.isFinite(s.gotoBestDist)) s.gotoBestDist = gd;
+        else if (gd < s.gotoBestDist - WITHDRAW_PROGRESS_EPS) { s.gotoBestDist = gd; s.stallObs = 0; s.routeFrozenObs = 0; return false; }
+      }
+    }
+  } catch { /* 距離材料が壊れていれば従来の停滞計上へ落とす */ }
   s.stallObs++;
   return s.stallObs >= STALL_LIMIT;
 }
@@ -469,7 +486,9 @@ export function advance(mission, observation) {
   switch (s.type) {
     case "goto_area": {
       const d = num(obs.nearestDist, -1);
-      if (obs.atReturn || (d >= 0 && d <= 3)) { finishStep(m); return { action: "say", reason: "arrived_area", step: "goto_area", missionStatus: m.status }; }
+      const dimMismatch = !!(s.target?.dim && obs.dim && obs.dim !== s.target.dim);
+      const arrived = !dimMismatch && (typeof obs.gotoHoriz === "number" && obs.gotoHoriz >= 0 && typeof obs.gotoDy === "number" && obs.gotoDy >= 0 ? (obs.gotoHoriz <= 3 && obs.gotoDy <= 3) : (d >= 0 && d <= 3));
+      if (arrived) { finishStep(m); return { action: "say", reason: "arrived_area", step: "goto_area", missionStatus: m.status }; }
       if (trackStall(m, s, obs)) return suspend(m, "cannot_reach_area");
       return { action: "move", target: s.target, reason: "goto_area", step: s.type, missionStatus: m.status };
     }

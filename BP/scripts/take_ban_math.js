@@ -34,12 +34,12 @@ function validState(state) {
 }
 
 export function createTakeBanState() {
-  return { byEnt: Object.create(null), byType: Object.create(null) };
+  return { byEnt: Object.create(null), byType: Object.create(null), bySticky: Object.create(null) };
 }
 
 // 全量失敗1回の記録。二重キーの両方へ until = now + TAKE_BAN_MS を書く。
 // 既存エントリがある場合は延長のみ (短縮しない)。
-export function recordTakeBan(state, entityId, typeId, now) {
+export function recordTakeBan(state, entityId, typeId, now, sticky = false) {
   try {
     if (!validState(state)) return { recorded: false, entKey: null, typeKey: null, until: null };
     if (typeof now !== "number" || !Number.isFinite(now)) return { recorded: false, entKey: null, typeKey: null, until: null };
@@ -49,6 +49,7 @@ export function recordTakeBan(state, entityId, typeId, now) {
     const until = now + TAKE_BAN_MS;
     if (ek !== null) state.byEnt[ek] = Math.max(typeof state.byEnt[ek] === "number" ? state.byEnt[ek] : -Infinity, until);
     if (tk !== null) state.byType[tk] = Math.max(typeof state.byType[tk] === "number" ? state.byType[tk] : -Infinity, until);
+    if (sticky && ek !== null) { if (!state.bySticky || typeof state.bySticky !== "object") state.bySticky = Object.create(null); state.bySticky[ek] = Math.max(typeof state.bySticky[ek] === "number" ? state.bySticky[ek] : -Infinity, until); }
     return { recorded: true, entKey: ek, typeKey: tk, until };
   } catch { return { recorded: false, entKey: null, typeKey: null, until: null }; }
 }
@@ -69,6 +70,7 @@ export function isTakeBanned(state, entityId, typeId, now) {
       const u = state.byType[tk];
       if (typeof u === "number" && Number.isFinite(u) && now < u) return true;
     }
+    if (ek !== null && state.bySticky && typeof state.bySticky === "object") { const u = state.bySticky[ek]; if (typeof u === "number" && Number.isFinite(u) && now < u) return true; }
     return false;
   } catch { return false; }
 }
@@ -94,7 +96,7 @@ export function pruneTakeBans(state, now) {
     if (!validState(state)) return 0;
     if (typeof now !== "number" || !Number.isFinite(now)) return 0;
     let removed = 0;
-    for (const table of [state.byEnt, state.byType]) {
+    for (const table of [state.byEnt, state.byType, ...(state.bySticky ? [state.bySticky] : [])]) {
       for (const k of Object.keys(table)) {
         const u = table[k];
         if (typeof u !== "number" || !Number.isFinite(u) || now >= u) { delete table[k]; removed++; }
@@ -112,6 +114,7 @@ export function clearTakeBan(state, entityId, typeId) {
     let removed = 0;
     const ek = entKeyOf(entityId);
     if (ek !== null && ek in state.byEnt) { delete state.byEnt[ek]; removed++; }
+    if (ek !== null && state.bySticky && ek in state.bySticky) { delete state.bySticky[ek]; removed++; }
     const tk = typeKeyOf(typeId);
     if (tk !== null && tk in state.byType) { delete state.byType[tk]; removed++; }
     return removed;
