@@ -5,7 +5,8 @@
 // S5 再開計画形 (ENDGOAL と同じ「中断→準備→再開」の計画形。専用分岐の直書きをしない) ／
 // S6 保存座標への dim 必須化 (DIMCOORD-01 併せ裁定: 新規保存状態のみ・遡及なし)。
 // 明示ゲート (branch_mining_unsupported / open_pit_unsupported) は単位1 では外さない。
-// 採掘パターンと幾何は単位2／単位3 の範囲であり、本モジュールには含めない。
+// 採掘パターンの駆動は単位2／単位3 の範囲。幾何の純粋核 (間隔・枝長・セル計算) は
+// 単位2-c2a (SUSTAIN-GEOM-CORE-01) で本モジュールへ追加した (ファイル末尾)。
 // 出口 (D6 で定義): E1 保管先が両経路とも不能なら打ち切り報告 ／ E2 ツルハシ再作成も不能なら打ち切り ／
 // E3 露天掘りで水・溶岩が流れ込む層では進めない ／ E4 無効な復元状態は破棄する ／
 // E5 保管・帰還の途中で中止された場合は鉱場状態を保存形で保持する。
@@ -118,3 +119,60 @@ export function suspendSustain(state) {
   s.phase = "suspended";
   return s;
 }
+
+// --- 単位2-c2a (SUSTAIN-GEOM-CORE-01): ブランチ幾何の純粋核 ---
+// 定数の単一の正はここ (main.js:3436 の旧 SUSTAIN_BRANCH_INTERVAL/LENGTH 宣言は import へ寄せた)。
+// 状態は SUSTAIN_FIELDS を増やさない: DP へ保存する幾何進捗は progress.branchIndex のみで、
+// 主坑道進行・枝内長は駆動側の揮発状態で数える。例外を投げない。
+export const BRANCH_INTERVAL = 3;
+export const BRANCH_LENGTH = 16;
+// main.js tickBranchMine の DIRS4 と同一順序・同一値 (sustain.dir の整数がこの表への添字)。
+export const BRANCH_DIRS = Object.freeze([[1, 0], [-1, 0], [0, 1], [0, -1]]);
+
+function isNonNegInt(n) { return Number.isInteger(n) && n >= 0; }
+
+// 枝は主坑道の左右へ交互に出る (偶数本目=+1、奇数本目=-1)。
+export function branchSideFor(branchIndex) {
+  return isNonNegInt(branchIndex) ? (branchIndex % 2 === 0 ? 1 : -1) : 0;
+}
+
+// dir は整数 0..3 (BRANCH_DIRS の添字) または {x,z} の単位直交ベクトル (mineDir の形)。
+export function dirVecFor(dir) {
+  if (Number.isInteger(dir) && dir >= 0 && dir <= 3) { const d = BRANCH_DIRS[dir]; return { x: d[0], z: d[1] }; }
+  if (dir && Number.isInteger(dir.x) && Number.isInteger(dir.z)
+    && Math.abs(dir.x) + Math.abs(dir.z) === 1) return { x: dir.x, z: dir.z };
+  return null;
+}
+
+// 次にすべき幾何行動。phase が "at_depth" のときだけ動き、不正入力は main_advance へ倒さず none。
+export function decideBranchGeom(f) {
+  if (!f || typeof f !== "object") return { action: "none", reason: "invalid_input" };
+  if (f.phase !== "at_depth") return { action: "none", reason: "not_at_depth" };
+  const { mainProg, branchProg, branchIndex } = f;
+  if (!isNonNegInt(mainProg) || !isNonNegInt(branchProg) || !isNonNegInt(branchIndex))
+    return { action: "none", reason: "invalid_input" };
+  if (branchProg > 0) {
+    if (branchProg >= BRANCH_LENGTH)
+      return { action: "return_to_main", branchIndex: branchIndex + 1, returnSteps: branchProg };
+    return { action: "branch_advance", branchIndex };
+  }
+  if (mainProg > 0 && mainProg % BRANCH_INTERVAL === 0)
+    return { action: "branch_start", side: branchSideFor(branchIndex), branchIndex };
+  return { action: "main_advance", branchIndex };
+}
+
+// 足元セルの絶対座標。branchProg=0 は side に依らない分岐点 (主坑道セル) = 復帰先。
+// side=+1 の直交は (dir.z, -dir.x) で、tickBranchMine の blocked 回転と同一形。
+export function branchCellFor(anchor, dir, mainProg, side, branchProg) {
+  if (!anchor || !Number.isFinite(anchor.x) || !Number.isFinite(anchor.y) || !Number.isFinite(anchor.z)) return null;
+  const dv = dirVecFor(dir); if (!dv) return null;
+  if (!isNonNegInt(mainProg) || !isNonNegInt(branchProg) || branchProg > BRANCH_LENGTH) return null;
+  if (![-1, 0, 1].includes(side)) return null;
+  if (branchProg > 0 && side === 0) return null;
+  const ax = Math.floor(anchor.x), ay = Math.floor(anchor.y), az = Math.floor(anchor.z);
+  const mx = ax + dv.x * mainProg, mz = az + dv.z * mainProg;
+  if (branchProg === 0) return { x: mx, y: ay, z: mz, kind: "main" };
+  const px = dv.z * side, pz = -dv.x * side;
+  return { x: mx + px * branchProg, y: ay, z: mz + pz * branchProg, kind: "branch", side };
+}
+

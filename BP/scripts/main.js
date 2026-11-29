@@ -83,7 +83,7 @@ import { extractItemData, applyItemData, normalizeSavedInv } from "./inv_item_da
 import { applyRecallcheckPitch, isRecallcheckActive, shouldRecallcheck } from "./recallcheck_math.js"; // POLISH-ANIM-RECALLCHECK-01 (cycle1238)
 import { createLevelupNodState, noteOwnerLevel, applyLevelupNodPitch, isLevelupNodActive } from "./levelupnod_math.js"; // POLISH-ANIM-LEVELUPNOD-01 (cyc2059 pure core / cyc2122 feeder wiring)
 import { createEndgoalState, stepEndgoal, ENDGOAL_MILESTONES, endgoalPhaseTimedOut } from "./endgoal_math.js";
-import { SUSTAIN_DP_KEY, makeSustainState, serializeSustain, restoreSustain, resumePlan, suspendSustain } from "./sustain_math.js"; // フェーズ4 単位2-a (SUSTAIN-STATE-CONNECT-01): 持続採掘の状態接続 // ENDGOAL W-A (cyc2363): 段階1 shadow feeder (記録と節目ログのみ・実行はしない)
+import { SUSTAIN_DP_KEY, makeSustainState, serializeSustain, restoreSustain, resumePlan, suspendSustain, BRANCH_INTERVAL, BRANCH_LENGTH } from "./sustain_math.js"; // フェーズ4 単位2-a (SUSTAIN-STATE-CONNECT-01): 持続採掘の状態接続 // ENDGOAL W-A (cyc2363): 段階1 shadow feeder (記録と節目ログのみ・実行はしない)
 import { createShiverState, noteShiverSample, applyShiverYaw, isShiverActive } from "./shiver_math.js"; // POLISH-ANIM-SHIVER-01 (cyc2355): 寒冷時の小刻みな震え feeder (表示層のみ・実機確認待ち)
 import { createChestGlanceState } from "./chestglance_math.js"; // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 純粋核先行・記録のみ (feeder 未接続のため発火しない)
 import { createHeedState, noteHeed as noteHeedState, sampleHeed } from "./heed_math.js";
@@ -374,7 +374,7 @@ function rt(bot) {
     // v0.3.9: 飛行・目標固定・ウォッチドッグ
     fly: null, flyDim: null, flyMode: "ground", ownerPosCache: null, moveTracker: null, moveDim: null, moveState: null, moveEvents: [], surfacebreathState: null, workglanceState: null, workglanceSeenAt: 0, chestglanceState: null, lastChestGlance: null, // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行 (状態は遅延生成 createChestGlanceState) catchsightState: null, catchsightPrevItemIds: null, catchsightPending: [], lastCatchSight: null, toolcheckState: null, loadpostureState: null, partnercheckState: null, ownerreturnState: null, idleState: null, lastIdle: null, idleSinceMs: null, idleAnchor: null, toolcheckSample: null, mTargetKey: "", mTargetSince: 0, mLastHave: -1, mBanKey: "", mBanUntil: 0, takeBan: null, pickupBanKey: "", pickupBanSince: 0, pickupBanBest: -1, pickupBanBanked: 0, watchHist: [], watchAt: 0, lastHopAt: 0, followFailSince: 0, followFailKey: "", followFailAnchor: null, followFail: null, followNotifiedKey: "", followTrackId: "", followStartDist: null, followNotifiedAnchorKey: "", followFailGapSince: 0, followFailGapKind: "", followAnchorFolds: 0, followAnchorFoldKey: "", followBestDist: null, followDistFoldRef: null, followDistFolds: 0, followDistFoldKey: "",
     // v0.4.0: 長期自律タスク
-    sustain: undefined, sustainSig: null, sustainPlan: null, sustainDescent: null, // フェーズ4 単位2-a: 持続採掘の状態。単位2-b: sustainDescent は降下駆動中フラグ {key, since} (揮発性・DP へ保存しない)
+    sustain: undefined, sustainSig: null, sustainPlan: null, sustainDescent: null, sustainSuspendedAt: null, // フェーズ4 単位2-a: 持続採掘の状態。単位2-b: sustainDescent は降下駆動中フラグ {key, since} (揮発性・DP へ保存しない)。sustainSuspendedAt は suspended へ倒れた時刻 (揮発性・DP へ保存しない。SUSTAIN-SUSPEND-NO-INSESSION-EXIT-01)
     longtask: undefined, ltLegActive: false, mineLeg: null, mineDir: null, spiral: null, d2Anchor: null, // 0-D2 G2: 螺旋入口は tunnel と分離して保持 (破棄は abandonTunnel/resetPlaceState 等)
     // v0.4.1: 失敗記録・装備破損の監視
     failLog: [], lastFail: null, failCount: 0, equipPrev: null, equipPollAt: 0, weaponBrokeUntil: 0, armorBrokeUntil: 0, armorBrokeUntilBySlot: {}, depFailSaidAt: 0,
@@ -2242,19 +2242,19 @@ function persistSustain(bot, r, force = false) {
 function startSustainState(bot, r, input) {
   const s = makeSustainState(input);
   if (!s) return null;
-  r.sustain = s; r.sustainPlan = null;
+  r.sustain = s; r.sustainPlan = null; r.sustainSuspendedAt = null;
   persistSustain(bot, r, true);
   return s;
 }
 function suspendSustainState(bot, r) {
   if (!r || !r.sustain) return null;
   const s = suspendSustain(r.sustain);
-  if (s) { r.sustain = s; persistSustain(bot, r, true); }
+  if (s) { r.sustain = s; r.sustainSuspendedAt = Date.now(); persistSustain(bot, r, true); }
   return s;
 }
 function clearSustainState(bot, r) {
   if (!r) return;
-  r.sustain = null; r.sustainPlan = null;
+  r.sustain = null; r.sustainPlan = null; r.sustainSuspendedAt = null;
   persistSustain(bot, r, true);
 }
 function takeSustainResumePlan(r) {
@@ -2273,7 +2273,10 @@ function sustainDescentLeg(state) {
 function decideSustainDescent(f) {
   const x = f || {}; const st = x.state;
   if (!st || st.kind !== "branch") return { action: "none", reason: "no_branch_state" };
-  if (st.phase === "suspended") return { action: "none", reason: "suspended" };
+  if (st.phase === "suspended") { // SUSTAIN-SUSPEND-NO-INSESSION-EXIT-01: 60秒の冷却後に限り resume_check 経由で再開する。時刻不明 (再読込直後等) は none のまま (復元経路が resume_check を担う)
+    if (Number.isFinite(x.suspendAgeMs) && x.suspendAgeMs >= 60000) return { action: "revive", reason: "suspend_retry" };
+    return { action: "none", reason: "suspended" };
+  }
   if (x.missionActive || x.longtaskActive) return { action: "none", reason: "yield_to_mission" }; // 既存作業が居る間は mineLeg を奪わない
   if (x.existingLeg && !x.existingLeg.sustain) return { action: "none", reason: "leg_owned_by_mission" };
   const leg = sustainDescentLeg(st);
@@ -2288,8 +2291,10 @@ function tickSustainDescent(bot, owner, r, ctx) {
     const dec = decideSustainDescent({ state: st, posY: bot.location?.y,
       missionActive: !!(r.mission && r.mission.status === "active"), longtaskActive: !!r.longtask,
       existingLeg: r.mineLeg, spiralActive: !!(r.spiral && r.mineLeg && r.spiral.key === `${r.mineLeg.item || ""}@${r.mineLeg.depth ?? ""}`),
-      driving: !!r.sustainDescent });
+      driving: !!r.sustainDescent,
+      suspendAgeMs: r.sustainSuspendedAt ? Date.now() - r.sustainSuspendedAt : null });
     if (dec.action === "none") return false;
+    if (dec.action === "revive") { r.sustainSuspendedAt = null; r.sustain = { ...st, phase: "resume_check" }; persistSustain(bot, r, true); return false; } // resume_check 経由で次元再確認を通す (保存された予定の直接実行はしない S2/S5 を維持)。駆動は次 tick の drive が担う
     if (dec.action === "suspend") { r.sustainDescent = null; r.spiral = null; suspendSustainState(bot, r); return false; } // E5: 鉱場状態は保存形で保持する
     if (dec.action === "complete") {
       if (r.mineLeg && r.mineLeg.sustain) r.mineLeg = null;
@@ -3432,8 +3437,8 @@ function ensureStation(bot, r, leg) {
   }
   return false;
 }
-// フェーズ4 単位2-b/2-c (統括承認済み定数): 枝坑は間隔3・枝長16・断面1×2。断面1×2 は tickBranchMine 深度到達後の前方掘り (fy, fy+1 の2セル) が既に満たす。間隔3・枝長16 は単位2-c の枝坑幾何が消費する (本単位では宣言のみで、降下判定には使わない)。
-const SUSTAIN_BRANCH_INTERVAL = 3, SUSTAIN_BRANCH_LENGTH = 16, SUSTAIN_BRANCH_DEFAULT_DEPTH = -54, SUSTAIN_BRANCH_LEG_ITEM = "minecraft:diamond_ore";
+// フェーズ4 単位2-b/2-c (統括承認済み定数): 枝坑は間隔3・枝長16・断面1×2。断面1×2 は tickBranchMine 深度到達後の前方掘り (fy, fy+1 の2セル) が既に満たす。間隔3・枝長16 の単一の正は sustain_math.js の BRANCH_INTERVAL/BRANCH_LENGTH (単位2-c2a で import へ移行。降下判定には使わない)。
+const SUSTAIN_BRANCH_DEFAULT_DEPTH = -54, SUSTAIN_BRANCH_LEG_ITEM = "minecraft:diamond_ore";
 // ブランチマイニング：目標深度まで縦穴を掘り、深度では前方を掘り進む。鉱石が見つかれば通常の採取に戻る。
 function tickBranchMine(bot, owner, r, ctx) {
   const leg = r.mineLeg; if (!leg) return;
@@ -4683,7 +4688,7 @@ function tickMission(bot, owner, ctx, scan) {
         try { r.lastPlanInspect = goalSat ? { needed: false, needs: [], skipped: [], planOk: !!res?.ok, at: r.lastPlan.at, goalSatisfied: true } : { ...deriveInspectNeeds({ planOk: !!res?.ok, planReason: res?.ok ? null : (res?.reason || null), factStatus: fsForDerive, stationStatus: ev?.meta?.stationStatus ?? null, firstPre: r.lastPlan?.a1?.pre ?? null, chestObserved: (ev?.meta?.chest && Number.isFinite(ev.meta.chest.observed)) ? ev.meta.chest.observed : null, target: material.step.target }), planOk: !!res?.ok, at: r.lastPlan.at }; } catch { r.lastPlanInspect = null; } // U4b: satisfied rounds skip need derivation and record a compatible shape
         let inspectSupDec = null; try { if (!r.inspectSuppress) r.inspectSuppress = createInspectSuppress(); inspectSupDec = decideInspectSuppress(r.inspectSuppress, r.lastPlanInspect); r.lastInspectSuppress = inspectSupDec; } catch {} // INSPECT-SUPPRESS-FEEDER-GATE-01 (cyc2628): 判定を feeder より先に確定し発火ゲートへ使う
         // 6-ML INSPECT 層1 (cycle1940): 影記録の直後に source スコープ (via === "inspect_block_near") の need 先頭1件だけ inspectBlockNear へ渡し、EXP 記録を開始する。戻り値は分岐・実行・ゲートに使わない (記録のみ)。chest/station スコープは対象外
-        try { const needs = (r.lastPlanInspect?.needs || []).filter((n) => n && typeof n.item === "string" && n.item); const supKeysGate = new Set((inspectSupDec?.suppressed || []).map((s) => s?.key).filter((x) => typeof x === "string")); const need1 = needs.find((n) => n.via === "inspect_block_near" && !supKeysGate.has(keyOfInspectNeed(n))); if (need1) { const out1 = inspectBlockNear(bot, r, need1.item); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need1), resultState: out1?.state ?? "unknown", source: out1?.source ?? null, confidence: out1?.confidence ?? 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } const need2 = needs.find((n) => n.via !== "inspect_block_near" && handForNeed(n) && !supKeysGate.has(keyOfInspectNeed(n))); if (need2 && !need1) { const out2 = runInspectHand(bot, r, need2, supKeysGate.has(keyOfInspectNeed(need2))); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need2), resultState: out2?.state ?? "unknown", source: "hand", confidence: out2?.state === "present" ? 1 : 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } } catch {}
+        try { const needs = (r.lastPlanInspect?.needs || []).filter((n) => n && typeof n.item === "string" && n.item); const supKeysGate = new Set((inspectSupDec?.suppressed || []).map((s) => s?.key).filter((x) => typeof x === "string")); const need1 = needs.find((n) => n.via === "inspect_block_near" && !supKeysGate.has(keyOfInspectNeed(n))); if (need1) { const out1 = inspectBlockNear(bot, r, need1.item); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need1), resultState: out1?.state ?? "unknown", source: out1?.source ?? null, confidence: out1?.confidence ?? 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } const need2 = needs.find((n) => n.via !== "inspect_block_near" && handForNeed(n) && !supKeysGate.has(keyOfInspectNeed(n))); if (need2) { const out2 = runInspectHand(bot, r, need2, supKeysGate.has(keyOfInspectNeed(need2))); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need2), resultState: out2?.state ?? "unknown", source: "hand", confidence: out2?.state === "present" ? 1 : 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } } catch {}
         // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ。別 try で1点だけ接続し、戻り値は分岐・計画・ゲートへ渡さない。clearPlanRecords には登録しない (mission 終了で集計が消えないため)
         try { if (!r.inspectAgg) r.inspectAgg = createInspectAgg(); recordInspectEval(r.inspectAgg, r.lastPlanInspect); } catch {}
                 try { if (!r.inspect2c) r.inspect2c = createInspect2c(); const bk2 = bindKeyOf({ missionId: material.mission.id ?? "m", stepIndex: material.mission.currentStep ?? 0, stepType: material.step.type, stepTarget: material.step.target, planOk: !!r.lastPlanInspect?.planOk }); if (bk2 && r.lastPlanInspect) { const supKeys = (r.lastInspectSuppress?.suppressed || []).map((s) => s?.key).filter((x) => typeof x === "string"); const presKeys = []; try { if (r.inspectReturn?.byKey) for (const pn of (r.lastPlanInspect.needs || [])) { const k = keyOf2cNeed(pn); if (k && r.inspectReturn.byKey[k] && !r.inspectReturn.byKey[k].consumed) presKeys.push(k); } } catch {} const c2 = noteTwoCEval(r.inspect2c, { bindKey: bk2, keys: (r.lastPlanInspect.needs || []).map((n) => keyOf2cNeed(n)).filter(Boolean), suppressedKeys: supKeys, presentKeys: presKeys, at: r.lastPlanInspect.at ?? Date.now() }); if (c2?.candidates?.length) r.lastInspectCandidate = { keys: c2.candidates.map((c) => c.key), bindKey: bk2, at: Date.now() }; } } catch {} // Phase6 段2本体 (cyc2603): 2c観測
@@ -5606,7 +5611,7 @@ system.runInterval(() => {
           }
         } else if (typeof pbAct === "string" && pbAct.startsWith("pickup_")) {
           // PICKUP-REACH-BAN-CLOCK-INVISIBLE-01 (cyc2633 A03): 対象が scan から消えている間は接近を試みていないため計時を止める。
-          if (r.pickupBanKey) r.pickupBanSince = Date.now();
+          if (r.pickupBanKey && r.pickupBanSince) { r.pickupBanBanked = (r.pickupBanBanked || 0) + (Date.now() - r.pickupBanSince); r.pickupBanSince = 0; }
         } else if (typeof pbAct !== "string" || !pbAct.startsWith("pickup_")) {
           // PICKUP-BAN-CLOCK-ACTFLICKER-01 (cyc2637 A03): 非pickup act の割り込みでは ban 時計を消去せず一時停止する (経過を banked へ退避し、復帰後は累積で数える)。
           if (r.pickupBanKey && r.pickupBanSince) { r.pickupBanBanked = (r.pickupBanBanked || 0) + (Date.now() - r.pickupBanSince); r.pickupBanSince = 0; }
@@ -6452,10 +6457,18 @@ function handleChatMessage(p, rawIn) {
   const ctx = r.lastCtx || buildContext(bot, p).ctx;
 
   // GATE-CANCEL-3STATE-01 (cyc2620): 中止は mission の状態でなく「畳む対象があるか」で届ける。従来の3分岐は longtask との組合せで届かない・残る欠陥があったため統一する
-  if ((r.mission || r.longtask || r.pendingConditionOrder) && gateCancel(und?.normalized || raw).fire) {
+  if ((r.mission || r.longtask || r.pendingConditionOrder || (r.sustain && r.sustain.phase !== "suspended")) && gateCancel(und?.normalized || raw).fire) {
     const hadMission = !!r.mission, hadLongtask = !!r.longtask, hadPending = !!r.pendingConditionOrder;
+    const hadSustain = !!(r.sustain && r.sustain.phase !== "suspended");
     const onlyPending = !hadMission && !hadLongtask && hadPending;
-    if (onlyPending) {
+    const onlySustain = !hadMission && !hadLongtask && !hadPending && hadSustain;
+    if (onlySustain) {
+      // 単位2-c1: sustain 単独の中止は状態を破棄せず suspended へ倒す (E5。鉱場は保持し、再開指示で resume_check から戻れる)。sustain 由来の leg と駆動フラグだけを畳む
+      if (r.mineLeg && r.mineLeg.sustain) r.mineLeg = null;
+      r.sustainDescent = null; r.spiral = null;
+      suspendSustainState(bot, r);
+      system.run(() => { say(p, bot, "分かりました。ブランチマイニングは止めました。鉱場の状態は残してあります", true); try { conv.hear(raw, "sustain_cancel"); } catch {} });
+    } else if (onlyPending) {
       clearPendingCondition(bot, r);
       system.run(() => { say(p, bot, "分かりました。条件の指示は取り下げました", true); try { conv.hear(raw, "pending_condition_cancel"); } catch {} });
     } else {
@@ -6488,9 +6501,32 @@ function handleChatMessage(p, rawIn) {
     system.run(() => { say(p, bot, "点火は、まだできません。火打ち石で火をつける仕組みが未実装です。枠が既にある場合も、点火だけを代行することはできません", true); try { conv.hear(raw, "portal_ignite_unsupported"); } catch {} });
     return;
   }
-  // 0-L/0-M (cyc2232 A18): ブランチマイニング・露天掘りは持続採掘として未実装。知識説明へ流して受理したように見せず、できないことを明示する (0-C7 最低ライン)。質問形・否定形では発火しない。
+  // 0-L 単位2-c1 (SUSTAIN-START-01): ブランチマイニングの開始経路。受理は状態生成 (startSustainState) の成功をもって成立とし、駆動は単位2-b の tickSustainDescent (本体ループ) へ委ねる (開始側で掘削・移動を直書きしない)。質問形・否定形では発火しない (従来ゲートの除外条件をそのまま継承)。露天掘り側ゲートは本単位では残置する。
   if (/(ブランチマイニング|ブラマイ|魚骨掘り)/.test(raw) && /(して|をして|やって|開始|頼む|お願い)/.test(raw) && !/(教えて|方法|どう|？|\?)/.test(raw) && !/(しないで|しない|するな)/.test(raw)) {
-    system.run(() => { say(p, bot, "ブランチマイニングは、まだできません。持続的に掘り続ける採掘と、満杯時の保管・再開の仕組みが未実装です。個別の鉱石なら、個数を言えば集めます", true); try { conv.hear(raw, "branch_mining_unsupported"); } catch {} });
+    if (r.mission || r.longtask) { // 既存作業中は開始しない (decideSustainDescent は稼働中は譲るため、受理だけして眠る状態を作らない)
+      system.run(() => { say(p, bot, "今は別の作業中です。終わるか、中止してからどうぞ。ブランチマイニングは開始していません", true); try { conv.hear(raw, "branch_mining_busy"); } catch {} });
+      return;
+    }
+    if (r.sustain && r.sustain.kind !== "branch") { // pit 等の別種 sustain 状態を branch 開始で上書きしない (開始経路が無い現行では復元由来のみだが、状態の保全を優先する)
+      system.run(() => { say(p, bot, "別の持続採掘の状態が残っています。そちらを先にどうぞ。ブランチマイニングは開始していません", true); try { conv.hear(raw, "branch_mining_busy"); } catch {} });
+      return;
+    }
+    if (r.sustain && r.sustain.phase !== "suspended") { // 実行中・深度到達済みの二重開始で origin (鉱場) を上書きしない
+      system.run(() => { say(p, bot, "ブランチマイニングは、既に動いています。止める時は「やめて」とどうぞ", true); try { conv.hear(raw, "branch_mining_already"); } catch {} });
+      return;
+    }
+    if (r.sustain && r.sustain.phase === "suspended") { // 保留中の再指示は新規開始でなく再開とする (鉱場を捨てない E5)。resume_check へ戻し、現状態の読み直しは tickSustainDescent 側の既存経路に委ねる
+      r.sustain = { ...r.sustain, phase: "resume_check" }; r.sustainPlan = resumePlan(r.sustain); persistSustain(bot, r, true);
+      system.run(() => { say(p, bot, "ブランチマイニングを再開します。鉱場の状態を確認してから降ります", true); try { conv.hear(raw, "branch_mining_resume"); } catch {} });
+      return;
+    }
+    let started = null;
+    try { const loc = bot.location, dim = bot.dimension?.id; if (loc && dim) started = startSustainState(bot, r, { kind: "branch", origin: { x: Math.floor(loc.x), y: Math.floor(loc.y), z: Math.floor(loc.z), dim }, dir: null, targetDepth: SUSTAIN_BRANCH_DEFAULT_DEPTH }); } catch { started = null; }
+    if (!started) { // 開始できなかった場合は受理したように見せず、明示拒否へ倒す (0-C7 最低ライン。hear 種別と文面の接頭辞は従来ゲートと同一に保ち、既存の回帰固定を壊さない)
+      system.run(() => { say(p, bot, "ブランチマイニングは、まだできません。開始位置と次元を確認できませんでした。個別の鉱石なら、個数を言えば集めます", true); try { conv.hear(raw, "branch_mining_unsupported"); } catch {} });
+      return;
+    }
+    system.run(() => { say(p, bot, `ブランチマイニングを開始します。まず目標深度（${SUSTAIN_BRANCH_DEFAULT_DEPTH}）まで降ります。枝坑を掘り進める部分と、満杯時の保管はまだです。止める時は「やめて」とどうぞ`, true); try { conv.hear(raw, "branch_mining_start"); } catch {} });
     return;
   }
   if (/(露天掘り)/.test(raw) && /(して|をして|やって|開始|頼む|お願い)/.test(raw) && !/(教えて|方法|どう|？|\?)/.test(raw) && !/(しないで|しない|するな)/.test(raw)) {
