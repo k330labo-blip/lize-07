@@ -1843,6 +1843,24 @@ function rescueTeleport(entity, r, dest, reason, opts = {}) {
   if (r) { if (!r.rescueTp) r.rescueTp = { total: 0, byReason: {}, lastAt: 0, lastReason: null }; r.rescueTp.total += 1; r.rescueTp.byReason[reason] = (r.rescueTp.byReason[reason] || 0) + 1; r.rescueTp.lastAt = Date.now(); r.rescueTp.lastReason = reason; }
   return true;
 }
+// PHASE2-STEP1C: B分類 (tunnel系) teleport への理由ラベル付け。段1c で 3箇所
+// (exitTunnelIfNeeded 帰路 / tickTunnel 前進 / tickBranchMine 螺旋前進) へ記録だけを足す。
+// 発行方式は変えない (bot.teleport の呼び出し・try/catch・後続処理は呼び出し側に残す):
+// B を速度化するかは段3の実測後判断であり、この段は「数えられる形」にするに留める。
+// tunnel ゲート (tunnelGateDest) も呼び出し側に残し、hold 時は teleport 行へ到達しない
+// ため本関数も呼ばれない。呼び出しは各 teleport の成功直後 (同一 try 内・teleport の後)
+// に置くため、例外時は数えない (段1a の「発行成功」と定義を揃える)。
+// tunnelTp は shadow カウンタ (記録のみ・判定に使わない)。未知ラベルは発行を止めず
+// tunnelTpBad へ記録する (ラベル付けの段で挙動を変えない。段1b の fail-closed とは違う)。
+const TUNNEL_TP_REASONS = new Set(["tunnel_return", "tunnel_advance", "branch_advance"]);
+function noteTunnelTp(r, reason) {
+  try {
+    if (!r) return;
+    if (!TUNNEL_TP_REASONS.has(reason)) { if (!r.tunnelTpBad) r.tunnelTpBad = { total: 0, lastReason: null, lastAt: 0 }; r.tunnelTpBad.total += 1; r.tunnelTpBad.lastReason = typeof reason === "string" ? reason : null; r.tunnelTpBad.lastAt = Date.now(); return; }
+    if (!r.tunnelTp) r.tunnelTp = { total: 0, byReason: {}, lastAt: 0, lastReason: null };
+    r.tunnelTp.total += 1; r.tunnelTp.byReason[reason] = (r.tunnelTp.byReason[reason] || 0) + 1; r.tunnelTp.lastAt = Date.now(); r.tunnelTp.lastReason = reason;
+  } catch {}
+}
 // 現行方式の直接移動（nav のフォールバックとして温存）
 function moveDirect(bot, r) {
   if (!r.target) return;
@@ -2749,7 +2767,7 @@ function exitTunnelIfNeeded(bot, r) {
         } catch {}
         break;
       }
-      step = g.dest; r.tunnelExitHold = null; try { bot.teleport(step); } catch {}
+      step = g.dest; r.tunnelExitHold = null; try { bot.teleport(step); noteTunnelTp(r, "tunnel_return"); } catch {}
     }
     if (!r.tunnelPath.length) r.tunnelExiting = false;
     if (step) r.target = { ...step };
@@ -2827,7 +2845,7 @@ function tickTunnel(bot, owner, r, ctx, goal) {
   if (!tg.dest) { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // hold: steps を進めず現在位置に留まる
   if (!r.tunnelPath) r.tunnelPath = [];
   r.tunnelPath.push({ x: pos.x, y: pos.y, z: pos.z }); if (r.tunnelPath.length > 400) r.tunnelPath.shift(); // 帰り道
-  try { bot.teleport(tg.dest); } catch {}
+  try { bot.teleport(tg.dest); noteTunnelTp(r, "tunnel_advance"); } catch {}
   r.target = tg.dest; r.tunnel.steps++; r.tunnel.lastStepAt = Date.now(); r.mTargetSince = Date.now();
 }
 // PICKUP-MISSION-BAN-CELL-01 (cyc2455): ドロップ選出は走査順でなく最寄り＋見切り中実体を除外する
@@ -3489,7 +3507,7 @@ function tickBranchMine(bot, owner, r, ctx) {
       if (!tg.dest) { holdGateHeld(step); return; } // hold: k を進めない。SPIRAL-GATEHOLD-NOEXIT (cycle1421): 累計30秒で leg を畳む
       if (!r.tunnelPath) r.tunnelPath = [];
       r.tunnelPath.push({ x: pos.x, y: pos.y, z: pos.z }); if (r.tunnelPath.length > 400) r.tunnelPath.shift();
-      try { bot.teleport(tg.dest); } catch {}
+      try { bot.teleport(tg.dest); noteTunnelTp(r, "branch_advance"); } catch {}
       r.target = tg.dest; st.k++;
       return;
     }
