@@ -10,7 +10,7 @@ function s(v) { return typeof v === "string" ? v : ""; }
 
 const COORD_TRIPLE_RE = /-?\d{1,6}[\s,、]+-?\d{1,6}[\s,、]+-?\d{1,6}/;
 const MOVE_VERB_RE = /来て|来い|行って|移動して|向かって|集合して/;
-const COND_PREFIX_RE = /たら|なったら|になったら|降ったら|れば|ている間|てる間/;
+const COND_PREFIX_RE = /たら|なったら|になったら|降ったら|やんだら|止んだら|れば|ている間|てる間/; // P5-R06
 const COND_ACTION_RE = /戻って|帰って|帰還|来て|待って|寝て|休んで/;
 const CONTAINER_RE = /チェスト|倉庫|トラップチェスト|樽|バレル|シュルカー/;
 const TRANSFER_VERB_RE = /出して|取り出して|取出して|入れて|しまって|預けて|移して/;
@@ -73,7 +73,7 @@ export function detectUnsupportedIntent(text, opts = {}) {
     if (hasOrder) return null;
     // 条件節 + 動詞のみの後続 (「夜になったら拠点に戻って」): 条件付きの帰還・移動の予約は未対応。
     // 材料メンションのある条件付き注文は parseOrder が condition 付きで成立させるため、ここには来ない
-    if (COND_PREFIX_RE.test(t) && COND_ACTION_RE.test(t) && !hasTarget) {
+    if (parsedKind !== "return_home" && COND_PREFIX_RE.test(t) && COND_ACTION_RE.test(t) && !hasTarget) { // P5-R06
       return { kind: "cond_action_only", missing: "条件が来たら動く予約", reply: "それはまだできません。条件が来たら動く予約は、文字指示では未対応です" };
     }
     // チェスト等の出し入れ: 実行部は内部にあるが、文字指示から到達する経路が無い

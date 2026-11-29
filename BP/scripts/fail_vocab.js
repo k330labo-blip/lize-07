@@ -275,6 +275,24 @@ export function formatFailSummaryLines(agg) {
     return [line];
   } catch { return []; }
 }
+/** P4-B 段1 (影 v2 の回収読み手・純粋): failBlendAgg カウンタを最大1行へ整形する。記録専用の表示。入力は変更しない。例外を投げない。 */
+export function formatFailBlendLine(counter) {
+  try {
+    if (!counter || typeof counter !== "object") return [];
+    const upd = num(counter.updates); if (upd == null || upd <= 0) return [];
+    const fd = num(counter.forkDiff) ?? 0;
+    const per = (counter.per && typeof counter.per === "object") ? counter.per : {};
+    const segs = [];
+    for (const kind of ["GATHER:", "WITHDRAW:", "PICKUP:", "RECEIVE:", "CRAFT:", "SMELT:", "PLACE:"]) {
+      const e = per[kind]; if (!e || typeof e !== "object") continue;
+      const ip = num(e.inPlan) ?? 0; if (ip <= 0) continue;
+      segs.push(`${kind.slice(0, -1)} 計画${Math.floor(ip)}・ブレンド${Math.floor(num(e.blended) ?? 0)}・初手差${Math.floor(num(e.firstDiff) ?? 0)}`);
+    }
+    let line = `§7（失敗学習の影評価（記録）: 更新 ${Math.floor(upd)}回 / 計画分岐差 ${Math.floor(fd)}回${segs.length ? " / " + segs.join(" / ") : ""}）§r`;
+    if (line.length > 160) line = line.slice(0, 160);
+    return [line];
+  } catch { return []; }
+}
 export function runSelfTests() { return { note: "use test.mjs" }; }
 
 // --- S3b 永続化 (キー分割保存, cycle0220-a02 ドラフトを正式化, v0.4.77) ---

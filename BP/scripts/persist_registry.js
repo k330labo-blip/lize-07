@@ -32,6 +32,7 @@ export const PERSIST_KEYS = Object.freeze([
   { key: "cb_allowonly", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "inline v (cyc2498 2b)", owner: "allow_only.js", dependsOn: [], note: "限定 (allowOnly) の永続化" },
   { key: "cb_anchor", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "inline v (cyc2497 2a)", owner: "main.js", dependsOn: [], note: "帰還アンカー (2a で帯域内 v:1 導入。旧形 v0 は形検証を通れば受理し遅延移行)" },
   { key: "cb_bond", scope: B, scoped: null, kind: "single", format: "number", version: "n/a-scalar", versionConst: null, owner: "main.js", dependsOn: [], note: "絆 (素の数値。2a 裁定で版を導入せず値域検証で代用)" },
+  { key: "cb_conv", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "inline v (cyc2584 R03)", owner: "conversation.js", dependsOn: [], note: "会話状態 (conversation serialize/restore の往復)" },
   { key: "cb_caps", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "envelope v (cyc2498 2b)", owner: "cap_guard_math.js", dependsOn: [], note: "上限 (caps)" },
   { key: "cb_endgoal", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "inline v (cyc2497 2a)", owner: "main.js", dependsOn: [], note: "ENDGOAL 状態 (2a で帯域内 v:1 導入。未来版は復元せず上書きもしない)" },
   { key: "cb_firstday", scope: B, scoped: null, kind: "single", format: "number", version: "n/a-scalar", versionConst: null, owner: "main.js", dependsOn: [], note: "初日 (素の数値=world.getDay()。2a 裁定で版なし確定)" },

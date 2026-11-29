@@ -472,6 +472,7 @@ const WANT_RE = /欲しい|ほしい|ちょうだい|ください|下さい|お�
 // 願望 (WANT_RE) とは分離する。末尾形だけを対象とし、「くれない／くれるな／ないでくれ」
 // の内部一致では発火させない (否定は extractNegations 側が正)。
 const GIVE_TAIL_RE = /くれ(?:よ|な|ね)?[。．！!]?$/;
+const RETURN_ACTION_RE = /戻って|帰って|帰還して|戻ってきて|帰ってきて/;
 const ESCORT_RE = /ついてきて|付いてきて|ついて来て|一緒に来て|一緒について|こっち来て|護衛|守って/;
 const WATCH_RE = /警戒して|見張って/;
 const FREE_RE = /おまかせ|お任せ|自由にや|好きにし|任せるよ/;
@@ -993,6 +994,7 @@ const SOLILOQUY_RE = /(なあ|なぁ|いいな|すごく|とても|めっちゃ|
 
 // 0-C2 条件節 (cycle1215): 文頭の「〜たら／〜ている間」条件を Goal の構造として保持する。
 // 条件節側に対象メンションが無く、後続に対象メンションがある場合だけ条件と認める (汎用形)。
+const RETURN_ACTION_ONLY_RE = /^(?:(?:拠点|家)に)?(?:戻って|帰って|帰還して)(?:きて)?(?:ください|下さい)?$/;
 function extractConditionPrefix(text) {
   try {
     const m = String(text ?? "").match(/^([^、。]{2,16}?(?:なったら|になったら|降ったら|やんだら|止んだら|ている間だけ|てる間だけ|間だけ|ている間|てる間|たら))、?(.*)$/);
@@ -1000,7 +1002,7 @@ function extractConditionPrefix(text) {
     const seg = m[1], rest = m[2];
     if (!rest) return null;
     if (scanMentions(seg, [MATERIAL_INDEX, ENTITY_INDEX]).length) return null;
-    if (!scanMentions(rest, [MATERIAL_INDEX, ENTITY_INDEX]).length) return null;
+    if (!scanMentions(rest, [MATERIAL_INDEX, ENTITY_INDEX]).length && !RETURN_ACTION_ONLY_RE.test(rest)) return null; // P5-R06 (COND-RETURN-01)
     let kind = "custom";
     if (/雨/.test(seg)) kind = "rain";
     else if (/満腹|お腹いっぱい|腹いっぱい/.test(seg)) kind = "satiety";
@@ -1498,6 +1500,9 @@ export function parseOrder(input) {
     }
     if (ESCORT_RE.test(text) && !/[？?]/.test(text) && !/(たら|れば|の間|間だけ|間は)/.test(text)) {
       return { kind: "escort", target: null, amount: null, constraints, sideTasks: [], negations, unresolved, returnTo, raw };
+    }
+    if (constraints.condition && constraints.condition.role !== "window" && negations.length === 0 && !/[？?]/.test(text) && RETURN_ACTION_RE.test(text)) {
+      return { kind: "return_home", target: null, amount: null, constraints, sideTasks: [], negations, unresolved, returnTo: "home", raw };
     }
     return null;
   }

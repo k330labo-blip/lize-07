@@ -181,7 +181,7 @@ import { executeCraftLeg, executeSmeltLeg, consumeFrom, addTo } from "./crafting
 import { openEquipUI } from "./equip_ui.js";
 import { createEquipCore, createEquipmentApi, durabilityPcts } from "./equip_api.js";
 import { createTrace, mapGoalEvent, mapPlanEvent, mapReplanEvent, mapInterruptAct, shouldRecordAct, formatTraceSummaryLines } from "./trace.js"; // Phase4 cb_trace (v0.4.56): 判断トレースの器 (記録専用)。v0.4.57: goal/plan 配線を追加。v0.4.60: replan 配線を追加。v0.4.62: 表示 U1 (selection 6 のみ)。v0.4.65: act 配線を追加
-import { createFailAgg, recordAction, recordNote, formatFailSummaryLines, serializeFailAggShards, restoreFailAggShardsWithReport, planShardWrites, failRate } from "./fail_vocab.js"; // Phase4 failAgg (v0.4.64): 失敗集計の純粋核。記録は noteFail/commitLastAction の内側2点だけ (S2)。読み手は状態表示のみ (S3a)。v0.4.77: S3b 永続化 (cb_failagg キー分割)
+import { createFailAgg, recordAction, recordNote, formatFailSummaryLines, serializeFailAggShards, restoreFailAggShardsWithReport, planShardWrites, failRate, empiricalSuccess, blendSuccessP, formatFailBlendLine } from "./fail_vocab.js"; // Phase4 failAgg (v0.4.64): 失敗集計の純粋核。記録は noteFail/commitLastAction の内側2点だけ (S2)。読み手は状態表示のみ (S3a)。v0.4.77: S3b 永続化 (cb_failagg キー分割)
 import { pickSurveyEvictions } from "./survey_evict.js"; // survey 案C (cycle2006): 容量削除の複合キー純粋核
 import { recordHitReservoir } from "./survey_reservoir.js"; // survey 案R (cycle2036): リザーバサンプリング純粋核
 import { noteSurveyLook, lookCoverageComplete, FULL_LOOK_MASK } from "./survey_look_math.js"; // 0-O1 SURVEY-LOOK-SYNC-01 (cyc2510): 調査完了を実観測の方向被覆へ連動させる純粋核
@@ -387,6 +387,10 @@ function rt(bot) {
     // cycle1923 (a08 案B): STEP_TYPES 外のステップを含む mission は fail-closed で破棄する (版跨ぎの旧保存が無出口 mission を抱え続けないため)
     try { if (r.mission && Array.isArray(r.mission.steps) && r.mission.steps.some((st) => !STEP_TYPES.includes(st?.type))) r.mission = null; } catch {}
     r.missionSig = missionSig(r.mission); // 復元しただけの状態では DP へ書き戻さない
+  }
+  if (r.conv === null && !r.convRestored) { // P5-R03 (cyc2584): 会話状態を DP cb_conv から復元 (convOf は bot を持たないため rt 側で生成+復元する)
+    r.convRestored = true;
+    try { r.conv = createConversation(); const s = dp(bot, "cb_conv", ""); if (s) r.conv.restore(s); } catch {}
   }
   if (r.sessionForbids === undefined) { // Phase5 (cycle1923): セッション禁止を DP cb_forbids から復元 (undefined センチネル方式、mission と同形)
     try { const fj = dp(bot, "cb_forbids", ""); r.sessionForbids = restoreForbids(fj); } catch { r.sessionForbids = []; }
@@ -2017,6 +2021,8 @@ function persistMission(bot, r, force = false) {
   r.missionSig = sig;
   dps(bot, "cb_mission", r.mission ? JSON.stringify(stampPersistVersion(r.mission)) : ""); // PERSIST 2b: stamp はコピー側のみ (メモリへ v を混ぜない)
 }
+// P5-R03 (cyc2584): 会話状態の永続化 (sig dirty 方式は persistMission と同作法。保存値のみ stamp で v:1 を付け、serialize の中身は不変)
+function persistConv(bot, r) { try { const c = r.conv; if (!c?.serialize) return; const raw = c.serialize(); if (raw === r.convSig) return; r.convSig = raw; dps(bot, "cb_conv", JSON.stringify(stampPersistVersion(JSON.parse(raw)))); } catch {} }
 // ENDGOAL W-A (cyc2363): shadow 状態の永続化 (persistMission と同形の sig dirty 方式)。
 // 開始済み状態を pre_start として保存しない (st.phase が pre_start の未開始は保存対象外)。
 function persistEndgoal(bot, r, force = false) {
@@ -2957,7 +2963,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
   const m = createMission(mo, null);
   try { m.baseForbiddenTargets = baseFb579.map((x) => normForbiddenId(x)).filter((x) => typeof x === "string" && x); } catch {} // v0.5.79: base を mission 本体へ保持 (persistMission の JSON に同梱される)
   try { r.requestedTool = mo.tool ?? null; } catch {} // 0-C4 (cyc2020): 道具指定を実行側の参照点として保持する (mission.order.tool と二重に残し、装備選択の読み手が参照できるようにする)
-  r.mission = m; r.missionKills = 0; try { if (r.huntHits instanceof Map) r.huntHits.clear(); else r.huntHits = new Map(); } catch {} r.suspendNotified = false; r.f1ProgSnap = null; r.f1NoProgResumes = 0; r.f1ProgAt = 0; r.liquidRelocs = 0; r.liquidEscape = null; r.mFound = false; r.sideTask = null; r.veinCands = []; r.treeCands = []; // 0-D1: 鉱脈候補は mission 単位 (前 mission の残りを持ち越さない) / 0-D3 R1: 木候補も同様 / F1-RESET-01 (v0.5.270, Claude Code版の統合): F1 進捗スナップショットと無進捗カウンタも mission 単位 (前 mission の最良記録 (y最小・歩数最大へラチェット) を引きずると、新しい mission が開始直後から無進捗扱いになり打ち切られる)
+  r.mission = m; r.missionKills = 0; r.returnLatch = null; // P5-R06 V2: 新しい mission の開始は帰還ラッチを置換する try { if (r.huntHits instanceof Map) r.huntHits.clear(); else r.huntHits = new Map(); } catch {} r.suspendNotified = false; r.f1ProgSnap = null; r.f1NoProgResumes = 0; r.f1ProgAt = 0; r.liquidRelocs = 0; r.liquidEscape = null; r.mFound = false; r.sideTask = null; r.veinCands = []; r.treeCands = []; // 0-D1: 鉱脈候補は mission 単位 (前 mission の残りを持ち越さない) / 0-D3 R1: 木候補も同様 / F1-RESET-01 (v0.5.270, Claude Code版の統合): F1 進捗スナップショットと無進捗カウンタも mission 単位 (前 mission の最良記録 (y最小・歩数最大へラチェット) を引きずると、新しい mission が開始直後から無進捗扱いになり打ち切られる)
   // POLISH-ANIM-ORDERLOOK-01 feeder: 指示受理の辺で一度だけ発火を記録する (表示層のみ・実機確認待ち)
   try { if (announce && owner) { if (!r.orderlookState) r.orderlookState = createOrderLookState(); const oo = noteOrderAccepted(r.orderlookState, { nowMs: Date.now(), dist: dist(bot.location, owner.location), suppressed: false, danger: false, falling: r.selfFalling === true }); r.orderlookState = oo.state; if (oo.fired) r.lastOrderLook = { at: Date.now() }; } } catch {}
   r.withdrawBlocked = new Set(); r.withdrawCooldownUntil = 0; r.withdrawTargetKey = null; // Phase2 WITHDRAW Step B: 試行済み情報は mission 単位で初期化
@@ -3705,6 +3711,7 @@ function clearPendingGearSet(bot, r) { try { r.pendingGearSet = null; if (bot) d
 function cancelMission(bot, owner, r, silent = false) {
   clearPendingCondition(bot, r); // E-02+E-01: 中止は条件保留も畳む (保留だけが残って後で発火するのを防ぐ。DP 側も同時に消す)
   clearPendingTool(bot, r); // RG-1 (cyc2377): 中止は道具調達の保留も畳む (条件保留と同じ非対称の解消)
+  try { r.returnLatch = null; } catch {} // P5-R06 V2: 中止は帰還ラッチも畳む
   if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); dps(bot, "cb_order", ""); }
   r.work = null; r.workHoldLeg = null; r.workChain = null; // cycle0033 F2: cancelled work must not keep occupying tickAutonomy
   r.tunnel = null; r.d2Anchor = null; // TUNNELEXIT-STALE-TUNNEL-01 (cyc2402): 中止も終了経路として掘進状態を畳む (tunnelPath は残す)
@@ -4179,7 +4186,7 @@ function tickPendingCondition(bot, owner, r, ctx) {
     // condition は従来どおり null に潰し再保留ループを防ぐ。start 形では window を付けない。
     const isWindow = conditionRole(cond) === "window";
     const fireOrder = { ...o, constraints: { ...(o.constraints || {}), condition: null, ...(isWindow ? { window: { raw: cond.raw || "", kind: cond.kind } } : {}) } };
-    try { say(owner, bot, `条件が来ました。${o.target?.name || "その対象"}の指示を始めます`, true); } catch {}
+    try { say(owner, bot, o.kind === "return_home" ? "条件が来ました。拠点へ戻ります" : `条件が来ました。${o.target?.name || "その対象"}の指示を始めます`, true); } catch {}
     startOrderFromParser(owner, bot, r, fireOrder);
     return true;
   } catch { return false; }
@@ -4354,9 +4361,50 @@ function tickMission(bot, owner, ctx, scan) {
         // Phase4 cb_trace plan配線 (v0.4.57): 影評価が揃った時点で計画要約を記録のみ (分岐・実行は不変、読み手は表示専用)。
         // 器側 dedup は末尾1件との比較のみで result/fail の挟み込みに弱いため、接続側にも seen キー (g|p|r) を持ち、記録成功時のみ前進させる (cycle2153-a02)
         try { const pev = mapPlanEvent(r.lastPlan, r.lastGoal); if (pev) { const pk = `${pev.g || ""}|${pev.p || ""}|${pev.r || ""}|${pev.fr?.m || ""}`; if (r.tracePlanSeen !== pk && r.trace?.record(pev)) r.tracePlanSeen = pk; } } catch {} // Phase4 trace R2 (cycle0855): seen キーへ plan 失敗理由を含める
-        // Phase4 failAgg U1 R-1 影読み手 (cycle1421, a05設計): failRate の初の判断側読み手。ただし本段は記録のみ (shadow) で、計画・分岐には使わない。
-        // 試行0の Action は載せない (未実測を 0% と誤読させない)。消費への昇格は次段でブレンド式と一緒に判断する
-        try { if (r.failAgg) { const rates = {}; for (const ak of ["BREAK", "PLACE", "TAKE", "STORE", "WITHDRAW", "CRAFT", "SMELT"]) { const fr = failRate(r.failAgg, ak); if (fr && fr.trials > 0) rates[ak] = fr; } r.lastFailBlend = { at: Date.now(), rates, shadow: true }; } } catch {}
+        // Phase4 P4-B 段1 影 v2: empiricalSuccess/blendSuccessP でブレンド値を記録し二重計画の差分だけを残す。記録のみ (shadow)。
+        try {
+          if (r.failAgg) {
+            const FB_W = 10, FB_MIN_N = 5; // 仮値 (段2裁定で確定)
+            const FB_MAP = [
+              { pfx: "GATHER:", keys: ["BREAK"] },
+              { pfx: "WITHDRAW:", keys: ["WITHDRAW"] },
+              { pfx: "PICKUP:", keys: ["TAKE/execArrive", "TAKE/pickupItemEntity"] },
+              { pfx: "CRAFT:", keys: ["CRAFT"] },
+              { pfx: "SMELT:", keys: ["SMELT"] },
+              { pfx: "PLACE:", keys: ["PLACE/station"] },
+            ];
+            const sumEmp = (keys) => { let n = 0, ok = 0, fails = 0; for (const k of keys) { const e = empiricalSuccess(r.failAgg, k); n += e.n; ok += e.ok; fails += e.fails; } return { n, ok, fails }; };
+            const per = {}; let mapped = 0;
+            for (const a of (material.evActions || [])) {
+              const id = typeof a?.id === "string" ? a.id : ""; const prior = a?.cost?.successP;
+              if (typeof prior !== "number" || !id) continue;
+              const kind = id.split(":")[0] + ":";
+              if (per[kind]) continue;
+              const row = FB_MAP.find((x) => id.startsWith(x.pfx));
+              if (!row) { per[kind] = { prior, blended: prior, mapped: false }; continue; }
+              mapped++;
+              const emp = sumEmp(row.keys);
+              const blended = emp.n >= FB_MIN_N ? blendSuccessP(prior, emp, FB_W) : prior;
+              per[kind] = { prior, blended, n: emp.n, ok: emp.ok, fails: emp.fails, mapped: true };
+            }
+            let fork = { skipped: "no_blend_change" };
+            if (Object.values(per).some((x) => x.mapped && x.blended !== x.prior)) {
+              const acts2 = (material.evActions || []).map((a) => {
+                const kind = typeof a?.id === "string" ? a.id.split(":")[0] + ":" : "";
+                const x = per[kind];
+                return (x && x.mapped && typeof a?.cost?.successP === "number") ? { ...a, cost: { ...a.cost, successP: x.blended } } : a;
+              });
+              const res2 = goapPlan(material.evState, material.evGoal, acts2);
+              const s1 = res?.ok ? (res.steps || []) : [];
+              const s2 = res2?.ok ? (res2.steps || []) : [];
+              fork = { stepsSame: JSON.stringify(s1) === JSON.stringify(s2), firstSame: (s1[0] ?? null) === (s2[0] ?? null), costDelta: (res?.ok && res2?.ok && typeof res.cost === "number" && typeof res2.cost === "number") ? res2.cost - res.cost : null };
+            }
+            r.lastFailBlend = { at: Date.now(), per, mapped, fork, shadow: true };
+            const c = r.failBlendAgg ?? (r.failBlendAgg = { updates: 0, forkDiff: 0, per: {} });
+            c.updates++; if (fork && fork.stepsSame === false) c.forkDiff++;
+            for (const [kind, x] of Object.entries(per)) { const e = c.per[kind] ?? (c.per[kind] = { inPlan: 0, blended: 0, firstDiff: 0 }); e.inPlan++; if (x.mapped && x.n >= FB_MIN_N && x.blended !== x.prior) e.blended++; if (fork && fork.firstSame === false) e.firstDiff++; }
+          }
+        } catch { try { r.lastFailBlend = { at: Date.now(), shadow: true, error: true }; } catch {} }
         // Phase6 UNKNOWN→INSPECT段1 (cycle1850, a05設計): UNKNOWN が計画を塞ぐ内訳を候補形で影記録 (分岐・実行・ゲートには使わない。読み手は 6-ML 層1 の source 限定・記録のみ接続のみ)
         try { r.lastPlanInspect = { ...deriveInspectNeeds({ planOk: !!res?.ok, planReason: res?.ok ? null : (res?.reason || null), factStatus: ev?.meta?.factStatus ?? null, stationStatus: ev?.meta?.stationStatus ?? null, firstPre: r.lastPlan?.a1?.pre ?? null, chestObserved: (ev?.meta?.chest && Number.isFinite(ev.meta.chest.observed)) ? ev.meta.chest.observed : null, target: material.step.target }), planOk: !!res?.ok, at: r.lastPlan.at }; } catch { r.lastPlanInspect = null; }
         // 6-ML INSPECT 層1 (cycle1940): 影記録の直後に source スコープ (via === "inspect_block_near") の need 先頭1件だけ inspectBlockNear へ渡し、EXP 記録を開始する。戻り値は分岐・実行・ゲートに使わない (記録のみ)。chest/station スコープは対象外
@@ -5178,6 +5226,19 @@ system.runInterval(() => {
       const criticalSwitch = LIFE_CRITICAL_ACTS.has(eff0.act) && ctx.self.hpPct < 0.25;
       if (h && eff0.act !== h.act && h.held < 2 && !criticalSwitch && h.rule) { eff = h.rule; r.hyst = { act: h.act, held: h.held + 1, rule: h.rule }; }
       else r.hyst = { act: eff0.act, held: h && h.act === eff0.act ? h.held + 1 : 1, rule: eff0 };
+      // P5-R06 V2 帰還ラッチ消費: 発火した帰還注文を上書き節より前で毎 tick 再供給する
+      if (r.returnLatch) {
+        const rl = r.returnLatch;
+        let rlFold = false;
+        if (bot.dimension.id !== rl.dim) rlFold = true;
+        else {
+          let epNow = null; try { epNow = homeEntryPoint(bot, homeOf(bot)); } catch {}
+          if (!epNow) rlFold = true;
+          else if (Math.hypot(bot.location.x - rl.ep.x, bot.location.y - rl.ep.y, bot.location.z - rl.ep.z) <= arriveRadiusFor("return_home")) rlFold = true;
+        }
+        if (rlFold) r.returnLatch = null;
+        else if (!LIFE_CRITICAL_ACTS.has(eff.act)) eff = { ...eff, act: "return_home", id: "return_latch" };
+      }
       r.moveAct = eff.act;
       // Phase4 cb_trace act配線 (v0.4.65): 仲裁後の実効行動だけを記録する (分岐・実行は不変、読み手は表示専用)。
       // 器は act を畳まないため plan 前例の seen キーで同一エピソードを1件に抑え、成功時のみ前進させる
@@ -5211,6 +5272,7 @@ system.runInterval(() => {
           // FOLLOW-SUPPRESSED-NOEXIT-01: exit_silent は通知済みアンカーでの再未到達。
           // 発話はしない (通知は同一アンカーで1回) が、stay格下げとアンカー設定は毎エピソード行う。
           if (ff.action === "fire") say(p, bot, ffIsReturn ? "拠点へは歩いて戻れませんでした。ここで待っています" : "そちらへは歩いて行けませんでした。ここで待っています", true);
+          if (ffIsReturn) { try { r.returnLatch = null; } catch {} } // P5-R06 V2: 見切りが発火した帰還はラッチも畳む
           dps(bot, "cb_mode", "stay");
           try { const bl = bot.location; setAnchor(bot, r, { x: bl.x, y: groundY(bot.dimension, bl.x, bl.z, bl.y, bl.y), z: bl.z }, bot.dimension.id); } catch { setAnchor(bot, r, { ...bot.location }, bot.dimension.id); }
         }
@@ -5416,6 +5478,7 @@ function openMenu(p, bot) {
       if (r.failCount > 0) { const recent = (r.failLog || []).slice(-3).map((f) => f.where).join("、"); p.sendMessage(`§7（記録：失敗 ${r.failCount}件記録あり。直近：${recent}）§r`); }
       try { const tLines = formatTraceSummaryLines(r.trace?.summarize?.()); for (const tl of tLines) p.sendMessage(tl); } catch {} // Phase4 表示 U1 (cycle2239): 直近の判断（記録）を最大2行だけ表示。表示のみで判断には使わない
       try { const fLines = formatFailSummaryLines(r.failAgg); for (const fl of fLines) p.sendMessage(fl); } catch {} // Phase4 S3a: 失敗傾向の表示。読み手はこの表示経路のみで、判断には使わない
+      try { const bLines = formatFailBlendLine(r.failBlendAgg); for (const bl of bLines) p.sendMessage(bl); } catch {} // Phase4 P4-B 段1: 影 v2 の累積回収 (表示のみ)
       try { const iLines = formatInspectSummaryLines(summarizeInspectAgg(r.inspectAgg)); for (const il of iLines) p.sendMessage(il); } catch {} // Phase6 INSPECT S0-1.5 (cycle0252): 集計の表示読み手はこの1点のみ。判断・計画・ゲートには使わない
     }
     if (res.selection === 7) { wdps(`cb_savedinv:${p.id}`, JSON.stringify(serializeInv(bot))); const ec = equipCoreOf(bot, r); if (ec) { try { wdps(`cb_saved_equip:${p.id}`, ec.serialize()); } catch {} } try { flushFailAgg(bot, r); } catch {} try { flushExp(bot, r); } catch {} try { bodies.release(r); } catch {} /* 6-ML: 消滅前 flush 相乗り */ try { bot.remove(); } catch {} bots.delete(bot.id); } // S3b: 消滅前に failAgg を flush (実体がある selection 7 が実効箇所。メインループの不在検出箇所は entity が無く flush 不能)
@@ -5775,7 +5838,8 @@ function startOrderFromParser(p, bot, r, o) {
     const replacedPending = !!r.pendingConditionOrder;
     try { setPendingCondition(bot, r, { order: o, at: Date.now(), ownerId: p?.id ?? null }); } catch {}
     // R-C2-4 (cyc2380): window 形は「その間だけ動いて、終わったら止める」ことを受理時点で伝える。
-    if (conditionRole(o.constraints.condition) === "window") say(p, bot, `分かりました。${replacedPending ? "前の条件の指示は置き換えます。" : ""}${o.constraints.condition.raw}だけ、${o.target?.name || "その対象"}${o.amount ? o.amount + "個" : ""}の指示をします。その間が終わったら止めます`, true);
+    if (o.kind === "return_home") say(p, bot, `分かりました。${replacedPending ? "前の条件の指示は置き換えます。" : ""}${o.constraints.condition.raw}、拠点へ戻ります。それまでは保留します`, true);
+    else if (conditionRole(o.constraints.condition) === "window") say(p, bot, `分かりました。${replacedPending ? "前の条件の指示は置き換えます。" : ""}${o.constraints.condition.raw}だけ、${o.target?.name || "その対象"}${o.amount ? o.amount + "個" : ""}の指示をします。その間が終わったら止めます`, true);
     else say(p, bot, `分かりました。${replacedPending ? "前の条件の指示は置き換えます。" : ""}${o.constraints.condition.raw}、${o.target?.name || "その対象"}${o.amount ? o.amount + "個" : ""}の指示を始めます。それまでは保留します`, true);
     return;
   }
@@ -5846,10 +5910,11 @@ function startOrderFromParser(p, bot, r, o) {
         lastClarifyText: null,
       });
     } catch {}
+    persistConv(bot, r); // P5-R03: 聞き返しの保持は会話状態の変化点として保存する
     const nm = (o.negations || []).find((n) => n?.target);
     if (reason === "excluded_only") { try { recordSessionForbids(bot, r, { negations: o.unresolved?.[0]?.negations?.length ? o.unresolved[0].negations : (o.negations || []) }); } catch {} say(p, bot, `分かりました。${nm ? forbidTargetName(nm) + "は対象にしません" : "その対象は外します"}。では、何を対象にしましょうか`, true); } // forbids G5-a (cycle0423): 発話で約束した除外をセッション禁止にも記録する (correction_without_base では記録しない)
     else if (reason === "gather_target_is_entity") say(p, bot, `${o.target?.name || "その生き物"}そのものは集められません。欲しい品物の名前で教えてください`, true); // 0-C4 R-C4-3 (cyc2373)
-    else if (reason === "correction_without_base") say(p, bot, `${nm ? forbidTargetName(nm) + "ではない、ですね" : "訂正ですね"}。${o.retainedCandidates?.[0]?.name ? `${o.retainedCandidates[0].name}でよろしいですか` : "正しい対象を教えてください"}`, true);
+    else if (reason === "correction_without_base") { const _cn = (o.retainedCandidates || []).map((c) => c?.target?.name || c?.name).filter(Boolean); say(p, bot, _cn.length >= 2 ? `${nm ? forbidTargetName(nm) + "ではない、ですね" : "訂正ですね"}。1つ目: ${_cn[0]}／2つ目: ${_cn[1]} のどちらですか。「1つ目」「2つ目」でも答えられます` : `${nm ? forbidTargetName(nm) + "ではない、ですね" : "訂正ですね"}。${o.retainedCandidates?.[0]?.name ? `${o.retainedCandidates[0].name}でよろしいですか` : "正しい対象を教えてください"}`, true); } // P5-R07 (cyc2584): 候補2件は選択肢を提示する (回答側は既存の序数受理)
     else if (reason === "chainmail_not_craftable") say(p, bot, "鎖の防具は作れません。作業台にレシピがありません。別の素材で、部位と一緒に言ってください", true); // 0-F R-5 (cyc2392)
     else if (reason === "netherite_upgrade_only") say(p, bot, "ネザライト防具は、直接は作れません。ダイヤ防具を鍛冶で強化する形です。ダイヤの部位で言ってください", true); // 0-F R-5 (cyc2392)
     else if (reason === "armor_part_without_material") say(p, bot, "どの素材か分かりません。ダイヤや鉄など、素材と部位を一緒に言ってください", true); // 0-F R-5 (cyc2392)
@@ -5889,6 +5954,13 @@ function startOrderFromParser(p, bot, r, o) {
   if (o.kind === "free") { dps(bot, "cb_mode", "free"); say(p, bot, "おまかせ、了解です。状況は私が見ます", true); return; }
   if (o.kind === "escort") { dps(bot, "cb_mode", "follow"); say(p, bot, "分かりました。そばを離れません", true); return; }
   if (o.kind === "watch") { applyChatAct(p, bot, r, "stay_anchor"); say(p, bot, "分かりました。ここで見張ります。敵が近づけば対応します", true); return; }
+  if (o.kind === "return_home") { // P5-R06 (COND-RETURN-01) V2: 発火後の帰還はラッチで保持する (cyc2579 C-P3-1 差し戻し対応)
+    const ep = homeEntryPoint(bot, homeOf(bot));
+    if (!ep) { say(p, bot, "帰る場所が、まだ登録されていません。拠点を登録してから頼んでください", true); return; }
+    applyChatAct(p, bot, r, "return_home");
+    try { r.returnLatch = { ep: { x: ep.x, y: ep.y, z: ep.z }, dim: bot.dimension.id, at: Date.now() }; } catch {} // 消費は本体ループの上書き節より前 (P3'-D)
+    say(p, bot, "分かりました。拠点へ戻ります", true); return;
+  }
   if (o.kind === "build") {
     // 0-C4 R-C4-2 (cyc2376): 設置位置は受理した同一呼び出しの中で、発話時点のスナップショット
     // (発話者セル・次元・向き) に対して解決して凍結し、既存の startBuild/tickBuild へ渡す。
@@ -6086,12 +6158,12 @@ function handleChatMessage(p, rawIn) {
     if (pc) {
       const res = resumeClarifyOrder(pc, und?.normalized || raw);
       if (res.action === "cancelled") {
-        conv.clearPendingClarify("cancelled");
+        conv.clearPendingClarify("cancelled"); persistConv(bot, r);
         system.run(() => { say(p, bot, "分かりました。なかったことにします", true); try { conv.hear(raw, "clarify_cancel"); } catch {} });
         return;
       }
       if (res.action === "order" && res.order && res.order.kind !== "clarify") {
-        conv.clearPendingClarify(res.reason || "answered");
+        conv.clearPendingClarify(res.reason || "answered"); persistConv(bot, r);
         const ord = res.order;
         system.run(() => { startOrderFromParser(p, bot, r, ord); try { conv.hear(raw, "clarify_resume"); } catch {} });
         return;
@@ -6110,6 +6182,17 @@ function handleChatMessage(p, rawIn) {
   // ③ 提案収集
   const proposals = [];
   let parsed = null; try { parsed = parseOrder(und?.normalized || raw); } catch {}
+  // P5-R03 (cyc2584): 参照で聞き返しになった注文だけ、会話状態の表示名で置換して再解析する (解決できなければ従来どおり聞き返し)
+  try {
+    if (parsed?.kind === "clarify" && (parsed.unresolved || []).some((u) => u?.reason === "reference_unresolved")) {
+      const ref = conv?.resolveReference ? conv.resolveReference(raw) : null;
+      if (ref && (ref.kind === "item" || ref.kind === "enemy") && ref.target?.name) {
+        const replaced = String(und?.normalized || raw).replace(/さっきの|あの|その|それ|あれ/, ref.target.name);
+        const reparsed = parseOrder(replaced);
+        if (reparsed && reparsed.kind !== "clarify") parsed = reparsed;
+      }
+    }
+  } catch {}
   // 0-C7 (cycle1337): 未対応の依頼は知識・計算・別作業へ流さず、その場で「できないこと」を返す (調停より前)
   const uns = (() => { try { return detectUnsupportedIntent(raw, { parsedKind: parsed?.kind ?? null, hasTarget: !!parsed?.target }); } catch { return null; } })();
   if (uns) { system.run(() => { say(p, bot, uns.reply, true); try { conv.hear(raw, "unsupported_" + uns.kind); } catch {} }); return; }
