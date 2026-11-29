@@ -1,6 +1,6 @@
 // goap_runner.js — Phase 4 P4-A S2-0 (v0.5.102 base, cyc2363 A09)
-// system.runJob 非同期プランナーのランナー正式化。未接続・挙動変化なし:
-// 本モジュールは main.js からまだ import されない (S2-2 で配線予定)。
+// system.runJob 非同期プランナーのランナー正式化。
+// main.js へ S2-2 で遅延生成を配線し、S2-3 (cyc2575) で影評価の request を接続した。
 // 依存は ./goap.js の planGen のみ。サーバ API への依存を持たない
 // (system は呼び出し側から createSystemScheduler(system) で注入する)。
 // planGen の複写・再実装はしない。

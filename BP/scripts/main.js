@@ -1146,8 +1146,8 @@ function wmemOf(bot) {
   try { r.wmem = createWorldMemory({ load: () => wdp(`cb_wmem:${oid}`, null), save: (s) => wdps(`cb_wmem:${oid}`, s) }); } catch { r.wmem = null; }
   return r.wmem;
 }
-const ITEM_JP = { diamond: "ダイヤモンド", emerald: "エメラルド", iron_ingot: "鉄インゴット", gold_ingot: "金インゴット", coal: "石炭", redstone: "レッドストーン", lapis_lazuli: "ラピスラズリ", quartz: "ネザークォーツ", raw_iron: "鉄の原石", raw_gold: "金の原石", raw_copper: "銅の原石", copper_ingot: "銅インゴット", netherite_ingot: "ネザライトインゴット", totem_of_undying: "不死のトーテム", elytra: "エリトラ", enchanted_book: "エンチャント本", wheat: "小麦", carrot: "ニンジン", potato: "ジャガイモ", beetroot: "ビートルート", apple: "リンゴ", bread: "パン", torch: "松明", oak_log: "オークの原木", spruce_log: "トウヒの原木", birch_log: "シラカバの原木", jungle_log: "ジャングルの原木", acacia_log: "アカシアの原木", dark_oak_log: "ダークオークの原木", cobblestone: "丸石", stone: "石", ancient_debris: "古代の残骸" };
-const nameOfItem = (typeId) => ITEM_JP[typeId.split(":").pop()] || typeId.split(":").pop().replace(/_/g, " ");
+import { nameOfItem } from "./item_names.js";
+/* ITEM-NAME-JP-01: 旧 ITEM_JP (33件) と英語フォールバックは廃止。表示名の正は item_names.js (この import は行数維持のため定義位置に置く) */
 function takeFromInv(bot, typeId, n) {
   const cont = invOf(bot); if (!cont) return false;
   for (let i = 0; i < cont.size; i++) { const it = cont.getItem(i); if (it && it.typeId === typeId && it.amount >= n) { cont.setItem(i, it.amount === n ? undefined : new ItemStack(typeId, it.amount - n)); return true; } }
@@ -4315,7 +4315,6 @@ function tickMission(bot, owner, ctx, scan) {
   // Phase3 GOAP-lite 影評価 (v0.4.12→v0.4.14): gather ステップについて代替調達＋CRAFT/PLACE 計画を 5 秒間引きで計算し r.lastPlan へ記録するだけ (実行・分岐は変えない、Phase 4 の読み手用)。state は goap_state が三状態で構築する (99 番兵は廃止: near は存在=1、chest は中身実測の合算のみ)
   try {
     if (step && step.type === "gather_block" && step.target && Date.now() - (r.lastPlanAt || 0) > 5000) {
-      r.lastPlanAt = Date.now();
       let containers = []; try { const wm = wmemOf(bot); if (wm?.knownContainers) containers = wm.knownContainers(bot.dimension.id); } catch {}
       const srcState = ft.found ? "present" : ((ft.detail?.state === "unknown" || ft.detail?.state === "pending") ? "unknown" : "absent");
       // NQ-01 P1 (v0.4.18): 同スコープの実測距離を影評価へ追加するだけ (新規走査なし、分岐不変)。
@@ -4323,34 +4322,70 @@ function tickMission(bot, owner, ctx, scan) {
       let sourceDist = null, dropDist = null;
       if (ft.found && ft.loc) { const d = dist(bot.location, ft.loc); if (ft.kind === "item") dropDist = d; else if (ft.kind === "block") sourceDist = d; }
       const ev = buildEvaluationFromCtx(ctx, { target: step.target, need: Math.max(1, step.need || 1), have: step.have || 0, recipes: buildRecipes(WOOD_SPECIES[0]), containers, sourceStatus: srcState, now: Date.now(), sourceDist, dropDist });
-      const res = goapPlan(ev.state, ev.goal, ev.actions);
-      const psteps = res?.ok ? (res.actions || res.steps || []).map((a) => a.id || a) : [];
-      r.lastPlan = { ok: !!res?.ok, reason: res?.ok ? null : (res?.reason || null), steps: psteps, cost: res?.ok ? (res.cost ?? null) : null, at: Date.now(), candKey: null, pk: psteps.some((s) => typeof s === "string" && (s.startsWith("CRAFT:") || s.startsWith("PLACE:") || s.startsWith("SMELT:"))) ? "craft" : "gather", unk: Array.isArray(ev.meta?.unknownReasons) ? ev.meta.unknownReasons.length : 0 };
-      // Phase3 NQ-02 (v0.4.17): Goal述語の正式表現で現在目標を記録のみ (分岐・実行は変えない)。ev.state は flat GOAP state で、inv fact の有無が三状態を担う
-      try { const gg = makeInvGoal(step.target, Math.max(1, step.need || 1), { source: "mission" }); r.lastGoal = gg ? { goal: gg, key: goalKey(gg), state: evalGoal(gg, ev.state), at: r.lastPlan.at } : null; } catch { r.lastGoal = null; }
-      // Phase3 S1b前提工事 P1/P2 (v0.4.17→v0.4.19 残欠是正): 第一手の pre と計画時 factStatus/state を追加保持のみ (既存7フィールド不変、読み手は Phase4)。v0.4.19: 対を局所で完成させてから公開し、第一手が無い計画では a1:null を明示、snap へ対同一性の at を付ける (cycle1156/a05)
-      try { const pair = buildP3Material(res, ev); r.lastPlan.a1 = pair.a1; r.lastPlan.snap = pair.snap ? { factStatus: pair.snap.factStatus, state: pair.snap.state, at: r.lastPlan.at, chest: pair.snap.chest ?? null, stationStatus: pair.snap.stationStatus ?? null, unknownFacts: Array.isArray(pair.snap.unknownFacts) ? pair.snap.unknownFacts : [] } : null; } catch { try { r.lastPlan.a1 = null; r.lastPlan.snap = null; } catch {} }
-      // Phase3 P3本体化 (v0.4.24): 旧ゲート (S1a) の記録は廃止し、第一手ゲートの正は P3 のみとした。r.lastPlanGate フィールド自体は互換のため clearPlanRecords の null 代入でのみ保持する (書込み停止)
-      // Phase3 S1b P3 (v0.4.19): applicable 三状態再確認ゲートを二重記録のみで併走させる (第一手の実 pre と snap だけを見る。既存ゲート・分岐・実行は不変、読み手化と旧経路削除は次サイクル以降)
-      try { const g3 = evaluateFirstStepP3(r.lastPlan); const g3v = g3?.verdict || "unknown", g3r = g3?.reason || null; r.lastPlanGateP3 = { verdict: g3v, reason: g3r, firstStep: g3?.firstStep ?? null, at: r.lastPlan.at, checks: Array.isArray(g3?.checks) ? g3.checks : null, ...(g3v === "allow" ? { scope: g3r === "already_satisfied" ? "no_first_step" : "first_step_pre_at_plan_time" } : {}) }; } catch { r.lastPlanGateP3 = null; }
-      // Phase3 S1b P4 (v0.4.20): Goal同一性の材料 goalKey を lastPlan へ追加保持し (r.lastGoal.key と同一 try 由来の値を対で入れる)、同一性再検証を記録のみで接続 (分岐・実行は不変、読み手化は G5/G7 と別段)。検証は計画生成直後の自己整合として行い、失敗時は null で stale 誤読を防ぐ
-      try { r.lastPlan.goalKey = r.lastGoal?.key ?? null; const p4Now = Date.now(); const rv = revalidateP4(r.lastPlan, r.lastGoal?.key ?? null, p4Now); const rvv = rv?.verdict || "unknown", rvr = rv?.reason || null; r.lastPlanRevalP4 = { verdict: rvv, reason: rvr, firstStep: rv?.firstStep ?? null, at: p4Now, checks: rv?.checks ?? null, ...(rvv === "allow" ? { scope: "plan_identity_at_adoption" } : {}) }; } catch { r.lastPlanRevalP4 = null; }
-      // Phase3 S1b P5 (v0.4.21): 合成レコードを記録のみで追加 (複写のみ・再計算なし。現行の P4 記録は生成直後の自己整合であり、採用時点の再検証の実働証拠ではない)
-      try { r.lastPlanGateUnified = buildUnifiedRecord(r.lastPlanGateP3, r.lastPlanRevalP4, r.lastPlan.at); } catch { r.lastPlanGateUnified = null; }
-      // Phase3 S1b P4拡張 (v0.4.22): sig/needRemain を追加保持し全項目再検証を記録のみで接続 (生成直後の自己整合。candKey は B2 (v0.4.27) で計画時点の containers snapshot から独立に導出し保持する (採用側の再選定との照合が証拠であり、値の複写はしない)。読み手化は解禁後)
-      try { const nr = needRemainOf(Math.max(1, step.need || 1), step.have || 0); r.lastPlan.needRemain = nr; const firstId = Array.isArray(r.lastPlan.steps) && r.lastPlan.steps.length ? r.lastPlan.steps[0] : null; const sig = computePlanSig({ missionId: m?.id ?? "m", stepIndex: m?.currentStep ?? 0, stepType: step.type, target: step.target, need: Math.max(1, step.need || 1), goalKey: r.lastPlan.goalKey, firstStep: firstId }); r.lastPlan.sig = sig; let planCandKey = null; try { const pcand = selectWithdrawCandidate({ stepType: step.type, detour: m?.detour, blockedStatus: m?.blocked, need: step?.need, have: step?.have, now: r.lastPlan.at, cooldownUntil: r.withdrawCooldownUntil || 0, item: step.target, logBlockIds: LOG_BLOCK_IDS, containers, selfPos: bot.location, dim: bot.dimension.id, blockedKeys: (r.withdrawBlocked instanceof Set || Array.isArray(r.withdrawBlocked)) ? r.withdrawBlocked : [], stepIndex: m?.currentStep }); planCandKey = candKeyForFirstStep({ firstStep: firstId, stepTarget: step.target, stepIndex: m?.currentStep, cand: pcand }); } catch { planCandKey = null; } r.lastPlan.candKey = planCandKey; const fNow = Date.now(); const fv = revalidateFull(r.lastPlan, r.lastGoal?.key ?? null, fNow, { sig, needRemain: nr, candKey: planCandKey, stepTarget: step.target, safety: { missionActive: true, stepType: step.type, detour: !!m?.detour, mineLeg: !!r.mineLeg, invKnown: ctx.x?.obs ? ctx.x.obs.inv === "ok" : ctx.x?.invOk !== false, invFull: !!ctx.inv?.full, selfHpPct: ctx.self?.hpPct ?? null, targetKnown: ft.found ? true : ((ft.detail?.state || "absent") === "absent"), foundTarget: !!ft.found } }); const fvv = fv?.verdict || "unknown"; r.lastPlanRevalFull = { verdict: fvv, reason: fv?.reason || null, firstStep: fv?.firstStep ?? null, at: fNow, checks: fv?.checks ?? null, ...(fvv === "allow" ? { scope: "plan_identity_full_at_plan_time" } : {}) }; } catch { r.lastPlanRevalFull = null; }
-      // Phase4 cb_trace plan配線 (v0.4.57): 影評価が揃った時点で計画要約を記録のみ (分岐・実行は不変、読み手は表示専用)。
-      // 器側 dedup は末尾1件との比較のみで result/fail の挟み込みに弱いため、接続側にも seen キー (g|p|r) を持ち、記録成功時のみ前進させる (cycle2153-a02)
-      try { const pev = mapPlanEvent(r.lastPlan, r.lastGoal); if (pev) { const pk = `${pev.g || ""}|${pev.p || ""}|${pev.r || ""}|${pev.fr?.m || ""}`; if (r.tracePlanSeen !== pk && r.trace?.record(pev)) r.tracePlanSeen = pk; } } catch {} // Phase4 trace R2 (cycle0855): seen キーへ plan 失敗理由を含める
-      // Phase4 failAgg U1 R-1 影読み手 (cycle1421, a05設計): failRate の初の判断側読み手。ただし本段は記録のみ (shadow) で、計画・分岐には使わない。
-      // 試行0の Action は載せない (未実測を 0% と誤読させない)。消費への昇格は次段でブレンド式と一緒に判断する
-      try { if (r.failAgg) { const rates = {}; for (const ak of ["BREAK", "PLACE", "TAKE", "STORE", "WITHDRAW", "CRAFT", "SMELT"]) { const fr = failRate(r.failAgg, ak); if (fr && fr.trials > 0) rates[ak] = fr; } r.lastFailBlend = { at: Date.now(), rates, shadow: true }; } } catch {}
-      // Phase6 UNKNOWN→INSPECT段1 (cycle1850, a05設計): UNKNOWN が計画を塞ぐ内訳を候補形で影記録 (分岐・実行・ゲートには使わない。読み手は 6-ML 層1 の source 限定・記録のみ接続のみ)
-      try { r.lastPlanInspect = { ...deriveInspectNeeds({ planOk: !!res?.ok, planReason: res?.ok ? null : (res?.reason || null), factStatus: ev?.meta?.factStatus ?? null, stationStatus: ev?.meta?.stationStatus ?? null, firstPre: r.lastPlan?.a1?.pre ?? null, chestObserved: (ev?.meta?.chest && Number.isFinite(ev.meta.chest.observed)) ? ev.meta.chest.observed : null, target: step.target }), planOk: !!res?.ok, at: r.lastPlan.at }; } catch { r.lastPlanInspect = null; }
-      // 6-ML INSPECT 層1 (cycle1940): 影記録の直後に source スコープ (via === "inspect_block_near") の need 先頭1件だけ inspectBlockNear へ渡し、EXP 記録を開始する。戻り値は分岐・実行・ゲートに使わない (記録のみ)。chest/station スコープは対象外
-      try { const need1 = (r.lastPlanInspect?.needs || []).find((n) => n && n.via === "inspect_block_near" && typeof n.item === "string" && n.item); if (need1) inspectBlockNear(bot, r, need1.item); } catch {}
-      // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ。別 try で1点だけ接続し、戻り値は分岐・計画・ゲートへ渡さない。clearPlanRecords には登録しない (mission 終了で集計が消えないため)
-      try { if (!r.inspectAgg) r.inspectAgg = createInspectAgg(); recordInspectEval(r.inspectAgg, r.lastPlanInspect); } catch {}
+      const requestAt = Date.now();
+      const material = {
+        requestAt,
+        evState: ev.state, evGoal: ev.goal, evActions: ev.actions,
+        evMeta: ev.meta ? { unknownReasons: ev.meta.unknownReasons, factStatus: ev.meta.factStatus, stationStatus: ev.meta.stationStatus, chest: ev.meta.chest } : null,
+        step: { type: step.type, target: step.target, need: Math.max(1, step.need || 1), have: step.have || 0 },
+        mission: { id: m?.id ?? null, currentStep: m?.currentStep ?? 0, detour: !!m?.detour, blocked: m?.blocked ?? null },
+        ft: { found: !!ft.found, kind: ft.kind ?? null, detailState: ft.detail?.state ?? null },
+        containers,
+        safety: { invKnown: ctx.x?.obs ? ctx.x.obs.inv === "ok" : ctx.x?.invOk !== false, invFull: !!ctx.inv?.full, selfHpPct: ctx.self?.hpPct ?? null, targetKnown: ft.found ? true : ((ft.detail?.state || "absent") === "absent"), foundTarget: !!ft.found },
+        selfPos: { x: bot.location.x, y: bot.location.y, z: bot.location.z }, dim: bot.dimension.id,
+      };
+      const finishShadow = (res) => {
+        const ev = { state: material.evState, goal: material.evGoal, actions: material.evActions, meta: material.evMeta };
+        const psteps = res?.ok ? (res.actions || res.steps || []).map((a) => a.id || a) : [];
+        r.lastPlan = { ok: !!res?.ok, reason: res?.ok ? null : (res?.reason || null), steps: psteps, cost: res?.ok ? (res.cost ?? null) : null, at: material.requestAt, candKey: null, pk: psteps.some((s) => typeof s === "string" && (s.startsWith("CRAFT:") || s.startsWith("PLACE:") || s.startsWith("SMELT:"))) ? "craft" : "gather", unk: Array.isArray(ev.meta?.unknownReasons) ? ev.meta.unknownReasons.length : 0 };
+        // Phase3 NQ-02 (v0.4.17): Goal述語の正式表現で現在目標を記録のみ (分岐・実行は変えない)。ev.state は flat GOAP state で、inv fact の有無が三状態を担う
+        try { const gg = makeInvGoal(material.step.target, Math.max(1, material.step.need || 1), { source: "mission" }); r.lastGoal = gg ? { goal: gg, key: goalKey(gg), state: evalGoal(gg, ev.state), at: r.lastPlan.at } : null; } catch { r.lastGoal = null; }
+        // Phase3 S1b前提工事 P1/P2 (v0.4.17→v0.4.19 残欠是正): 第一手の pre と計画時 factStatus/state を追加保持のみ (既存7フィールド不変、読み手は Phase4)。v0.4.19: 対を局所で完成させてから公開し、第一手が無い計画では a1:null を明示、snap へ対同一性の at を付ける (cycle1156/a05)
+        try { const pair = buildP3Material(res, ev); r.lastPlan.a1 = pair.a1; r.lastPlan.snap = pair.snap ? { factStatus: pair.snap.factStatus, state: pair.snap.state, at: r.lastPlan.at, chest: pair.snap.chest ?? null, stationStatus: pair.snap.stationStatus ?? null, unknownFacts: Array.isArray(pair.snap.unknownFacts) ? pair.snap.unknownFacts : [] } : null; } catch { try { r.lastPlan.a1 = null; r.lastPlan.snap = null; } catch {} }
+        // Phase3 P3本体化 (v0.4.24): 旧ゲート (S1a) の記録は廃止し、第一手ゲートの正は P3 のみとした。r.lastPlanGate フィールド自体は互換のため clearPlanRecords の null 代入でのみ保持する (書込み停止)
+        // Phase3 S1b P3 (v0.4.19): applicable 三状態再確認ゲートを二重記録のみで併走させる (第一手の実 pre と snap だけを見る。既存ゲート・分岐・実行は不変、読み手化と旧経路削除は次サイクル以降)
+        try { const g3 = evaluateFirstStepP3(r.lastPlan); const g3v = g3?.verdict || "unknown", g3r = g3?.reason || null; r.lastPlanGateP3 = { verdict: g3v, reason: g3r, firstStep: g3?.firstStep ?? null, at: r.lastPlan.at, checks: Array.isArray(g3?.checks) ? g3.checks : null, ...(g3v === "allow" ? { scope: g3r === "already_satisfied" ? "no_first_step" : "first_step_pre_at_plan_time" } : {}) }; } catch { r.lastPlanGateP3 = null; }
+        // Phase3 S1b P4 (v0.4.20): Goal同一性の材料 goalKey を lastPlan へ追加保持し (r.lastGoal.key と同一 try 由来の値を対で入れる)、同一性再検証を記録のみで接続 (分岐・実行は不変、読み手化は G5/G7 と別段)。検証は計画生成直後の自己整合として行い、失敗時は null で stale 誤読を防ぐ
+        try { r.lastPlan.goalKey = r.lastGoal?.key ?? null; const p4Now = Date.now(); const rv = revalidateP4(r.lastPlan, r.lastGoal?.key ?? null, p4Now); const rvv = rv?.verdict || "unknown", rvr = rv?.reason || null; r.lastPlanRevalP4 = { verdict: rvv, reason: rvr, firstStep: rv?.firstStep ?? null, at: p4Now, checks: rv?.checks ?? null, ...(rvv === "allow" ? { scope: "plan_identity_at_adoption" } : {}) }; } catch { r.lastPlanRevalP4 = null; }
+        // Phase3 S1b P5 (v0.4.21): 合成レコードを記録のみで追加 (複写のみ・再計算なし。現行の P4 記録は生成直後の自己整合であり、採用時点の再検証の実働証拠ではない)
+        try { r.lastPlanGateUnified = buildUnifiedRecord(r.lastPlanGateP3, r.lastPlanRevalP4, r.lastPlan.at); } catch { r.lastPlanGateUnified = null; }
+        // Phase3 S1b P4拡張 (v0.4.22): sig/needRemain を追加保持し全項目再検証を記録のみで接続 (生成直後の自己整合。candKey は B2 (v0.4.27) で計画時点の containers snapshot から独立に導出し保持する (採用側の再選定との照合が証拠であり、値の複写はしない)。読み手化は解禁後)
+        try { const nr = needRemainOf(Math.max(1, material.step.need || 1), material.step.have || 0); r.lastPlan.needRemain = nr; const firstId = Array.isArray(r.lastPlan.steps) && r.lastPlan.steps.length ? r.lastPlan.steps[0] : null; const sig = computePlanSig({ missionId: material.mission.id ?? "m", stepIndex: material.mission.currentStep ?? 0, stepType: material.step.type, target: material.step.target, need: Math.max(1, material.step.need || 1), goalKey: r.lastPlan.goalKey, firstStep: firstId }); r.lastPlan.sig = sig; let planCandKey = null; try { const pcand = selectWithdrawCandidate({ stepType: material.step.type, detour: material.mission.detour, blockedStatus: material.mission.blocked, need: material.material.step.need, have: material.material.step.have, now: r.lastPlan.at, cooldownUntil: r.withdrawCooldownUntil || 0, item: material.step.target, logBlockIds: LOG_BLOCK_IDS, containers: material.containers, selfPos: material.selfPos, dim: material.dim, blockedKeys: (r.withdrawBlocked instanceof Set || Array.isArray(r.withdrawBlocked)) ? r.withdrawBlocked : [], stepIndex: material.mission.currentStep }); planCandKey = candKeyForFirstStep({ firstStep: firstId, stepTarget: material.step.target, stepIndex: material.mission.currentStep, cand: pcand }); } catch { planCandKey = null; } r.lastPlan.candKey = planCandKey; const fNow = Date.now(); const fv = revalidateFull(r.lastPlan, r.lastGoal?.key ?? null, fNow, { sig, needRemain: nr, candKey: planCandKey, stepTarget: material.step.target, safety: { missionActive: true, stepType: material.step.type, detour: !!material.mission.detour, mineLeg: !!r.mineLeg, invKnown: material.safety.invKnown, invFull: material.safety.invFull, selfHpPct: material.safety.selfHpPct, targetKnown: material.safety.targetKnown, foundTarget: material.safety.foundTarget } }); const fvv = fv?.verdict || "unknown"; r.lastPlanRevalFull = { verdict: fvv, reason: fv?.reason || null, firstStep: fv?.firstStep ?? null, at: fNow, checks: fv?.checks ?? null, ...(fvv === "allow" ? { scope: "plan_identity_full_at_plan_time" } : {}) }; } catch { r.lastPlanRevalFull = null; }
+        // Phase4 cb_trace plan配線 (v0.4.57): 影評価が揃った時点で計画要約を記録のみ (分岐・実行は不変、読み手は表示専用)。
+        // 器側 dedup は末尾1件との比較のみで result/fail の挟み込みに弱いため、接続側にも seen キー (g|p|r) を持ち、記録成功時のみ前進させる (cycle2153-a02)
+        try { const pev = mapPlanEvent(r.lastPlan, r.lastGoal); if (pev) { const pk = `${pev.g || ""}|${pev.p || ""}|${pev.r || ""}|${pev.fr?.m || ""}`; if (r.tracePlanSeen !== pk && r.trace?.record(pev)) r.tracePlanSeen = pk; } } catch {} // Phase4 trace R2 (cycle0855): seen キーへ plan 失敗理由を含める
+        // Phase4 failAgg U1 R-1 影読み手 (cycle1421, a05設計): failRate の初の判断側読み手。ただし本段は記録のみ (shadow) で、計画・分岐には使わない。
+        // 試行0の Action は載せない (未実測を 0% と誤読させない)。消費への昇格は次段でブレンド式と一緒に判断する
+        try { if (r.failAgg) { const rates = {}; for (const ak of ["BREAK", "PLACE", "TAKE", "STORE", "WITHDRAW", "CRAFT", "SMELT"]) { const fr = failRate(r.failAgg, ak); if (fr && fr.trials > 0) rates[ak] = fr; } r.lastFailBlend = { at: Date.now(), rates, shadow: true }; } } catch {}
+        // Phase6 UNKNOWN→INSPECT段1 (cycle1850, a05設計): UNKNOWN が計画を塞ぐ内訳を候補形で影記録 (分岐・実行・ゲートには使わない。読み手は 6-ML 層1 の source 限定・記録のみ接続のみ)
+        try { r.lastPlanInspect = { ...deriveInspectNeeds({ planOk: !!res?.ok, planReason: res?.ok ? null : (res?.reason || null), factStatus: ev?.meta?.factStatus ?? null, stationStatus: ev?.meta?.stationStatus ?? null, firstPre: r.lastPlan?.a1?.pre ?? null, chestObserved: (ev?.meta?.chest && Number.isFinite(ev.meta.chest.observed)) ? ev.meta.chest.observed : null, target: material.step.target }), planOk: !!res?.ok, at: r.lastPlan.at }; } catch { r.lastPlanInspect = null; }
+        // 6-ML INSPECT 層1 (cycle1940): 影記録の直後に source スコープ (via === "inspect_block_near") の need 先頭1件だけ inspectBlockNear へ渡し、EXP 記録を開始する。戻り値は分岐・実行・ゲートに使わない (記録のみ)。chest/station スコープは対象外
+        try { const need1 = (r.lastPlanInspect?.needs || []).find((n) => n && n.via === "inspect_block_near" && typeof n.item === "string" && n.item); if (need1) inspectBlockNear(bot, r, need1.item); } catch {}
+        // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ。別 try で1点だけ接続し、戻り値は分岐・計画・ゲートへ渡さない。clearPlanRecords には登録しない (mission 終了で集計が消えないため)
+        try { if (!r.inspectAgg) r.inspectAgg = createInspectAgg(); recordInspectEval(r.inspectAgg, r.lastPlanInspect); } catch {}
+      };
+      const runner = r.planRunner;
+      let issuedAsync = false;
+      if (runner && !r.planSyncFallbackOnce) {
+        if (runner.pendingGen() !== 0) {
+          // 30秒 pending 保険 (S2-3, cyc2574): 再読込で runJob が消えても pendingGen が残ると影評価が永久停止するため、配線側で畳む。30秒は間引き5秒の6倍の仮値で S2-5 実機観測で見直す
+          if (r.planPendingSince && Date.now() - r.planPendingSince > 30000) { try { runner.cancelCurrent("superseded"); } catch {} r.planPendingSince = 0; }
+        }
+        if (runner.pendingGen() === 0) {
+          r.lastPlanAt = requestAt; r.planPendingSince = requestAt;
+          try {
+            runner.request({ state: material.evState, goal: material.evGoal, actions: material.evActions, onDone: (result) => { r.planPendingSince = 0; try { finishShadow(result); } catch {} }, onTimeout: () => { r.planPendingSince = 0; r.planSyncFallbackOnce = true; }, onError: () => { r.planPendingSince = 0; } });
+            issuedAsync = true;
+          } catch { r.planPendingSince = 0; }
+        } else {
+          r.lastPlanAt = requestAt; // pending 中の回は記録なしで終わる (間引きだけ前進)
+        }
+      }
+      if (!issuedAsync && !(runner && runner.pendingGen() !== 0)) {
+        if (r.planSyncFallbackOnce) r.planSyncFallbackOnce = false;
+        r.lastPlanAt = requestAt;
+        finishShadow(goapPlan(material.evState, material.evGoal, material.evActions));
+      }
     }
   } catch {}
   if (ft.found) { try { if (r.lookSweepState) noteSweepFound(r.lookSweepState, Date.now()); } catch {} const key = ft.loc ? `${ft.loc.x},${ft.loc.y},${ft.loc.z}` : ""; if (key !== r.mTargetKey) { r.mTargetKey = key; r.mTargetSince = Date.now(); } r.mTargetLoc = ft.loc; r.mTargetType = ft.typeId; r.mTargetEntity = ft.entity || null; r.mTargetKind = ft.kind; if (ft.kind === "fill_medium") { if (ft.fillItem) r.mTargetFillItem = ft.fillItem; if (ft.mediumKind) r.mTargetMediumKind = ft.mediumKind; r.mTargetFillStand = ft.stand || null; } else { r.mTargetFillItem = null; r.mTargetMediumKind = null; r.mTargetFillStand = null; } }
