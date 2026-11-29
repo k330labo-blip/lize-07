@@ -1041,7 +1041,7 @@ function execTarget(bot, owner, rule, ctx, scan) {
     case "pickup_nearest": return scan?.nearestItem?.location || behind(3);
     case "guard": case "zap": return scan?.nearestVisibleHostile?.location || behind(2); // 0-P S5: 移動目標は見えている敵だけ (壁越し座標へ直行しない)
     case "flee": {
-      const h = scan?.nearestVisibleHostile?.location || ctx?.danger?.cueLoc || o; // 0-O2: 逃走方向の源は視認敵か被弾スナップショットだけ const dx = bot.location.x - h.x, dz = bot.location.z - h.z; const m = Math.hypot(dx, dz) || 1;
+      const h = scan?.nearestVisibleHostile?.location || ctx?.danger?.cueLoc || o; /* 0-O2: 逃走方向の源は視認敵か被弾スナップショットだけ */ const dx = bot.location.x - h.x, dz = bot.location.z - h.z; const m = Math.hypot(dx, dz) || 1;
       return { x: bot.location.x + (dx / m) * 10, y: bot.location.y, z: bot.location.z + (dz / m) * 10 };
     }
     case "rise_avoid": { const b = behind(2); return { x: b.x, y: Math.max(bot.location.y, o.y) + 3, z: b.z }; } // LAVA-05 (cycle0423): 上昇は現在位置基準でないと主人より上にいる場合に下降になる。+3 は escape_hazard と同量
