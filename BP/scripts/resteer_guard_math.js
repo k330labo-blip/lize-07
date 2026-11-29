@@ -59,6 +59,8 @@ export const RESTEER_GUARD = {
   REBLOCK_LIMIT: 1,      // resteer 復帰後の再 blocked がこの回数で無効化 (仕様2)
 };
 
+export const RESTEER_BLOCKED_ABSOLUTE_CAP_MS = 300000; // cyc2628: count 微増リセットでも初回 blocked から 300 秒で必ず fold する絶対上限
+
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const isDir = (d) =>
   !!d && typeof d === "object" && isNum(d.x) && isNum(d.z) &&
@@ -101,7 +103,7 @@ export function createGuardState(legKey) {
     reblocked: 0,
     pendingDir: null,
     lastBlockedDir: null,
-    clock: { totalMs: 0, lastAt: null, count: null },
+    clock: { totalMs: 0, lastAt: null, count: null, firstBlockedAt: null },
   };
 }
 
@@ -123,6 +125,7 @@ function stateFor(state, legKey) {
       totalMs: isNum(base.clock?.totalMs) ? base.clock.totalMs : 0,
       lastAt: isNum(base.clock?.lastAt) ? base.clock.lastAt : null,
       count: isNum(base.clock?.count) ? base.clock.count : null,
+      firstBlockedAt: isNum(base.clock?.firstBlockedAt) ? base.clock.firstBlockedAt : null,
     },
   };
 }
@@ -248,6 +251,7 @@ export function recordBlocked(state, event = {}) {
       if (clock.count != null && ev.count > clock.count) clock.totalMs = 0;
       clock.count = ev.count;
     }
+    if (clock.firstBlockedAt == null && isNum(ev.now)) clock.firstBlockedAt = ev.now; // cyc2628: epoch は count リセットで消さない
     if (isNum(ev.now)) {
       if (clock.lastAt != null && ev.now - clock.lastAt >= 0) {
         clock.totalMs += Math.min(ev.now - clock.lastAt, RESTEER_GUARD.GAP_CAP_MS); // cycle0505: 全捨てを廃し上限つき加算へ (間隔>=2000 でも出口へ到達する)
@@ -255,7 +259,8 @@ export function recordBlocked(state, event = {}) {
       clock.lastAt = ev.now;
     }
     next = { ...next, clock };
-    const shouldFold = clock.totalMs > RESTEER_GUARD.BLOCKED_LIMIT_MS;
+    const capFold = isNum(ev.now) && clock.firstBlockedAt != null && (ev.now - clock.firstBlockedAt) > RESTEER_BLOCKED_ABSOLUTE_CAP_MS;
+    const shouldFold = clock.totalMs > RESTEER_GUARD.BLOCKED_LIMIT_MS || capFold;
     return {
       state: next,
       shouldFold,

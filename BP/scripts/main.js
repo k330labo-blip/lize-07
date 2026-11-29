@@ -2411,7 +2411,7 @@ function inspectBlockNear(bot, r, typeId) {
 // Phase6 段2 C2 (cyc2600): INSPECT 実行手の実API束縛 (観測専用)。判断は inspect_hands.planInspectHand。
 // 統括裁定: 影評価時点では r.target を奪わない (mission 実行中の目標競合回避)。範囲外は move を記録のみとし、
 // 移動の実束縛は計画復帰経路 (C3) と同一単位で解禁する。読めなかった場合は unknown とし候補を消さない。
-function runInspectHand(bot, r, need) {
+function runInspectHand(bot, r, need, suppressHold = false) {
   const out0 = { scope: need?.scope ?? null, item: (typeof need?.item === "string" && need.item) ? need.item : (need?.fact ?? null), fact: need?.fact ?? null, state: "unknown", at: Date.now(), via: need?.via ?? null };
   try {
     const hand = handForNeed(need);
@@ -2423,7 +2423,7 @@ function runInspectHand(bot, r, need) {
       if (hand.candidateSource === "containers" && wm?.knownContainers) candidates = wm.knownContainers(dimId) || [];
       else if (hand.candidateSource === "workstations" && wm?.knownWorkstations) candidates = wm.knownWorkstations(dimId) || [];
     } catch { candidates = []; }
-    const plan = planInspectHand(need, { candidates, selfPos: bot.location, suppress: null });
+    const plan = planInspectHand(need, { candidates, selfPos: bot.location, suppress: suppressHold ? "hold" : null }); // INSPECT-SUPPRESS-FEEDER-GATE-01: feeder 絞り込みが主ゲート、本引数は直接呼び出し時の二重防御
     if (plan.action === "move") { out0.moveDeferred = r.mission ? "mission_active" : "shadow_feeder"; try { r.lastInspectHand = out0; } catch {} return out0; }
     if (plan.action !== "run" || !plan.target) { try { r.lastInspectHand = out0; } catch {} return out0; }
     const tp = { x: Math.floor(plan.target.x), y: Math.floor(plan.target.y), z: Math.floor(plan.target.z) };
@@ -2552,7 +2552,7 @@ function requestSurvey(dimId, rx, rz, prio = 1) {
   }
   // ラッチ済み sv は失効しても作り直さない: doneMask/doneAt/hits は保持し、wantAt/prio のみ更新する。
   sv.wantAt = Date.now(); sv.prio = prio;
-  if (surveys.size > 400) { const old = pickSurveyEvictions([...surveys.entries()], 100, Date.now(), SURVEY_TTL_MS); for (const [k] of old) surveys.delete(k); } // survey 案C (cycle2006): 複合削除キー (survey_evict.js)
+  if (surveys.size > 400) { const old = pickSurveyEvictions([...surveys.entries()].filter(([k]) => k !== key), 100, Date.now(), SURVEY_TTL_MS); for (const [k] of old) surveys.delete(k); } // survey 案C (cycle2006): 複合削除キー (survey_evict.js) / SURVEY-EVICT-SELF-01 是正 (cyc2628): 要求中エントリ自身は容量削除の候補から除外し、戻り値の孤児化を防ぐ
   return sv;
 }
 // フェーズ1 Step2: recordHit の呼び出しは noteSurveyObservation 経由のみ。供給源はゲート通過済みの観測だけ (知覚ライト seen / 掘削露出 dug / scan の gated 結果)。
@@ -4558,12 +4558,12 @@ function tickMission(bot, owner, ctx, scan) {
           }
         } catch {}
         try { r.lastPlanInspect = { ...deriveInspectNeeds({ planOk: !!res?.ok, planReason: res?.ok ? null : (res?.reason || null), factStatus: fsForDerive, stationStatus: ev?.meta?.stationStatus ?? null, firstPre: r.lastPlan?.a1?.pre ?? null, chestObserved: (ev?.meta?.chest && Number.isFinite(ev.meta.chest.observed)) ? ev.meta.chest.observed : null, target: material.step.target }), planOk: !!res?.ok, at: r.lastPlan.at }; } catch { r.lastPlanInspect = null; }
+        let inspectSupDec = null; try { if (!r.inspectSuppress) r.inspectSuppress = createInspectSuppress(); inspectSupDec = decideInspectSuppress(r.inspectSuppress, r.lastPlanInspect); r.lastInspectSuppress = inspectSupDec; } catch {} // INSPECT-SUPPRESS-FEEDER-GATE-01 (cyc2628): 判定を feeder より先に確定し発火ゲートへ使う
         // 6-ML INSPECT 層1 (cycle1940): 影記録の直後に source スコープ (via === "inspect_block_near") の need 先頭1件だけ inspectBlockNear へ渡し、EXP 記録を開始する。戻り値は分岐・実行・ゲートに使わない (記録のみ)。chest/station スコープは対象外
-        try { const needs = (r.lastPlanInspect?.needs || []).filter((n) => n && typeof n.item === "string" && n.item); const need1 = needs.find((n) => n.via === "inspect_block_near"); if (need1) { const out1 = inspectBlockNear(bot, r, need1.item); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need1), resultState: out1?.state ?? "unknown", source: out1?.source ?? null, confidence: out1?.confidence ?? 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } const need2 = needs.find((n) => n.via !== "inspect_block_near" && handForNeed(n)); if (need2 && !need1) { const out2 = runInspectHand(bot, r, need2); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need2), resultState: out2?.state ?? "unknown", source: "hand", confidence: out2?.state === "present" ? 1 : 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } } catch {}
+        try { const needs = (r.lastPlanInspect?.needs || []).filter((n) => n && typeof n.item === "string" && n.item); const supKeysGate = new Set((inspectSupDec?.suppressed || []).map((s) => s?.key).filter((x) => typeof x === "string")); const need1 = needs.find((n) => n.via === "inspect_block_near" && !supKeysGate.has(keyOfInspectNeed(n))); if (need1) { const out1 = inspectBlockNear(bot, r, need1.item); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need1), resultState: out1?.state ?? "unknown", source: out1?.source ?? null, confidence: out1?.confidence ?? 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } const need2 = needs.find((n) => n.via !== "inspect_block_near" && handForNeed(n) && !supKeysGate.has(keyOfInspectNeed(n))); if (need2 && !need1) { const out2 = runInspectHand(bot, r, need2, supKeysGate.has(keyOfInspectNeed(need2))); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need2), resultState: out2?.state ?? "unknown", source: "hand", confidence: out2?.state === "present" ? 1 : 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } } catch {}
         // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ。別 try で1点だけ接続し、戻り値は分岐・計画・ゲートへ渡さない。clearPlanRecords には登録しない (mission 終了で集計が消えないため)
         try { if (!r.inspectAgg) r.inspectAgg = createInspectAgg(); recordInspectEval(r.inspectAgg, r.lastPlanInspect); } catch {}
-        try { if (!r.inspectSuppress) r.inspectSuppress = createInspectSuppress(); r.lastInspectSuppress = decideInspectSuppress(r.inspectSuppress, r.lastPlanInspect); } catch {}
-        try { if (!r.inspect2c) r.inspect2c = createInspect2c(); const bk2 = bindKeyOf({ missionId: material.mission.id ?? "m", stepIndex: material.mission.currentStep ?? 0, stepType: material.step.type, stepTarget: material.step.target, planOk: !!r.lastPlanInspect?.planOk }); if (bk2 && r.lastPlanInspect) { const supKeys = (r.lastInspectSuppress?.suppressed || []).map((s) => s?.key).filter((x) => typeof x === "string"); const presKeys = []; try { if (r.inspectReturn?.byKey) for (const pn of (r.lastPlanInspect.needs || [])) { const k = keyOf2cNeed(pn); if (k && r.inspectReturn.byKey[k] && !r.inspectReturn.byKey[k].consumed) presKeys.push(k); } } catch {} const c2 = noteTwoCEval(r.inspect2c, { bindKey: bk2, keys: (r.lastPlanInspect.needs || []).map((n) => keyOf2cNeed(n)).filter(Boolean), suppressedKeys: supKeys, presentKeys: presKeys, at: r.lastPlanInspect.at ?? Date.now() }); if (c2?.candidates?.length) r.lastInspectCandidate = { keys: c2.candidates.map((c) => c.key), bindKey: bk2, at: Date.now() }; } } catch {} // Phase6 段2本体 (cyc2603): 2c観測
+                try { if (!r.inspect2c) r.inspect2c = createInspect2c(); const bk2 = bindKeyOf({ missionId: material.mission.id ?? "m", stepIndex: material.mission.currentStep ?? 0, stepType: material.step.type, stepTarget: material.step.target, planOk: !!r.lastPlanInspect?.planOk }); if (bk2 && r.lastPlanInspect) { const supKeys = (r.lastInspectSuppress?.suppressed || []).map((s) => s?.key).filter((x) => typeof x === "string"); const presKeys = []; try { if (r.inspectReturn?.byKey) for (const pn of (r.lastPlanInspect.needs || [])) { const k = keyOf2cNeed(pn); if (k && r.inspectReturn.byKey[k] && !r.inspectReturn.byKey[k].consumed) presKeys.push(k); } } catch {} const c2 = noteTwoCEval(r.inspect2c, { bindKey: bk2, keys: (r.lastPlanInspect.needs || []).map((n) => keyOf2cNeed(n)).filter(Boolean), suppressedKeys: supKeys, presentKeys: presKeys, at: r.lastPlanInspect.at ?? Date.now() }); if (c2?.candidates?.length) r.lastInspectCandidate = { keys: c2.candidates.map((c) => c.key), bindKey: bk2, at: Date.now() }; } } catch {} // Phase6 段2本体 (cyc2603): 2c観測
       };
       const runner = r.planRunner;
       let issuedAsync = false;
