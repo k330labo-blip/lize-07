@@ -23,6 +23,11 @@ const GUIDE_DEST_RE = /まで|拠点|家|座標|村|入口|出口/;
 // 前段ゲートにする。質問形・仮定形は 0-C1 の領分として対象外。
 const FETCH_VERB_RE = /持ってきて|持って来て|持ってくる|持って来る|取ってきて|取り出して|取出して/;
 const SOURCE_FROM_RE = /(?:チェスト|トラップチェスト|倉庫|樽|バレル|シュルカー(?:ボックス)?)から(.+)/;
+// P5-R09 FARM-GATE-01 (0-O5/0-C7): 農地・畑の自動建設・耕作・植え付けは未実装で、図面にも畑は無い。
+// 「畑を作って」は parseOrder で build 化し行き止まりになるため、注文成立でも止める前段ゲートにする。
+const FARM_TARGET_RE = /(農地|畑|農場)/;
+const FARM_VERB_RE = /(作って|作れ|作る|建てて|建てる|耕して|耕す)/;
+const FARM_NEG_RE = /(しないで|しない|するな|作るな|建てるな|耕すな|作らないで|耕さないで)/;
 
 export function detectUnsupportedIntent(text, opts = {}) {
   try {
@@ -59,6 +64,10 @@ export function detectUnsupportedIntent(text, opts = {}) {
     // 指定座標への移動: 座標は数の組であって計算式ではない。質問形は対象外
     if (COORD_TRIPLE_RE.test(t) && MOVE_VERB_RE.test(t) && !/[？?]/.test(t) && !/教えて|ですか/.test(t)) {
       return { kind: "goto_coord", missing: "指定した座標への移動", reply: "それはまだできません。指定した座標への移動は、文字指示では未対応です" };
+    }
+    // 農地・畑の作成・耕作 (P5-R09 FARM-GATE-01): 質問形・否定形は 0-C1 の領分として発火しない
+    if (FARM_TARGET_RE.test(t) && FARM_VERB_RE.test(t) && !/(教えて|方法|どう|？|\?)/.test(t) && !FARM_NEG_RE.test(t)) {
+      return { kind: "farm_create", missing: "農地・畑の自動建設", reply: "それはまだできません。農地や畑の自動建設・耕作・植え付けは未対応です" };
     }
     // 以下は注文として成立していない発話だけを対象にする (成立した注文は壊さない)
     if (hasOrder) return null;

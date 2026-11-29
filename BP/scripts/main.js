@@ -5188,11 +5188,11 @@ system.runInterval(() => {
       } catch {}
       r.ownerPosCache = { x: p.location.x, y: p.location.y, z: p.location.z };
       r.target = execTarget(bot, p, eff, ctx, scan);
-      // FOLLOW-WALK-NOEXIT-01 縮小形 (cyc2501) + RETURN-NOEXIT-01 (cyc2527・方向(a)裁定): 純follow と帰還 (return_home/go_home) の未到達に出口を持たせる (記録+1回通知+stay格下げ)
+      // FOLLOW-WALK-NOEXIT-01 縮小形 (cyc2501) + RETURN-NOEXIT-01 (cyc2527・方向(a)裁定) + REST-NOEXIT-01 (cyc2581・A04-1): 純follow と帰還・休息帰還 (return_home/go_home/rest_at_home) の未到達に出口を持たせる (記録+1回通知+stay格下げ)
       try {
         const ffBusy = !(r.mission && r.mission.status === "active") && !r.longtask && !r.buildPlan;
         const ffIsFollow = mode === "follow" && r.moveAct === "follow";
-        const ffIsReturn = r.moveAct === "return_home" || r.moveAct === "go_home";
+        const ffIsReturn = r.moveAct === "return_home" || r.moveAct === "go_home" || r.moveAct === "rest_at_home";
         const ffTarget = r.target;
         const ffKey = ffTarget ? `${bot.dimension.id}:${Math.floor(ffTarget.x)},${Math.floor(ffTarget.y)},${Math.floor(ffTarget.z)}` : "";
         // 帰還分岐: cb_mode は問わない (go_home の脳規則は mode==="work" で発火する)。ただし目標が homeEntryPoint の入口セルと一致する tick に限る (拠点未登録時の behind(2) fallback を帰還失敗として数えない)
