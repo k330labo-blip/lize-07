@@ -150,7 +150,6 @@ import { pickNearest as veinPickNearest, veinNeighbors, capVeinCands, sameResour
 import { fillDefOf, selectFillMedium, checkFillPreconditions, verifyFillPost, fillRunsNeeded, isSourceMediumCell, selectSafeFillStand, fillStandUnsafe } from "./fill_math.js"; // 0-C R-C4-4 S3 (cyc2381): 充填媒体の探索判定 (純粋核) // 0-D1 (cycle1400): 鉱脈継続・距離優先の純粋核
 import { classifyDescent as d2Classify, ensureSpiralAnchor as d2EnsureAnchor, spiralStepAt as d2StepAt, spiralStepIndexAt as d2StepIndexAt, resolveSpiralDesync as d2Desync } from "./d2_spiral_math.js"; // 0-D2 (cycle1434): 発見後も螺旋降下 / G2 (cyc2363): 起点は ensure で固定し対象キーで作り直さない
 import { allowedLogIds, countLogsForTarget } from "./tree_species_math.js";
-import { createScanFailCounts, noteScanCellFailure, scanFailedCellsFor } from "./scan_fail_math.js"; // 0-D4 R3 (cyc2481): near走査の失敗計数を ID 別に保持
 import { isAllowedByAllowOnly, isBuildAllowedByAllowOnly, serializeAllowOnly, restoreAllowOnly, clearAllowOnly, pruneDisallowedSideSteps } from "./allow_only.js"; // 0-C2 reader (cycle1455): allowOnly enforcement // 0-D3: 樹種指定時は対象選択・進捗をその樹種だけに限定する
 import { shouldReplayGaze, GAZE_REPLAY_INTERVAL_TICKS } from "./gaze_cadence_math.js"; // 0-E1 GAZE-CADENCE-01: 視線レイヤーを本体ループから分離する
 import { mergeCaps, capForTarget, serializeCaps, restoreCaps } from "./cap_guard_math.js"; // 0-C2 読み手 (cycle1337): セッション上限を mission へ届ける // cyc2020: caps の DP 永続化 (cb_caps)
@@ -1022,7 +1021,7 @@ function buildContext(bot, owner) {
   // Phase1 Phase A: 観測メタの並行露出（追加のみ・既存フィールドと挙動は不変）。新規の読み手は 999/-1 を直接見ず obs と併せて解釈する
   const _percObs = !r.perc ? { state: "unavailable", at: 0, failedCells: 245, totalCells: 245 } : { state: r.percFresh ? "fresh" : "cached", at: r.percAt || 0, failedCells: r.perc.failedCells ?? 0, totalCells: r.perc.totalCells ?? 245 };
   r.percFresh = false;
-  const _bs = r.lastBlockScan; const _blockScanObs = !_bs ? { state: "unavailable", at: 0, failedCells: 0, totalCells: 2601 } : { state: Date.now() - _bs.at < SCAN_TTL_MS + 2000 ? "fresh" : "cached", at: _bs.at, failedCells: _bs.failedCells ?? 0, totalCells: _bs.totalCells ?? 2601, typeId: _bs.typeId || null };
+  const _bs = r.lastBlockScan; const _blockScanObs = !_bs ? { state: "unavailable", at: 0, failedCells: 0, totalCells: 0, checkedCells: 0 } : { state: Date.now() - _bs.at < SCAN_TTL_MS + 2000 ? "fresh" : "cached", at: _bs.at, failedCells: 0, totalCells: _bs.checkedCells ?? 0, checkedCells: _bs.checkedCells ?? 0, typeId: _bs.typeId || null }; // Phase1 Step3
   c.x.obs = { scan: scanOk ? "ok" : "unknown", inv: c.x.invOk ? "ok" : "unknown", perc: _percObs, biome: r.biomeInferred ? "inferred" : "measured", light: "synthetic", danger: scanOk ? "measured" : "unknown", blockScan: _blockScanObs };
   c.x.lastFail = r.lastFail && Date.now() - r.lastFail.at < 60000 ? r.lastFail.where : null;
   c.x.failCount = r.failCount || 0;
@@ -2238,7 +2237,7 @@ function scanObsProvider(bot){ const dim=bot?.dimension; return (x,y,z)=>{ try{ 
 function scanObsEye(bot){ const l=bot?.location; return l?{x:l.x,y:l.y+1.6,z:l.z}:null; }
 // 0-P S5 (cyc2487): エンティティ知覚のゲート接続。provider/eye は S2 着地の scanObsProvider/scanObsEye を再利用する (同契約の別系統を作らない)。FOV は cyc2491 第1単位で entityVisible が現在の顔の向きを yawDeg として供給し必須化した (安全反応の Tier1 は従来どおり無条件)。見回し feeder の main 接続とブロック側5経路への必須化は第2単位 (BLOCKER 継続)。範囲明記: 距離上限64はゲート上限であり、列挙は現行走査半径 (ENTITY_SCAN_R=32、敵対は dangerR) に閉じる。
 function entityVisible(bot, e, opts = {}) { try { if (!bot || !e || !e.location) return false; const eye = scanObsEye(bot); if (!eye) return false; const pt = { x: e.location.x, y: e.location.y + 1.0, z: e.location.z }; const o2 = { ...opts }; if (!Number.isFinite(o2.yawDeg)) { try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) o2.yawDeg = ry; } catch {} } return canObserveEntity(scanObsProvider(bot), eye, pt, o2); } catch { return false; } } // 横断基盤 FOV 第1単位 (cyc2491): 現在の顔の向きを yawDeg として供給し正面視野を必須化する (向きが取れない場合は従来どおり LOS のみ)
-function gateFirstObserved(bot, raw){ try{ const eye=scanObsEye(bot); if(!eye||!Array.isArray(raw)) return null; let _yaw; try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) _yaw = ry; } catch {} const passed=gateScanResults(scanObsProvider(bot), eye, raw.slice(0,32), {maxDist:SCAN_OBS_MAX_DIST, method:"seen", at:Date.now(), yawDeg:_yaw}); /* FOV第2単位 (cyc2492): scan/wide ゲートへ yaw 供給 */ return passed.length?passed[0].cell:null; }catch{ return null; } }
+function gateFirstObserved(bot, raw){ try{ const eye=scanObsEye(bot); if(!eye||!Array.isArray(raw)) return null; let _yaw; try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) _yaw = ry; } catch {} const passed=gateScanResults(scanObsProvider(bot), eye, raw, {maxDist:SCAN_OBS_MAX_DIST, method:"seen", at:Date.now(), yawDeg:_yaw}); /* FOV第2単位 (cyc2492): scan/wide ゲートへ yaw 供給 */ return passed.length?passed[0].cell:null; }catch{ return null; } }
 // (旧 SCAN_SPECIES_PER_TICK は v0.4.64 で廃止: 樹種別分割走査が pending 固着の原因だったため一括走査へ)
 function scanCachePeek(r, typeId) {
   const ent = r.mScanMap && r.mScanMap[typeId];
@@ -2265,52 +2264,53 @@ function scanBanned(r, loc, typeId, now) { // cyc2367 HARVEST-OCCLUDED-YOUNG-01:
   try { if (r.workBan && isWorkBanned(r.workBan, loc, typeId, now)) return true; } catch {}
   return false;
 }
+// Phase1 Step3 (xray-removal): scan candidates are only observation-derived known cells. No enumeration of unknown space.
+function collectKnownScanCandidates(r, typeId, surveyLoc) {
+  const out = []; const seen = new Set();
+  const push = (loc, tid) => { if (!loc || tid !== typeId) return; const k = `${loc.x},${loc.y},${loc.z}`; if (seen.has(k)) return; seen.add(k); out.push({ x: loc.x, y: loc.y, z: loc.z }); };
+  const pt = r.percTargets || {};
+  for (const k of ["tree", "ore", "crop", "stone"]) if (pt[k]) push(pt[k], pt[k].typeId);
+  for (const c of (Array.isArray(r.treeCands) ? r.treeCands : [])) if (c && c.loc) push(c.loc, c.typeId);
+  for (const c of (Array.isArray(r.veinCands) ? r.veinCands : [])) if (c && c.loc) push(c.loc, c.typeId);
+  if (surveyLoc) push(surveyLoc, typeId);
+  return out;
+}
+function recheckKnownScan(bot, r, typeId, ttlJitter = 0) {
+  const now = Date.now();
+  if (!r.mScanMap) r.mScanMap = {};
+  let surveyLoc = null;
+  try { const sv = lookupSurvey(bot, [typeId], Date.now() < (r.mBanUntil || 0) ? r.mBanKey : null, (loc, id) => !!(r.workBan && isWorkBanned(r.workBan, loc, id, now))); if (sv && sv.loc) surveyLoc = sv.loc; } catch {}
+  const cands = collectKnownScanCandidates(r, typeId, surveyLoc);
+  const raw = []; let checkedCells = 0;
+  for (const c of cands) {
+    if (scanBanned(r, c, typeId, now)) continue;
+    let b = null; try { b = bot.dimension.getBlock({ x: c.x, y: c.y, z: c.z }); } catch {}
+    checkedCells++;
+    if (!b || b.typeId !== typeId) continue;
+    if (!cropCellMature(b, typeId)) continue;
+    raw.push({ x: b.location.x, y: b.location.y, z: b.location.z, _dd: Math.hypot(b.location.x - bot.location.x, b.location.y - bot.location.y, b.location.z - bot.location.z) });
+  }
+  const gated = gateFirstObserved(bot, raw.sort((a, b) => a._dd - b._dd));
+  r.mScanMap[typeId] = { at: now, ttl: SCAN_TTL_MS + ttlJitter, loc: gated, checkedCells, totalCells: checkedCells, obs: gated ? { state: "observed", method: "seen", at: now } : null, obsState: gated ? "observed" : "unknown" };
+  try { r.lastBlockScan = { typeId, checkedCells, totalCells: checkedCells, at: now }; } catch {}
+  return gated;
+}
 function scanBlockNear(bot, r, typeId, ttlJitter = 0) {
   const pt = r.percTargets || {};
   const now0 = Date.now();
-  for (const k of ["tree", "ore", "crop"]) if (pt[k] && pt[k].typeId === typeId && !scanBanned(r, pt[k], typeId, now0)) { const g=gateFirstObserved(bot,[{x:pt[k].x,y:pt[k].y,z:pt[k].z}]); if(g) return g; } // 0-P S2 read-side gate
+  for (const k of ["tree", "ore", "crop"]) if (pt[k] && pt[k].typeId === typeId && !scanBanned(r, pt[k], typeId, now0)) { const g=gateFirstObserved(bot,[{x:pt[k].x,y:pt[k].y,z:pt[k].z}]); if(g) return g; }
   const now = Date.now();
   if (!r.mScanMap) r.mScanMap = {};
   const ent = r.mScanMap[typeId];
   if (ent && now - ent.at < ent.ttl) { if (!ent.loc || !scanBanned(r, ent.loc, typeId, now)) return ent.loc; delete r.mScanMap[typeId]; }
-  let best = null, bd = 1e9, failedCells = 0; const rawNear=[];
-  const bx = Math.floor(bot.location.x), by = Math.floor(bot.location.y), bz = Math.floor(bot.location.z);
-  for (let dx = -8; dx <= 8; dx++) for (let dy = -4; dy <= 4; dy++) for (let dz = -8; dz <= 8; dz++) {
-    let b = null; try { b = bot.dimension.getBlock({ x: bx + dx, y: by + dy, z: bz + dz }); } catch {}
-    if (!b) { failedCells++; continue; } // Phase2 INSPECT Step0: 失敗セル計数 (例外と未読込を1セル1回だけ数える)
-    if (b.typeId !== typeId) continue;
-    if (!cropCellMature(b, typeId)) continue; // cycle2231: 未成熟作物は候補にしない
-    if (scanBanned(r, b.location, typeId, now)) continue; // cyc2367: ban 中は次点へ譲る
-    const dd = Math.hypot(dx, dy, dz); rawNear.push({x:b.location.x,y:b.location.y,z:b.location.z,_dd:dd}); if (dd < bd) { bd = dd; best = { x: b.location.x, y: b.location.y, z: b.location.z }; }
-  }
-  const gatedNear = gateFirstObserved(bot, rawNear.sort((a,b)=>a._dd-b._dd)); r.mScanMap[typeId] = { at: now, ttl: SCAN_TTL_MS + ttlJitter, loc: gatedNear, failedCells, totalCells: 2601, obs: gatedNear?{state:"observed",method:"seen",at:now}:null, obsState: gatedNear?"observed":"unknown" };
-  try { r.lastBlockScan = { typeId, failedCells, totalCells: 2601, at: now }; } catch {}
-  return gatedNear;
+  return recheckKnownScan(bot, r, typeId, ttlJitter);
 }
 // v0.4.64: 複数IDを1回の走査でまとめて確定させる。原木の樹種別分割走査 (1回2種まで) は
 // TTL (2.5〜4.1秒) より一巡 (約5秒) が長く、常に未測定種が残って pending が解けなかった。
 // 1走査で全ID分のキャッシュを同時に書くため、状態は必ず揃う。負荷は1種ぶんと同じ。
 function scanBlocksNear(bot, r, typeIds) {
-  const now = Date.now();
-  if (!r.mScanMap) r.mScanMap = {};
-  const want = new Set(typeIds); // cycle1722 A17偶然発見: 以前は wideQuery 側の局所名を写し間違えた未定義変数を参照し、呼ぶたび ReferenceError になっていた
-  const best = {}, bd = {};
-  for (const id of typeIds) { best[id] = null; bd[id] = Infinity; }
-  const pt = r.percTargets || {};
-  for (const k of ["tree", "ore", "crop"]) if (pt[k] && want.has(pt[k].typeId) && !scanBanned(r, pt[k], pt[k].typeId, now)) { const g=gateFirstObserved(bot,[{x:pt[k].x,y:pt[k].y,z:pt[k].z}]); if(g) best[pt[k].typeId]=g; } // 0-P S2 read-side gate
-  const failCounts = createScanFailCounts(typeIds); const rawMulti={}; for(const id of typeIds) rawMulti[id]=[];
-  const bx = Math.floor(bot.location.x), by = Math.floor(bot.location.y), bz = Math.floor(bot.location.z);
-  for (let dx = -8; dx <= 8; dx++) for (let dy = -4; dy <= 4; dy++) for (let dz = -8; dz <= 8; dz++) {
-    let b = null; try { b = bot.dimension.getBlock({ x: bx + dx, y: by + dy, z: bz + dz }); } catch {}
-    if (!b) { noteScanCellFailure(failCounts, typeIds); continue; }
-    if (!want.has(b.typeId)) continue;
-    if (!cropCellMature(b, b.typeId)) continue; // cycle2231: 未成熟作物は候補にしない
-    if (scanBanned(r, b.location, b.typeId, now)) continue; // LOG-SCAN-BAN-SHADOW-01 (cyc2456)
-    const dd = dx * dx + dy * dy + dz * dz; rawMulti[b.typeId].push({x:b.location.x,y:b.location.y,z:b.location.z,_dd:dd});
-    if (dd < bd[b.typeId]) { bd[b.typeId] = dd; best[b.typeId] = { x: b.location.x, y: b.location.y, z: b.location.z }; }
-  }
-  for (const id of typeIds) { const g=gateFirstObserved(bot, rawMulti[id].sort((a,b)=>a._dd-b._dd)); best[id]=g; r.mScanMap[id] = { at: now, ttl: SCAN_TTL_MS, loc: g, failedCells: scanFailedCellsFor(failCounts, id), totalCells: 2601, obs: g?{state:"observed",method:"seen",at:now}:null, obsState: g?"observed":"unknown" }; }
-  try { r.lastBlockScan = { typeId: typeIds[0], failedCells: scanFailedCellsFor(failCounts, typeIds[0]), totalCells: 2601, at: now }; } catch {}
+  const best = {};
+  for (const id of typeIds) best[id] = recheckKnownScan(bot, r, id, 0);
   return best;
 }
 // Phase2 INSPECT 実体 (v0.4.8): scanBlockNear の三状態ラッパ。結果は {state, source, confidence, loc} で返し r.lastInspect へ記録のみ
@@ -5323,14 +5323,15 @@ system.runInterval(() => {
       // P5-R06 V2 帰還ラッチ消費: 発火した帰還注文を上書き節より前で毎 tick 再供給する
       if (r.returnLatch) {
         const rl = r.returnLatch;
-        let rlFold = false;
-        if (bot.dimension.id !== rl.dim) rlFold = true;
+        let rlFold = false; let rlExpired = false;
+        if (conditionExpired(rl.at, Date.now())) { rlFold = true; rlExpired = true; }
+        else if (bot.dimension.id !== rl.dim) rlFold = true;
         else {
           let epNow = null; try { epNow = homeEntryPoint(bot, homeOf(bot)); } catch {}
           if (!epNow) rlFold = true;
           else if (Math.hypot(bot.location.x - rl.ep.x, bot.location.y - rl.ep.y, bot.location.z - rl.ep.z) <= arriveRadiusFor("return_home")) rlFold = true;
         }
-        if (rlFold) r.returnLatch = null;
+        if (rlFold) { r.returnLatch = null; if (rlExpired) { try { say(p, bot, "帰還の指示は、時間が経ったので取り下げました", true); } catch {} } }
         else if (!LIFE_CRITICAL_ACTS.has(eff.act)) eff = { ...eff, act: "return_home", id: "return_latch" };
       }
       r.moveAct = eff.act;
@@ -6099,6 +6100,8 @@ function startOrderFromParser(p, bot, r, o) {
   if (o.kind === "escort") { dps(bot, "cb_mode", "follow"); say(p, bot, "分かりました。そばを離れません", true); return; }
   if (o.kind === "watch") { applyChatAct(p, bot, r, "stay_anchor"); say(p, bot, "分かりました。ここで見張ります。敵が近づけば対応します", true); return; }
   if (o.kind === "return_home") { // P5-R06 (COND-RETURN-01) V2: 発火後の帰還はラッチで保持する (cyc2579 C-P3-1 差し戻し対応)
+    // RETURN-LATCH-STARVE-01: busy (3-phase, same as tickPendingCondition) -> explicit refusal, no latch
+    if ((r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) || r.longtask || r.buildPlan) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return; }
     const ep = homeEntryPoint(bot, homeOf(bot));
     if (!ep) { say(p, bot, "帰る場所が、まだ登録されていません。拠点を登録してから頼んでください", true); return; }
     applyChatAct(p, bot, r, "return_home");
