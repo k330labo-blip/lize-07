@@ -2903,7 +2903,7 @@ function applyRequestedTool(bot, owner, r, tool) {
   return res;
 }
 function startMission(bot, owner, r, mo, announce = true, opts = {}) {
-  // Phase5 読み手R1 (cycle2006): セッション禁止を入口でマージする。主対象自体が禁止なら leg でない注文は立てない (legsOnly は decomposer 側の完全一致除外に任せる)
+  // Phase5 読み手R1 (cycle2006): セッション禁止を入口でマージする。主対象自体が禁止なら leg でない注文は立てない (legsOnly は decomposer 側の完全一致除外に任せる) try { r.amountCapNote = null; } catch {}
   const baseFb579 = Array.isArray(mo.constraints?.forbiddenTargets) ? [...mo.constraints.forbiddenTargets] : []; // v0.5.79: 注文由来の禁止 (base) を merge 前に固定。セッション由来分は毎tick再計算で出し入れする
   try { const mg = mergeSessionForbids(r.sessionForbids, mo); if (mg.mo) mo = mg.mo; if (mg.blocked) { if (announce || mo.legsOnly) say(owner, bot, `その対象は、しないと約束しています。${nameOfItem(mo.target)}は対象にしません`, true); return null; } } catch {} // cycle0117 G2: legsOnly も入口で止める (出口は呼び出し側A/Bに配線済み)
   // 0-C2 reader (cycle1455): allowOnly was stored but never read; gate non-leg hunt/gather missions to the allowed target only (legs are means, not targets).
@@ -2915,7 +2915,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
   // 0-C2 読み手 (cycle1337): セッション上限 (r.caps) を mission 制約へ届け、狩猟量を上限で clamp する
   try { const mergedCaps = mergeCaps(mo.constraints?.caps, r.caps); if (mergedCaps.length) { mo = { ...mo, constraints: { ...(mo.constraints || {}), caps: mergedCaps } }; if (mo.kind === "hunt" || mo.kind === "gather") { const cp = capForTarget(mergedCaps, mo.target, mo.kind); if (cp !== null && (mo.amount ?? 1) > cp) mo = { ...mo, amount: cp }; } } } catch {} // cyc2043: 採取 (gather) もセッション上限で clamp (従来は狩猟のみ)
   // 0-C5 R3 (cyc2122): 指示個数の上限10,000をチャット経路にも持たせる (UI経路 parseCount と同じ上限で非対称を解消)。leg は手段であり対象でないため除外。
-  try { if (!mo.legsOnly && typeof mo.amount === "number" && Number.isFinite(mo.amount) && mo.amount > 10000) mo = { ...mo, amount: 10000 }; } catch {}
+  try { if (!mo.legsOnly && typeof mo.amount === "number" && Number.isFinite(mo.amount) && mo.amount > 10000) { if (announce) r.amountCapNote = { from: mo.amount }; mo = { ...mo, amount: 10000 }; } } catch {} // O5-CAP-NOTICE-01: 丸めの事実を受理発話へ届ける (0-C7。give は事前に丸め済みで発火しない)
   if (!mo.legsOnly) r.toolPrepTotal = 0; // キュー0副次 R1 (cycle1421): 道具準備の通算上限は新規注文ごとに数え直す (leg 子ミッションでは消さない)
   // 0-C4 RG-2 (cyc2377): 道具指定の clarify 判定は長期タスク分岐より前に置く。従来は plan が立つ注文が
   // 分岐へ先に吸われ、未所持・作製不能でも黙って開始していた (ゲートは分岐の後ろにしか無かった)。
@@ -2970,7 +2970,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
     const sides = (mo.sideTasks || []).map((s) => nameOfItem(s.target)).join("、");
     let line = `承知しました。${nameOfItem(mo.target)}を${mo.amount}個、集めます。${ht}${sides ? `途中で${sides}も集めながら行きます。` : ""}${mo.returnTo === "home" ? "集めたら拠点へ入庫します。" : ""}`;
     if (r.toolUseNote) { line += r.toolUseNote; r.toolUseNote = null; } // R-C4-1: 指定道具を装備できた場合のみ受理発話へ足す
-    if (mo.shearHonest) line += SHEAR_DISCLOSURE_NOTE; // SHEAR-HONEST-01 (0-N5, cyc2452): 毛刈りでなく討伐方式であることを受理時に明示する
+    if (r.amountCapNote) { line += `上限は10,000個です。${nameOfItem(mo.target)}は10,000個で受けます。`; r.amountCapNote = null; }     if (mo.shearHonest) line += SHEAR_DISCLOSURE_NOTE; // SHEAR-HONEST-01 (0-N5, cyc2452): 毛刈りでなく討伐方式であることを受理時に明示する
     if (plan?.support === "gather_only") line += "精錬の工程は未対応です。原料の回収まで行います。";
     if (plan?.support === "unsupported") line += "……その素材は、私では採取できません。別の方法を考えてください。";
     say(owner, bot, line, true);
@@ -3067,7 +3067,7 @@ function startLongTask(bot, owner, r, mo, plan, announce = true) {
   try { if (mo.tool) { applyRequestedTool(bot, owner, r, mo.tool); r.toolAppliedLegIdx = 0; } } catch {} // R-C4-1: 長期タスクでも指定道具を装備へ接続する (調達は plan の工程に任せ、ここでは装備のみ) / RG-6 (cyc2377): 開始時適用済みの印を立て、初回 tick での二重適用を防ぐ
   persistMission(bot, r, true); saveLongTask(bot, r);
   dps(bot, "cb_order", JSON.stringify(stampPersistVersion({ ...mo, longtask: true, startedAt: Date.now() }))); // PERSIST 2a: v:1 付与
-  if (announce) { const tn = r.toolUseNote || ""; r.toolUseNote = null; say(owner, bot, `承知しました。${ltName}を${plan.target.count}個ですね。手段は私が組み立てます。全${plan.legs.length}工程、まず「${legLabel(plan.legs[0], lname)}」から始めます。遠くへ行くかもしれませんが、呼び戻せば戻ります${tn ? `。${tn}` : ""}${mo.shearHonest ? `。${SHEAR_DISCLOSURE_NOTE}` : ""}`, true); } // SHEAR-HONEST-01 (0-N5, cyc2452): 長期タスク経路でも方式を明示する
+  if (announce) { const tn = r.toolUseNote || ""; r.toolUseNote = null; const cn = r.amountCapNote || null; r.amountCapNote = null; say(owner, bot, `承知しました。${ltName}を${plan.target.count}個ですね。手段は私が組み立てます。全${plan.legs.length}工程、まず「${legLabel(plan.legs[0], lname)}」から始めます。遠くへ行くかもしれませんが、呼び戻せば戻ります${tn ? `。${tn}` : ""}${mo.shearHonest ? `。${SHEAR_DISCLOSURE_NOTE}` : ""}${cn ? `。上限は10,000個です。${ltName}は10,000個で受けます` : ""}`, true); } // SHEAR-HONEST-01 (0-N5, cyc2452): 長期タスク経路でも方式を明示する / O5-CAP-NOTICE-01: 長期タスク経路でも丸めを明示する
 }
 function completeLongTask(bot, owner, r, ok = true, note = "", msg = null) {
   const lt = r.longtask;
