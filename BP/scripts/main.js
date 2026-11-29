@@ -372,9 +372,9 @@ function rt(bot) {
     nav: null, navDim: null, navMode: "direct", mission: undefined, missionKills: 0, deliveredFlag: false, conv: null, fallbackStreak: 0, lastCtx: null, lastChatAt: 0, lastPraiseAt: 0, lastDangerAt: 0, sideState: { cooldowns: {}, now: 0 }, sideTask: null, sideChase: null, sideHeldTask: null, sideContinuation: false, mTargetLoc: null, mTargetType: null, mTargetEntity: null, mTargetKind: null, mFound: false, mAtReturn: false, mScan: null, percOpps: [], buildPlan: null, hyst: null, suspendNotified: false, usedHonesty: [],
     lastAmbientAt: 0, equipCore: null, equipRestored: false, equipChanged: null, equipChangedAt: 0, equipFromOwner: false, justHealedAt: 0, lastAmmoCount: 0, lastHealCount: 0,
     // v0.3.9: 飛行・目標固定・ウォッチドッグ
-    fly: null, flyDim: null, flyMode: "ground", ownerPosCache: null, moveTracker: null, moveDim: null, moveState: null, moveEvents: [], surfacebreathState: null, workglanceState: null, workglanceSeenAt: 0, chestglanceState: null, lastChestGlance: null, // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行 (状態は遅延生成 createChestGlanceState) catchsightState: null, catchsightPrevItemIds: null, catchsightPending: [], lastCatchSight: null, toolcheckState: null, loadpostureState: null, partnercheckState: null, ownerreturnState: null, idleState: null, lastIdle: null, idleSinceMs: null, idleAnchor: null, toolcheckSample: null, mTargetKey: "", mTargetSince: 0, mLastHave: -1, mBanKey: "", mBanUntil: 0, takeBan: null, pickupBanKey: "", pickupBanSince: 0, pickupBanBest: -1, watchHist: [], watchAt: 0, lastHopAt: 0, followFailSince: 0, followFailKey: "", followFailAnchor: null, followFail: null, followNotifiedKey: "", followTrackId: "", followStartDist: null, followNotifiedAnchorKey: "", followFailGapSince: 0, followFailGapKind: "", followAnchorFolds: 0, followAnchorFoldKey: "", followBestDist: null, followDistFoldRef: null, followDistFolds: 0, followDistFoldKey: "",
+    fly: null, flyDim: null, flyMode: "ground", ownerPosCache: null, moveTracker: null, moveDim: null, moveState: null, moveEvents: [], surfacebreathState: null, workglanceState: null, workglanceSeenAt: 0, chestglanceState: null, lastChestGlance: null, // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行 (状態は遅延生成 createChestGlanceState) catchsightState: null, catchsightPrevItemIds: null, catchsightPending: [], lastCatchSight: null, toolcheckState: null, loadpostureState: null, partnercheckState: null, ownerreturnState: null, idleState: null, lastIdle: null, idleSinceMs: null, idleAnchor: null, toolcheckSample: null, mTargetKey: "", mTargetSince: 0, mLastHave: -1, mBanKey: "", mBanUntil: 0, takeBan: null, pickupBanKey: "", pickupBanSince: 0, pickupBanBest: -1, pickupBanBanked: 0, watchHist: [], watchAt: 0, lastHopAt: 0, followFailSince: 0, followFailKey: "", followFailAnchor: null, followFail: null, followNotifiedKey: "", followTrackId: "", followStartDist: null, followNotifiedAnchorKey: "", followFailGapSince: 0, followFailGapKind: "", followAnchorFolds: 0, followAnchorFoldKey: "", followBestDist: null, followDistFoldRef: null, followDistFolds: 0, followDistFoldKey: "",
     // v0.4.0: 長期自律タスク
-    sustain: undefined, sustainSig: null, sustainPlan: null, // フェーズ4 単位2-a: 持続採掘の状態
+    sustain: undefined, sustainSig: null, sustainPlan: null, sustainDescent: null, // フェーズ4 単位2-a: 持続採掘の状態。単位2-b: sustainDescent は降下駆動中フラグ {key, since} (揮発性・DP へ保存しない)
     longtask: undefined, ltLegActive: false, mineLeg: null, mineDir: null, spiral: null, d2Anchor: null, // 0-D2 G2: 螺旋入口は tunnel と分離して保持 (破棄は abandonTunnel/resetPlaceState 等)
     // v0.4.1: 失敗記録・装備破損の監視
     failLog: [], lastFail: null, failCount: 0, equipPrev: null, equipPollAt: 0, weaponBrokeUntil: 0, armorBrokeUntil: 0, armorBrokeUntilBySlot: {}, depFailSaidAt: 0,
@@ -2262,6 +2262,54 @@ function takeSustainResumePlan(r) {
   const p = r.sustainPlan; r.sustainPlan = null;
   return p;
 }
+
+// フェーズ4 単位2-b (SUSTAIN-DESCENT-CONNECT-01): 降下の判断核 (純粋関数。tickBranchMine 本体は変更しない)。
+// 甲 (統括裁定): sustain 状態から mineLeg を合成し、既存の tickBranchMine (螺旋階段) に駆動させる。
+function sustainDescentLeg(state) {
+  if (!state || state.kind !== "branch") return null;
+  const depth = Number.isFinite(state.targetDepth) ? Math.floor(state.targetDepth) : SUSTAIN_BRANCH_DEFAULT_DEPTH;
+  return { depth, item: SUSTAIN_BRANCH_LEG_ITEM, sustain: true }; // sustain 印: mission 由来 leg と区別し、奪い合いを構造的に防ぐ
+}
+function decideSustainDescent(f) {
+  const x = f || {}; const st = x.state;
+  if (!st || st.kind !== "branch") return { action: "none", reason: "no_branch_state" };
+  if (st.phase === "suspended") return { action: "none", reason: "suspended" };
+  if (x.missionActive || x.longtaskActive) return { action: "none", reason: "yield_to_mission" }; // 既存作業が居る間は mineLeg を奪わない
+  if (x.existingLeg && !x.existingLeg.sustain) return { action: "none", reason: "leg_owned_by_mission" };
+  const leg = sustainDescentLeg(st);
+  if (Number.isFinite(x.posY) && x.posY <= leg.depth + 2 && !x.spiralActive) return { action: "complete", reason: "at_depth", leg }; // 境界は tickBranchMine の降下ガード (pos.y > targetY + 2) と一致させる
+  if (x.driving && !x.existingLeg) return { action: "suspend", reason: "leg_folded_above_depth", leg }; // 駆動中に leg が畳まれた = 降下失敗。再合成で無限ループにせず保留へ倒す
+  return { action: "drive", reason: st.phase === "resume_check" ? "resume_descent" : "descend", leg };
+}
+// フェーズ4 単位2-b: 降下駆動。戻り値 true = この tick を降下が消費した。
+function tickSustainDescent(bot, owner, r, ctx) {
+  try {
+    const st = r.sustain;
+    const dec = decideSustainDescent({ state: st, posY: bot.location?.y,
+      missionActive: !!(r.mission && r.mission.status === "active"), longtaskActive: !!r.longtask,
+      existingLeg: r.mineLeg, spiralActive: !!(r.spiral && r.mineLeg && r.spiral.key === `${r.mineLeg.item || ""}@${r.mineLeg.depth ?? ""}`),
+      driving: !!r.sustainDescent });
+    if (dec.action === "none") return false;
+    if (dec.action === "suspend") { r.sustainDescent = null; r.spiral = null; suspendSustainState(bot, r); return false; } // E5: 鉱場状態は保存形で保持する
+    if (dec.action === "complete") {
+      if (r.mineLeg && r.mineLeg.sustain) r.mineLeg = null;
+      r.sustainDescent = null;
+      if (st.phase !== "at_depth") { r.sustain = { ...st, phase: "at_depth" }; persistSustain(bot, r, true); }
+      return false; // 深度到達後の枝坑幾何 (間隔3・枝長16) は単位2-c が担う。本単位はここで手を離す
+    }
+    // drive: resume_check なら単位2-a の計画をここで消費し、現状態の読み直し (次元一致) を通してから降下する (保存された予定をそのまま実行しない S2/S5)
+    if (st.phase === "resume_check") {
+      takeSustainResumePlan(r); // recheck_site → return_to_site → resume_work の消費 (戻り値の steps は tickBranchMine 駆動が resume_work に相当する)
+      const curDim = String(bot.dimension?.id || "");
+      if (st.origin?.dim && curDim !== st.origin.dim && !curDim.endsWith(st.origin.dim)) { suspendSustainState(bot, r); return false; } // 鉱場と別次元に居る間は降下しない
+      r.sustain = { ...st, phase: "active" }; persistSustain(bot, r, true);
+    }
+    if (!r.mineLeg) { r.mineLeg = dec.leg; r.mineDir = null; r.resteerGuard = null; } // 新しい leg では前 leg の resteer ガードを持ち越さない (RESTEER-GUARD-SAMEKEY-CARRY-01 と同作法)
+    r.sustainDescent = { key: `${dec.leg.item}@${dec.leg.depth}`, since: r.sustainDescent?.since || Date.now() };
+    tickBranchMine(bot, owner, r, ctx);
+    return true;
+  } catch { return false; }
+}
 // ENDGOAL W-A F5: 節目ログの単一出口。発出済み集合 (永続化) で二重発出を防ぐ。
 function emitEndgoalMilestone(bot, r, name, reason) {
   try {
@@ -2469,7 +2517,7 @@ function runInspectHand(bot, r, need, suppressHold = false) {
       else if (hand.candidateSource === "workstations" && wm?.knownWorkstations) candidates = wm.knownWorkstations(dimId) || [];
     } catch { candidates = []; }
     const plan = planInspectHand(need, { candidates, selfPos: bot.location, suppress: suppressHold ? "hold" : null }); // INSPECT-SUPPRESS-FEEDER-GATE-01: feeder 絞り込みが主ゲート、本引数は直接呼び出し時の二重防御
-    if (plan.action === "move") { out0.moveDeferred = r.mission ? "mission_active" : "shadow_feeder"; try { if (plan.target && Number.isFinite(plan.target.x)) { const pk = (need?.scope || "?") + ":" + (out0.item || "?"); out0.moveTarget = { x: Math.floor(plan.target.x), y: Math.floor(plan.target.y), z: Math.floor(plan.target.z) }; if (!r.inspectMovePending || r.inspectMovePending.key !== pk || r.inspectMovePending.target?.x !== out0.moveTarget.x || r.inspectMovePending.target?.z !== out0.moveTarget.z) r.inspectMovePending = { key: pk, need: { scope: need?.scope ?? null, item: out0.item, fact: need?.fact ?? null, via: need?.via ?? null }, target: out0.moveTarget, dim: dimId, at: Date.now(), tries: 0 }; } } catch {} try { r.lastInspectHand = out0; } catch {} return out0; } // INSPECT-MOVE-BIND-01 (cyc2629): arrival target kept in pending (never writes the move target inside this function; cyc2600 ruling kept). Consumption is in the !consumed branch of the main loop (patch 2)
+    if (plan.action === "move") { out0.moveDeferred = r.mission ? "mission_active" : "shadow_feeder"; try { if (plan.target && Number.isFinite(plan.target.x)) { const pk = (need?.scope || "?") + ":" + (out0.item || "?"); out0.moveTarget = { x: Math.floor(plan.target.x), y: Math.floor(plan.target.y), z: Math.floor(plan.target.z) }; if (!r.inspectMovePending || r.inspectMovePending.key !== pk || r.inspectMovePending.target?.x !== out0.moveTarget.x || r.inspectMovePending.target?.z !== out0.moveTarget.z) r.inspectMovePending = { key: pk, need: { scope: need?.scope ?? null, item: out0.item, fact: need?.fact ?? null, via: need?.via ?? null }, target: out0.moveTarget, dim: dimId, at: Date.now(), tries: 0 }; else r.inspectMovePending.at = Date.now(); } } catch {} try { r.lastInspectHand = out0; } catch {} return out0; } // INSPECT-MOVE-BIND-01 (cyc2629): arrival target kept in pending (never writes the move target inside this function; cyc2600 ruling kept). Consumption is in the !consumed branch of the main loop (patch 2)
     if (plan.action !== "run" || !plan.target) { try { r.lastInspectHand = out0; } catch {} return out0; }
     const tp = { x: Math.floor(plan.target.x), y: Math.floor(plan.target.y), z: Math.floor(plan.target.z) };
     let b = null; try { b = bot.dimension.getBlock(tp); } catch { b = null; }
@@ -3384,6 +3432,8 @@ function ensureStation(bot, r, leg) {
   }
   return false;
 }
+// フェーズ4 単位2-b/2-c (統括承認済み定数): 枝坑は間隔3・枝長16・断面1×2。断面1×2 は tickBranchMine 深度到達後の前方掘り (fy, fy+1 の2セル) が既に満たす。間隔3・枝長16 は単位2-c の枝坑幾何が消費する (本単位では宣言のみで、降下判定には使わない)。
+const SUSTAIN_BRANCH_INTERVAL = 3, SUSTAIN_BRANCH_LENGTH = 16, SUSTAIN_BRANCH_DEFAULT_DEPTH = -54, SUSTAIN_BRANCH_LEG_ITEM = "minecraft:diamond_ore";
 // ブランチマイニング：目標深度まで縦穴を掘り、深度では前方を掘り進む。鉱石が見つかれば通常の採取に戻る。
 function tickBranchMine(bot, owner, r, ctx) {
   const leg = r.mineLeg; if (!leg) return;
@@ -5456,6 +5506,7 @@ system.runInterval(() => {
     if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
     let liqEsc = false; try { liqEsc = tickLiquidEscape(bot, p, r); } catch {} // LIQUID-STAND-ESCAPE-01
     if (!liqEsc && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
+    if (!liqEsc && !consumed && tickSustainDescent(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-b: 持続採掘の降下駆動 (mission/longtask 稼働中は decide 側で譲るため、ここでは consumed のみを見る)
     if (!consumed && r.buildPlan && r.buildPlan.stage === "gather" && tickGatherNoProgress(bot, p, r)) consumed = true; // GATHER-NOEXIT: suspended でも評価されるよう active ゲートの外・前
     if (r.mission && r.mission.status === "active") {
       const hm = r.mission.order.constraints.hostiles;
@@ -5546,16 +5597,20 @@ system.runInterval(() => {
         const pbItem = pbAct === "pickup_valuable" ? (scan?.valuableItem || scan?.nearestItem) : pbAct === "pickup_food" ? (scan?.foodItem || scan?.nearestItem) : pbAct === "pickup_owner_drops" ? scan?.ownerItem : pbAct === "pickup_nearest" ? scan?.nearestItem : null;
         if (pbItem) {
           const pbDist = dist(bot.location, pbItem.location);
-          if (pbDist < 1.9) { r.pickupBanKey = ""; r.pickupBanSince = 0; r.pickupBanBest = -1; }
-          else if (r.pickupBanKey !== pbItem.id) { r.pickupBanKey = pbItem.id; r.pickupBanSince = Date.now(); r.pickupBanBest = pbDist; }
+          if (pbDist < 1.9) { r.pickupBanKey = ""; r.pickupBanSince = 0; r.pickupBanBest = -1; r.pickupBanBanked = 0; }
+          else if (r.pickupBanKey !== pbItem.id) { r.pickupBanKey = pbItem.id; r.pickupBanSince = Date.now(); r.pickupBanBest = pbDist; r.pickupBanBanked = 0; }
           else {
-            if (pbDist < r.pickupBanBest - 1) { r.pickupBanBest = pbDist; r.pickupBanSince = Date.now(); }
-            else if (Date.now() - r.pickupBanSince > 45000) { let pbType = null; try { pbType = pbItem.getComponent("minecraft:item")?.itemStack?.typeId ?? null; } catch {} noteTakeBan(r, pbItem.id, pbType, true); r.pickupBanKey = ""; r.pickupBanSince = 0; r.pickupBanBest = -1; }
+            if (r.pickupBanSince === 0) r.pickupBanSince = Date.now();
+            if (pbDist < r.pickupBanBest - 1) { r.pickupBanBest = pbDist; r.pickupBanSince = Date.now(); r.pickupBanBanked = 0; }
+            else if ((r.pickupBanBanked || 0) + (Date.now() - r.pickupBanSince) > 45000) { let pbType = null; try { pbType = pbItem.getComponent("minecraft:item")?.itemStack?.typeId ?? null; } catch {} noteTakeBan(r, pbItem.id, pbType, true); r.pickupBanKey = ""; r.pickupBanSince = 0; r.pickupBanBest = -1; r.pickupBanBanked = 0; }
           }
         } else if (typeof pbAct === "string" && pbAct.startsWith("pickup_")) {
           // PICKUP-REACH-BAN-CLOCK-INVISIBLE-01 (cyc2633 A03): 対象が scan から消えている間は接近を試みていないため計時を止める。
           if (r.pickupBanKey) r.pickupBanSince = Date.now();
-        } else if (typeof pbAct !== "string" || !pbAct.startsWith("pickup_")) { r.pickupBanKey = ""; r.pickupBanSince = 0; r.pickupBanBest = -1; }
+        } else if (typeof pbAct !== "string" || !pbAct.startsWith("pickup_")) {
+          // PICKUP-BAN-CLOCK-ACTFLICKER-01 (cyc2637 A03): 非pickup act の割り込みでは ban 時計を消去せず一時停止する (経過を banked へ退避し、復帰後は累積で数える)。
+          if (r.pickupBanKey && r.pickupBanSince) { r.pickupBanBanked = (r.pickupBanBanked || 0) + (Date.now() - r.pickupBanSince); r.pickupBanSince = 0; }
+        }
       } catch {}
       setTag(bot, r, statusTagOf(bot, r, eff.act));
       execArrive(bot, p, eff, ctx, scan);
