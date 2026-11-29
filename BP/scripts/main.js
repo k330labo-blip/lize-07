@@ -150,8 +150,7 @@ import { pickNearest as veinPickNearest, veinNeighbors, capVeinCands, sameResour
 import { fillDefOf, selectFillMedium, checkFillPreconditions, verifyFillPost, fillRunsNeeded, isSourceMediumCell, selectSafeFillStand, fillStandUnsafe } from "./fill_math.js"; // 0-C R-C4-4 S3 (cyc2381): 充填媒体の探索判定 (純粋核) // 0-D1 (cycle1400): 鉱脈継続・距離優先の純粋核
 import { classifyDescent as d2Classify, ensureSpiralAnchor as d2EnsureAnchor, spiralStepAt as d2StepAt, spiralStepIndexAt as d2StepIndexAt, resolveSpiralDesync as d2Desync } from "./d2_spiral_math.js"; // 0-D2 (cycle1434): 発見後も螺旋降下 / G2 (cyc2363): 起点は ensure で固定し対象キーで作り直さない
 import { allowedLogIds, countLogsForTarget } from "./tree_species_math.js";
-import { createWideScanFails, partitionWideIds, noteWideSuccess, noteWideIdFailure, noteWideGlobalFailure, wideIdBlocked } from "./wide_scan_fails.js"; // 0-D4 Bprime (cycle1455): wide scan failures isolated per typeId
-import { createScanFailCounts, noteScanCellFailure, scanFailedCellsFor, wideResetIds, preservedFailedCells } from "./scan_fail_math.js"; // 0-D4 R3+R4 (cyc2481): near走査の失敗計数を ID 別に保持し、wide 成功のリセットは成功した ID だけへ
+import { createScanFailCounts, noteScanCellFailure, scanFailedCellsFor } from "./scan_fail_math.js"; // 0-D4 R3 (cyc2481): near走査の失敗計数を ID 別に保持
 import { isAllowedByAllowOnly, isBuildAllowedByAllowOnly, serializeAllowOnly, restoreAllowOnly, clearAllowOnly, pruneDisallowedSideSteps } from "./allow_only.js"; // 0-C2 reader (cycle1455): allowOnly enforcement // 0-D3: 樹種指定時は対象選択・進捗をその樹種だけに限定する
 import { shouldReplayGaze, GAZE_REPLAY_INTERVAL_TICKS } from "./gaze_cadence_math.js"; // 0-E1 GAZE-CADENCE-01: 視線レイヤーを本体ループから分離する
 import { mergeCaps, capForTarget, serializeCaps, restoreCaps } from "./cap_guard_math.js"; // 0-C2 読み手 (cycle1337): セッション上限を mission へ届ける // cyc2020: caps の DP 永続化 (cb_caps)
@@ -2216,11 +2215,7 @@ function returnPoint(bot, owner, m) {
 }
 function behindOf(owner, d) { const vd = (() => { try { return owner.getViewDirection(); } catch { return { x: 0, z: 1 }; } })(); const m = Math.hypot(vd.x, vd.z); const ux = m > 1e-4 ? vd.x / m : 0, uz = m > 1e-4 ? vd.z / m : 1; return { x: owner.location.x - ux * d, y: owner.location.y, z: owner.location.z - uz * d }; } // FW-01 (cycle0537): execTarget の behind と同じ水平正規化
 const SCAN_TTL_MS = 4000;         // Phase 0 負荷対策: 型別キャッシュの保持時間 (v0.4.66: 広域化に合わせ 2.5→4 秒)
-// v0.4.66: 広域ブロック探索。dimension.getBlocks (ネイティブ) で一致ブロックの位置だけを受け取る。
-// 近い範囲から順に広げ (8→16→32)、最初に見つかった範囲で止める。石のような大量にある対象でも
-// 反復数を抑えられる。getBlocks が使えない・例外の環境では従来の ±8 の 1 マス走査へ戻る。
-const SCAN_RINGS = [{ h: 8, v: 4 }, { h: 16, v: 8 }, { h: 32, v: 12 }];
-const SCAN_ITER_CAP = 4000; // 1 回の問い合わせで見る一致位置の上限
+// フェーズ1 Step1 (xray-removal): 広域列挙 wideQuery は撤去済み。scan 系の発見は ±8 点読み＋観測ゲートと percTargets / survey / 掘削露出が供給源。
 // v0.4.68: getBlocks 1 回あたりの体積上限 (fillBlocks と同じ 32768 に合わせる)。超える範囲は分けて問い合わせる
 const QUERY_MAX_VOLUME = 32768;
 function splitVolume(a, b) {
@@ -2237,7 +2232,6 @@ function splitVolume(a, b) {
 }
 const warnedOnce = new Set();
 function warnOnce(key, msg) { if (warnedOnce.has(key)) return; warnedOnce.add(key); console.warn(msg); }
-const wideScanState = createWideScanFails(5); // 0-D4 Bprime: failures isolated per typeId; only infra failures are global
 // 0-P S2 (cyc2484): wide/scan gate helpers. Raw candidates only pass here.
 const SCAN_OBS_MAX_DIST = 64;
 function scanObsProvider(bot){ const dim=bot?.dimension; return (x,y,z)=>{ try{ const b=dim?.getBlock({x,y,z}); return b?(b.typeId??null):null; }catch{ return null; } }; }
@@ -2245,56 +2239,6 @@ function scanObsEye(bot){ const l=bot?.location; return l?{x:l.x,y:l.y+1.6,z:l.z
 // 0-P S5 (cyc2487): エンティティ知覚のゲート接続。provider/eye は S2 着地の scanObsProvider/scanObsEye を再利用する (同契約の別系統を作らない)。FOV は cyc2491 第1単位で entityVisible が現在の顔の向きを yawDeg として供給し必須化した (安全反応の Tier1 は従来どおり無条件)。見回し feeder の main 接続とブロック側5経路への必須化は第2単位 (BLOCKER 継続)。範囲明記: 距離上限64はゲート上限であり、列挙は現行走査半径 (ENTITY_SCAN_R=32、敵対は dangerR) に閉じる。
 function entityVisible(bot, e, opts = {}) { try { if (!bot || !e || !e.location) return false; const eye = scanObsEye(bot); if (!eye) return false; const pt = { x: e.location.x, y: e.location.y + 1.0, z: e.location.z }; const o2 = { ...opts }; if (!Number.isFinite(o2.yawDeg)) { try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) o2.yawDeg = ry; } catch {} } return canObserveEntity(scanObsProvider(bot), eye, pt, o2); } catch { return false; } } // 横断基盤 FOV 第1単位 (cyc2491): 現在の顔の向きを yawDeg として供給し正面視野を必須化する (向きが取れない場合は従来どおり LOS のみ)
 function gateFirstObserved(bot, raw){ try{ const eye=scanObsEye(bot); if(!eye||!Array.isArray(raw)) return null; let _yaw; try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) _yaw = ry; } catch {} const passed=gateScanResults(scanObsProvider(bot), eye, raw.slice(0,32), {maxDist:SCAN_OBS_MAX_DIST, method:"seen", at:Date.now(), yawDeg:_yaw}); /* FOV第2単位 (cyc2492): scan/wide ゲートへ yaw 供給 */ return passed.length?passed[0].cell:null; }catch{ return null; } }
-function wideQuery(bot, typeIds, skipFn = null) { // cyc2367 HARVEST-OCCLUDED-YOUNG-01: 任意 skip（既定 null で従来不変）
-  // 戻り値: { ok, best: { typeId: {x,y,z}|null } }。ok=false は「測れなかった」(呼び出し側が従来走査へ)
-  const best = {}; for (const id of typeIds) best[id] = null;
-  const part1455 = partitionWideIds(wideScanState, typeIds, Date.now()); const typeIdsQ = part1455.usable;
-  if (!typeIdsQ.length) return { ok: false, best };
-  const BV = mcServer.BlockVolume;
-  const dim = bot.dimension;
-  if (!BV || typeof dim.getBlocks !== "function") { noteWideGlobalFailure(wideScanState, Date.now()); wideScanState.global = wideScanState.maxFails; wideScanState.globalAt = Date.now(); return { ok: false, best }; }
-  let minY = -64, maxY = 319; try { minY = dim.heightRange.min; maxY = dim.heightRange.max - 1; } catch {}
-  const bx = Math.floor(bot.location.x), by = Math.floor(bot.location.y), bz = Math.floor(bot.location.z);
-  const want = new Set(typeIdsQ);
-  const bd = {}; const cands={}; for(const id of typeIds) cands[id]=[];
-  // 1 つの範囲・ID 群を問い合わせ、見つかった位置で best を更新する。例外はそのまま投げる
-  const queryRing = (ring, ids) => {
-    const y0 = Math.max(minY, by - ring.v), y1 = Math.min(maxY, by + ring.v);
-    if (y0 > y1) return false;
-    let n = 0, any = false;
-    for (const [va, vb] of splitVolume({ x: bx - ring.h, y: y0, z: bz - ring.h }, { x: bx + ring.h, y: y1, z: bz + ring.h })) {
-    const list = dim.getBlocks(new BV(va, vb), { includeTypes: ids }, true);
-    for (const loc of list.getBlockLocationIterator()) {
-      if (++n > SCAN_ITER_CAP) break;
-      let id = ids.length === 1 ? ids[0] : null;
-      if (!id) { try { id = dim.getBlock(loc)?.typeId ?? null; } catch { id = null; } }
-      if (!id || !want.has(id)) continue;
-      if (skipFn) { let sk = false; try { sk = !!skipFn(loc, id); } catch {} if (sk) continue; } // cyc2367: ban 中セルは次点へ譲る
-      const dx = loc.x - bx, dy = loc.y - by, dz = loc.z - bz;
-      const dd = dx * dx + dz * dz + dy * dy * 2.25; // 上下は 1.5 倍遠いとみなす (掘り進む手間)
-      cands[id].push({x:loc.x,y:loc.y,z:loc.z,_dd:dd}); if (bd[id] === undefined || dd < bd[id]) { bd[id] = dd; best[id] = { x: loc.x, y: loc.y, z: loc.z }; any = true; }
-    }
-    if (n > SCAN_ITER_CAP) break;
-    }
-    return any;
-  };
-  let okAny = false, lastErr = null; const failedIds1455 = new Set();
-  for (const ring of SCAN_RINGS) {
-    let any = false;
-    try { any = queryRing(ring, typeIdsQ); okAny = true; }
-    catch (err) {
-      lastErr = err;
-      warnOnce("wide:" + String(err).slice(0, 60), `[LIZE] wide scan error (ring ${ring.h}): ${err}`);
-      if (typeIdsQ.length > 1) for (const id of typeIdsQ) { try { if (queryRing(ring, [id])) any = true; okAny = true; } catch (e2) { lastErr = e2; failedIds1455.add(id); } }
-      else failedIds1455.add(typeIdsQ[0]);
-    }
-    if (any) break;
-  }
-  if (okAny) { const succeededIds = typeIdsQ.filter((id) => !failedIds1455.has(id)); noteWideSuccess(wideScanState, succeededIds); for (const id of failedIds1455) noteWideIdFailure(wideScanState, id, Date.now()); for(const id of typeIdsQ) cands[id].sort((a,b)=>a._dd-b._dd); return { ok: true, best, succeededIds, cands }; } // 0-P S2: cands are raw, gate-only
-  for (const id of (failedIds1455.size ? [...failedIds1455] : typeIdsQ)) noteWideIdFailure(wideScanState, id, Date.now());
-  if (LIZE_DEBUG) console.warn(`[LIZE] wide scan failed (per-id): ${lastErr}`);
-  return { ok: false, best };
-}
 // (旧 SCAN_SPECIES_PER_TICK は v0.4.64 で廃止: 樹種別分割走査が pending 固着の原因だったため一括走査へ)
 function scanCachePeek(r, typeId) {
   const ent = r.mScanMap && r.mScanMap[typeId];
@@ -2329,7 +2273,6 @@ function scanBlockNear(bot, r, typeId, ttlJitter = 0) {
   if (!r.mScanMap) r.mScanMap = {};
   const ent = r.mScanMap[typeId];
   if (ent && now - ent.at < ent.ttl) { if (!ent.loc || !scanBanned(r, ent.loc, typeId, now)) return ent.loc; delete r.mScanMap[typeId]; }
-  { const wq = wideQuery(bot, [typeId], (loc, id) => scanBanned(r, loc, id, now)); if (wq.ok && (!Array.isArray(wq.succeededIds) || wq.succeededIds.includes(typeId))) { const raw=(wq.cands?.[typeId]||[]).filter((c)=>cropMatureAt(bot.dimension,c,typeId)); const g=gateFirstObserved(bot, raw); r.mScanMap[typeId] = { at: now, ttl: SCAN_TTL_MS + ttlJitter, loc: g, failedCells: 0, totalCells: 2601, obs: g?{state:"observed",method:"seen",at:now}:null, obsState: g?"observed":"unknown" }; try { r.lastBlockScan = { typeId, failedCells: 0, totalCells: 2601, at: now, wide: true }; } catch {} return g; } } // 0-P S2: gated wide // v0.4.66: 広域探索 / 0-D4 R4 (cyc2481): リセットは wide が成功した当該 ID だけ
   let best = null, bd = 1e9, failedCells = 0; const rawNear=[];
   const bx = Math.floor(bot.location.x), by = Math.floor(bot.location.y), bz = Math.floor(bot.location.z);
   for (let dx = -8; dx <= 8; dx++) for (let dy = -4; dy <= 4; dy++) for (let dz = -8; dz <= 8; dz++) {
@@ -2355,7 +2298,6 @@ function scanBlocksNear(bot, r, typeIds) {
   for (const id of typeIds) { best[id] = null; bd[id] = Infinity; }
   const pt = r.percTargets || {};
   for (const k of ["tree", "ore", "crop"]) if (pt[k] && want.has(pt[k].typeId) && !scanBanned(r, pt[k], pt[k].typeId, now)) { const g=gateFirstObserved(bot,[{x:pt[k].x,y:pt[k].y,z:pt[k].z}]); if(g) best[pt[k].typeId]=g; } // 0-P S2 read-side gate
-  { const wq = wideQuery(bot, typeIds, (loc, id) => scanBanned(r, loc, id, now)); if (wq.ok) { for (const id of typeIds) { const raw=(wq.cands?.[id]||[]).filter((c)=>cropMatureAt(bot.dimension,c,id)); wq.best[id]=gateFirstObserved(bot, raw); } const resetSet = new Set(Array.isArray(wq.succeededIds) ? wideResetIds(typeIds, wq.succeededIds) : typeIds); for (const id of typeIds) { const gloc=best[id]||wq.best[id]; r.mScanMap[id] = { at: now, ttl: SCAN_TTL_MS, loc: gloc, failedCells: resetSet.has(id) ? 0 : preservedFailedCells(r.mScanMap[id]), totalCells: 2601, obs: gloc?{state:"observed",method:"seen",at:now}:null, obsState: gloc?"observed":"unknown" }; } try { r.lastBlockScan = { typeId: typeIds[0], failedCells: resetSet.has(typeIds[0]) ? 0 : preservedFailedCells(r.mScanMap[typeIds[0]]), totalCells: 2601, at: now, wide: true }; } catch {} for (const id of typeIds) if (!best[id]) best[id] = wq.best[id]; return best; } } // v0.4.66: 広域探索 / 0-D4 R4 (cyc2481): wide 成功のリセットは成功した ID だけ、他 ID は前回の失敗計数を保持
   const failCounts = createScanFailCounts(typeIds); const rawMulti={}; for(const id of typeIds) rawMulti[id]=[];
   const bx = Math.floor(bot.location.x), by = Math.floor(bot.location.y), bz = Math.floor(bot.location.z);
   for (let dx = -8; dx <= 8; dx++) for (let dy = -4; dy <= 4; dy++) for (let dz = -8; dz <= 8; dz++) {
