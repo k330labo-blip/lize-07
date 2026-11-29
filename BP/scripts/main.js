@@ -1075,7 +1075,7 @@ function execTarget(bot, owner, rule, ctx, scan) {
     case "follow_high": return behind(4);
     case "go_owner": case "warn_owner_low": return behind(1.5); // FW-02 (cycle0537): 主人セルそのものは体が入れないため背後オフセットへ
     case "catchup": {
-      if (ctx.self.distOwner > 20 || !ctx.owner.dimensionSame) { try { teleportNearOwnerGuarded(bot, r, owner.dimension, behind(2), owner.location); } catch {} } // queue3 step2: place ゲート共通ヘルパー経由 (無検査フォールバック廃止)
+      if (ctx.self.distOwner > 20 || !ctx.owner.dimensionSame) { try { teleportNearOwnerGuarded(bot, r, owner.dimension, behind(2), owner.location, "owner_catchup"); } catch {} } // queue3 step2: place ゲート共通ヘルパー経由 (無検査フォールバック廃止)
       return behind(2.5);
     }
     case "stay_anchor": { const anch = anchorOf(bot); if (anch && dp(bot, "cb_mode", "") === "stay" && (!anch.dim || anch.dim === bot.dimension.id)) return { x: anch.x, y: anch.y, z: anch.z }; return r.anchor || bot.location; } // BH-04: stay 中は DP の定位置を正とし、次元が違う場合は現在位置へ倒す。一時的な stay_anchor (取引・見張り等) は従来どおりメモリ側を使う
@@ -1789,8 +1789,7 @@ function movementWatchdog(bot, r, pos) {
   // queue3 step1 (basics-clip-audit, cycle0504): 区間検査つき統一ゲート。着地だけでなく間の列も見る。
   // go=そのまま / shift=壁の手前で止まる位置へ差し替え / hold=飛ばない (何も消費しない)。例外時は従来 dest のまま (ゲート障害で救済自体を止めない)。
   try { const gate = guardedTeleport(probeFor(bot.dimension), pos, dest, { mode: "hop" }); if (gate.action === "hold") return; if (gate.action === "shift" && gate.dest) dest = gate.dest; r.lastHopGate = { action: gate.action, why: gate.why || null, at: now }; } catch {}
-  let hopped = false;
-  try { bot.teleport(dest); const nl = bot.location; hopped = !!nl && Math.hypot(nl.x - dest.x, nl.z - dest.z) < 1.0 && Math.abs(nl.y - dest.y) < 2.0; } catch {}
+  const hopped = rescueTeleport(bot, r, dest, "hop", { verifyDest: true });
   if (!hopped) return; // 失敗 (例外・無言失敗): クールダウン/履歴/stuckSec/nav目標を全て保持し次サンプルで再試行
   r.lastHopAt = now; r.watchHist = []; r.stuckSec = 0;
   try { navClearGoal(navOf(bot, r)); } catch {}
@@ -1820,6 +1819,28 @@ function moveStepTeleport(bot, r, dest, yaw, kind) {
   r.moveStepTp.total += 1;
   r.moveStepTp.byKind[kind] = (r.moveStepTp.byKind[kind] || 0) + 1;
   r.moveStepTp.lastAt = Date.now();
+  return true;
+}
+// PHASE2-STEP1B: 救出・復旧系 (C分類) の teleport 発行入口。段1b で 3箇所
+// (watchdog hop / teleportNearOwnerGuarded / selfRescue relocate) を集約。
+// ゲート (isSafeTeleportDest / guardedTeleport hop / placeGateDest) は呼び出し側に残し、
+// 本関数は「ゲート通過済みの行き先へ発行する」ことだけを担う。通常入口 moveStepTeleport
+// とは分ける (通常側は段2で速度駆動へ差し替えるが、復旧側は例外として残すため寿命が違う)。
+// reason は必須: ホワイトリスト外 (未指定・未知) は発行せず false を返し、r.rescueTpBad へ
+// 記録する (fail-closed。呼び出し側は従来の失敗経路へそのまま落ちる)。
+// opts.dimension: 指定時は dimension 付きで発行する形 (owner 合流系)。
+// opts.verifyDest: 発行後に entity.location で到達を照合する (hop の無言失敗検出。
+// 照合式は従来 movementWatchdog 内の式と同一)。照合失敗は発行成功として数えない。
+// rescueTp は shadow カウンタ (記録のみ・判定に使わない)。戻り値: 成功 true / 失敗 false。
+const RESCUE_TP_REASONS = new Set(["hop", "owner_catchup", "owner_resummon", "owner_go_owner", "rescue_relocate"]);
+function rescueTeleport(entity, r, dest, reason, opts = {}) {
+  if (!RESCUE_TP_REASONS.has(reason)) {
+    if (r) { if (!r.rescueTpBad) r.rescueTpBad = { total: 0, lastReason: null, lastAt: 0 }; r.rescueTpBad.total += 1; r.rescueTpBad.lastReason = typeof reason === "string" ? reason : null; r.rescueTpBad.lastAt = Date.now(); }
+    return false;
+  }
+  try { if (opts && opts.dimension) entity.teleport(dest, { dimension: opts.dimension }); else entity.teleport(dest); } catch { return false; }
+  if (opts && opts.verifyDest) { const nl = entity.location; if (!nl || Math.hypot(nl.x - dest.x, nl.z - dest.z) >= 1.0 || Math.abs(nl.y - dest.y) >= 2.0) return false; }
+  if (r) { if (!r.rescueTp) r.rescueTp = { total: 0, byReason: {}, lastAt: 0, lastReason: null }; r.rescueTp.total += 1; r.rescueTp.byReason[reason] = (r.rescueTp.byReason[reason] || 0) + 1; r.rescueTp.lastAt = Date.now(); r.rescueTp.lastReason = reason; }
   return true;
 }
 // 現行方式の直接移動（nav のフォールバックとして温存）
@@ -1871,14 +1892,14 @@ function placeGateDest(dim, from, want) {
     return { dest: null, action: "hold", why: gate.why || null };
   } catch { return { dest: null, action: "hold", why: "gate_error" }; }
 }
-function teleportNearOwnerGuarded(entity, r, dim, want, ownerLoc) {
+function teleportNearOwnerGuarded(entity, r, dim, want, ownerLoc, reason) {
   const cands = [];
   const push = (v) => { if (v && !cands.some((c) => c.x === v.x && c.y === v.y && c.z === v.z)) cands.push(v); };
   push(safeSpotNear(dim, want)); push(ownerLoc ? safeSpotNear(dim, ownerLoc) : null); push(want); push(ownerLoc ? { ...ownerLoc } : null);
   for (const c of cands) {
     const g = placeGateDest(dim, entity.location, c);
     if (r) r.lastPlaceGate = { action: g.action, why: g.why || null, at: Date.now() };
-    if (g.dest) { try { entity.teleport(g.dest, { dimension: dim }); return true; } catch { continue; } } // cycle1400 a20 S-2: 1候補目の例外で諦めず次の候補を試す
+    if (g.dest) { if (rescueTeleport(entity, r, g.dest, reason, { dimension: dim })) return true; } // cycle1400 a20 S-2: 1候補目の例外で諦めず次の候補を試す
   }
   return false;
 }
@@ -2002,7 +2023,7 @@ function selfRescue(bot, r) {
   if (!r._rsqBroken) r._rsqBroken = new Map();
   const now = tick;
   const isColumnRisk = stuck.some((c) => { let b = null; try { b = dim.getBlock(c); } catch {} if (b && FALLING_BLOCK_IDS.has(b.typeId)) return true; const last = r._rsqBroken.get(`${c.x},${c.y},${c.z}`); return last !== undefined && now - last <= 8; });
-  const relocate = () => { const spot = safeSpotWide(dim, bot.location) || safeSpotNear(dim, bot.location, { upFirst: true }); if (!spot) return false; const g = placeGateDest(dim, bot.location, spot); if (!g.dest) return false; try { bot.teleport(g.dest); } catch { return false; } r.rescueCount = (r.rescueCount || 0) + 1; r.lastRescue = { via: "wide", at: now }; return true; }; // キュー4 R4-2 (cycle1518-a01): 移転先を place モード (crown hard) の共通ゲートへ通す。従来は無検査で crown の塞がった場所へ入れた。teleport 例外時は成功扱いせず掘削/no_spot 経路へ落とす
+  const relocate = () => { const spot = safeSpotWide(dim, bot.location) || safeSpotNear(dim, bot.location, { upFirst: true }); if (!spot) return false; const g = placeGateDest(dim, bot.location, spot); if (!g.dest) return false; if (!rescueTeleport(bot, r, g.dest, "rescue_relocate")) return false; r.rescueCount = (r.rescueCount || 0) + 1; r.lastRescue = { via: "wide", at: now }; return true; }; // キュー4 R4-2 (cycle1518-a01): 移転先を place モード (crown hard) の共通ゲートへ通す。従来は無検査で crown の塞がった場所へ入れた。teleport 例外時は成功扱いせず掘削/no_spot 経路へ落とす
   if (isColumnRisk && relocate()) { r.rescueNoSpot = null; r.rescueBackoffUntil = 0; return true; }
   let freed = true;
   for (const c of stuck) { if (!breakForPath(bot, r, c, { via: "rescue" })) { freed = false; break; } r._rsqBroken.set(`${c.x},${c.y},${c.z}`, now); }
@@ -5477,7 +5498,7 @@ world.afterEvents.itemUse.subscribe((ev) => {
     const exist = findBotEntity(p.id, true); // 二重召喚の防止をキャッシュ鮮度に依存させないため必ず実走査
     if (exist) {
       let moved = false;
-      try { const want = { x: p.location.x + 1, y: p.location.y, z: p.location.z + 1 }; moved = teleportNearOwnerGuarded(exist, rt(exist), p.dimension, want, p.location) === true; } catch {} // queue3 step2: place ゲート経由
+      try { const want = { x: p.location.x + 1, y: p.location.y, z: p.location.z + 1 }; moved = teleportNearOwnerGuarded(exist, rt(exist), p.dimension, want, p.location, "owner_resummon") === true; } catch {} // queue3 step2: place ゲート経由
       if (moved) noteSummonScan(rt(exist)); // POLISH-ANIM-SUMMONSCAN-01 (cycle1110): 再召喚が実際に移動したときだけ
       if (moved) { try { resetPlaceState(exist, rt(exist)); } catch {} say(p, exist, "ただいま。定位置は、あなたの隣です", true); } // v0.4.69: 呼ばれた場所から作業をやり直す (元の場所へ戻ろうとしない)
       else say(p, exist, "そちらへは、今は移れませんでした。作業は、今の場所で続けます", true); // cycle1400 a20 S-2: 移動失敗で作業状態を壊さない (resetPlaceState は成功時のみ)
@@ -5893,7 +5914,7 @@ function applyChatAct(p, bot, r, act) {
   if (act === "stay_anchor") { dps(bot, "cb_mode", "stay"); try { const bl = bot.location; setAnchor(bot, r, { x: bl.x, y: groundY(bot.dimension, bl.x, bl.z, bl.y, bl.y), z: bl.z }, bot.dimension.id); } catch { setAnchor(bot, r, { ...bot.location }, bot.dimension.id); } } // BH-04/BH-11: メニュー経路と同形に DP 保存＋地面寄せ
   if (act === "patrol_home") dps(bot, "cb_mode", "work");
   if (act === "return_home") { const h = homeOf(bot); const ep = homeEntryPoint(bot, h); if (ep) r.target = ep; }
-  if (act === "go_owner") { try { const want = { x: p.location.x + 1, y: p.location.y, z: p.location.z }; teleportNearOwnerGuarded(bot, r, p.dimension, want, p.location); } catch {} } // queue3 step2: place ゲート経由
+  if (act === "go_owner") { try { const want = { x: p.location.x + 1, y: p.location.y, z: p.location.z }; teleportNearOwnerGuarded(bot, r, p.dimension, want, p.location, "owner_go_owner"); } catch {} } // queue3 step2: place ゲート経由
 }
 function parserOrderToMission(o) {
   const t = o.target || {};
