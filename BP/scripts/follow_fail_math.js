@@ -8,15 +8,21 @@
 // (2) dist が開始時固定基準 followStartDist から 2.0 以上縮んだら進捗として畳む。
 // (3) signal/eligible の一過性 false は gap-hold+pause (上限10秒) で保持し、周期ちらつきで時計が消えない。
 // 持続 false は上限超過で従来どおり畳む。到達・移動進捗の畳みは gap 中でも即時。
+// FOLLOW-DISTPROGRESS-FOLDRESET-STARVE-01 是正 (cyc2620・統括裁定は案2+案1併用・上限3):
+// (4) dist 進捗の基準を「最小観測 dist (followBestDist) と前回畳み時点の best (followDistFoldRef)」へ移す。
+// (5) dist_progress 畳みには専用カウンタ followDistFolds の上限を設け、上限後は畳まず時計を継続させる。
+// dist 状態は progress/dist_progress 畳みでは消さず、到達・発火・gap上限超過・identity変更でのみ消す。
 export const FOLLOW_FAIL_LIMIT_MS = 45000;
-export const FOLLOW_ANCHOR_FOLD_LIMIT = 3; // FOLLOW-FAIL-ANCHOR-MOVE-STARVE-01 (cyc2615): dist_progress を伴わないアンカー畳みの連続上限 (統括裁定 cyc2616 で 3 回を採用)
+export const FOLLOW_ANCHOR_FOLD_LIMIT = 3;
+export const FOLLOW_DIST_FOLD_LIMIT = 3; // FOLLOW-DISTPROGRESS-FOLDRESET-STARVE-01: dist_progress 畳みの連続上限 // FOLLOW-FAIL-ANCHOR-MOVE-STARVE-01 (cyc2615): dist_progress を伴わないアンカー畳みの連続上限 (統括裁定 cyc2616 で 3 回を採用)
 export const FOLLOW_ARRIVE_DIST = 1.0; // nav_radius_math の follow 到達半径1と同値 (到達側は数えない)
 export const FOLLOW_DIST_PROGRESS = 2.0; // 開始時 dist からこの値以上縮んだら進捗 (cyc2503 A13 裁定で固定)
 export const FOLLOW_FAIL_GAP_GRACE_MS = 10000; // signal/eligible 一過性 false の保持上限 (cyc2503 A06)
 
 // state: { followFailSince, followFailKey, followFailAnchor, followFail, followNotifiedKey,
 //          followTrackId, followStartDist, followNotifiedAnchorKey, followFailGapSince, followFailGapKind,
-//          followAnchorFolds, followAnchorFoldKey } (rt の部分集合)
+//          followAnchorFolds, followAnchorFoldKey,
+//          followBestDist, followDistFoldRef, followDistFolds, followDistFoldKey } (rt の部分集合)
 // input: { eligible, signal, targetKey, dist, pos:{x,y,z}|null, partial, stuckSec, trackId?, dim? }
 // 戻り: { action: "none"|"tracking"|"fire"|"reset"|"suppressed"|"exit_silent", reason }
 // exit_silent (FOLLOW-SUPPRESSED-NOEXIT-01): 通知済みアンカーでの再未到達。通知は出さないが
@@ -28,8 +34,9 @@ export function noteFollowFail(state, input, nowMs) {
     const now = (typeof nowMs === "number" && Number.isFinite(nowMs)) ? nowMs : null;
     if (now === null || !input || typeof input !== "object") return { action: "none", reason: "invalid" };
     const foldsOf = () => (typeof state.followAnchorFolds === "number" && Number.isFinite(state.followAnchorFolds) && state.followAnchorFolds > 0) ? Math.floor(state.followAnchorFolds) : 0;
-    const clearTrack = (keepFolds = false) => { state.followFailSince = 0; state.followFailKey = ""; state.followFailAnchor = null; state.followTrackId = ""; state.followStartDist = null; state.followFailGapSince = 0; state.followFailGapKind = ""; if (!keepFolds) { state.followAnchorFolds = 0; state.followAnchorFoldKey = ""; } };
-    const fold = (reason) => { clearTrack(reason === "progress"); return { action: "reset", reason }; };
+    const distFoldsOf = () => (typeof state.followDistFolds === "number" && Number.isFinite(state.followDistFolds) && state.followDistFolds > 0) ? Math.floor(state.followDistFolds) : 0;
+    const clearTrack = (keepFolds = false, keepDist = false) => { state.followFailSince = 0; state.followFailKey = ""; state.followFailAnchor = null; state.followTrackId = ""; state.followStartDist = null; state.followFailGapSince = 0; state.followFailGapKind = ""; if (!keepFolds) { state.followAnchorFolds = 0; state.followAnchorFoldKey = ""; } if (!keepDist) { state.followBestDist = null; state.followDistFoldRef = null; state.followDistFolds = 0; state.followDistFoldKey = ""; } };
+    const fold = (reason) => { clearTrack(reason === "progress", reason === "progress" || reason === "dist_progress"); return { action: "reset", reason }; };
     const key = typeof input.targetKey === "string" ? input.targetKey : "";
     const identity = (typeof input.trackId === "string" && input.trackId) ? input.trackId : key;
     const dim = typeof input.dim === "string" ? input.dim : "";
@@ -56,8 +63,19 @@ export function noteFollowFail(state, input, nowMs) {
         if (foldsOf() >= FOLLOW_ANCHOR_FOLD_LIMIT) { /* capped: fallthrough */ }
         else { state.followAnchorFolds = foldsOf() + 1; state.followAnchorFoldKey = identity; return fold("progress"); }
       }
-      // dist が開始時基準から 2.0 以上縮んだ = 進捗 (主人が近づいた場合も含む)
-      if (distOk && typeof state.followStartDist === "number" && state.followStartDist - input.dist >= FOLLOW_DIST_PROGRESS) return fold("dist_progress");
+      // dist 進捗 (FOLLOW-DISTPROGRESS 是正・案2+案1): 基準は最小観測 dist (best)。
+      // 畳みは ref (前回畳み時点の best) から best が 2.0 以上更新されたときだけとし、
+      // 専用カウンタの上限到達時は畳まず resumeCheck へ落として時計を継続させる。
+      if (distOk && typeof state.followDistFoldRef !== "number") {
+        state.followBestDist = (typeof state.followStartDist === "number") ? Math.min(state.followStartDist, input.dist) : input.dist;
+        state.followDistFoldRef = (typeof state.followStartDist === "number") ? state.followStartDist : state.followBestDist;
+        state.followDistFoldKey = identity;
+      }
+      if (distOk && (typeof state.followBestDist !== "number" || input.dist < state.followBestDist)) state.followBestDist = input.dist;
+      if (distOk && typeof state.followDistFoldRef === "number" && typeof state.followBestDist === "number" && state.followDistFoldRef - state.followBestDist >= FOLLOW_DIST_PROGRESS) {
+        if (distFoldsOf() >= FOLLOW_DIST_FOLD_LIMIT) { /* capped: fallthrough */ }
+        else { state.followDistFolds = distFoldsOf() + 1; state.followDistFoldKey = identity; state.followDistFoldRef = state.followBestDist; return fold("dist_progress"); }
+      }
     } else if (distOk && input.dist <= FOLLOW_ARRIVE_DIST) {
       if (state.followNotifiedKey) state.followNotifiedKey = "";
       if (state.followNotifiedAnchorKey) state.followNotifiedAnchorKey = "";
@@ -87,6 +105,7 @@ export function noteFollowFail(state, input, nowMs) {
       // foldKey 一致) ではカウンタを保持する。それ以外の新規開始は foldKey が消えているか
       // identity が違うため 0 から始まる (到達/dist_progress/発火後の開始を含む)。
       if (state.followAnchorFoldKey !== identity) { state.followAnchorFolds = 0; state.followAnchorFoldKey = ""; }
+      if (state.followDistFoldKey !== identity) { state.followDistFolds = 0; state.followDistFoldKey = ""; state.followBestDist = distOk ? input.dist : null; state.followDistFoldRef = distOk ? input.dist : null; }
       state.followFailSince = now; state.followTrackId = identity; state.followFailKey = key;
       state.followFailAnchor = input.pos ? { x: input.pos.x, y: input.pos.y, z: input.pos.z } : null;
       state.followStartDist = distOk ? input.dist : null;
@@ -100,7 +119,7 @@ export function noteFollowFail(state, input, nowMs) {
 function resumeCheck(state, input, now, identity, key, anchorKeyOf, distOk, clearTrack) {
   if (now - state.followFailSince < FOLLOW_FAIL_LIMIT_MS) return { action: "tracking", reason: "waiting" };
   const aKey = anchorKeyOf();
-  const foldTrack = () => { if (typeof clearTrack === "function") clearTrack(false); else { state.followFailSince = 0; state.followFailKey = ""; state.followFailAnchor = null; state.followTrackId = ""; state.followStartDist = null; state.followFailGapSince = 0; state.followFailGapKind = ""; state.followAnchorFolds = 0; state.followAnchorFoldKey = ""; } };
+  const foldTrack = () => { if (typeof clearTrack === "function") clearTrack(false); else { state.followFailSince = 0; state.followFailKey = ""; state.followFailAnchor = null; state.followTrackId = ""; state.followStartDist = null; state.followFailGapSince = 0; state.followFailGapKind = ""; state.followAnchorFolds = 0; state.followAnchorFoldKey = ""; state.followBestDist = null; state.followDistFoldRef = null; state.followDistFolds = 0; state.followDistFoldKey = ""; } };
   const notified = aKey ? (state.followNotifiedAnchorKey === aKey) : !!(state.followNotifiedKey && state.followNotifiedKey === key);
   if (notified) {
     // FOLLOW-SUPPRESSED-NOEXIT-01: 通知の抑止と出口の抑止を分離する。通知済みキーは保持し

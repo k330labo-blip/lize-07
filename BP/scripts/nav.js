@@ -409,6 +409,8 @@ export function createNav(probe, opts = {}) {
     openedDoors: [],        // 閉め待ちの扉 [{x,y,z}]
     forceRepath: true,
     destBlocked: false,     // BASICS-04案2: 直近tickで行き先が塞がっていたか (スタック降格の迂回防止)
+    blockedSec: 0,          // NAV-DYNBLOCK-STAY-NOEXIT-01
+    blockedRebuilds: 0,     // NAV-DYNBLOCK-STAY-NOEXIT-01 (上限1)
   };
 }
 
@@ -434,6 +436,7 @@ export function navSetGoal(nav, goal, opts = {}) {
     if (!near) {
       nav.repaths = 0;
       nav.stuckSec = 0;
+      nav.blockedSec = 0; nav.blockedRebuilds = 0; // NAV-DYNBLOCK-STAY-NOEXIT-01
       nav.partialGoal = false;
       nav.forceRepath = true;
       nav.mode = "path";
@@ -445,6 +448,7 @@ export function navSetGoal(nav, goal, opts = {}) {
 
 export function navClearGoal(nav) {
   nav.goal = null; nav.goalKey = ""; nav.mode = "idle"; nav.partialGoal = false;
+  nav.blockedSec = 0; nav.blockedRebuilds = 0; // NAV-DYNBLOCK-STAY-NOEXIT-01
   walkerSetPath(nav.walker, [], null);
 }
 
@@ -510,7 +514,7 @@ export function navTick(nav, pos, dtSec, opts = {}) {
   // --- スタック検出（仕様 §5.3：1秒で再探索、それでもダメなら direct） ---
   // BASICS-04案2: 行き先が塞がっている間はスタック扱いにしない (stay-move で静止するのが正解で、
   // ここで加算すると約2秒で無検査の direct へ降格し、塞がったセルを結局踏む)。
-  if (nav.destBlocked) nav.stuckSec = 0;
+  if (nav.destBlocked && nav.blockedRebuilds === 0) nav.stuckSec = 0; // NAV-DYNBLOCK-STAY-NOEXIT-01
   if (nav.lastPos) {
     const moved = Math.hypot(pos.x - nav.lastPos.x, (typeof nav.lastPos.y === "number" ? pos.y - nav.lastPos.y : 0), pos.z - nav.lastPos.z); // queue0-A bug1 (cycle1728): 3D moved
     if (moved < 0.05 && ((typeof nav.goal?.y === "number" && nav.lastPos && typeof nav.lastPos.y === "number" ? Math.hypot(goalDist, pos.y - nav.goal.y) : goalDist) > 1.4 || (nav.partialGoal && !nav.destBlocked && !out.arrived))) nav.stuckSec += dtSec; else nav.stuckSec = 0; // queue0-A bug1 (cycle1728): 3D goal distance / NAV-NEAR-BAND-01 (cyc2490): 加算ゲート >1.4 へ統一し帯1.5-2.0の不発を解消、partial は距離によらず加算
@@ -553,6 +557,8 @@ export function navTick(nav, pos, dtSec, opts = {}) {
   };
   const blockedStay = (kind, yawHint) => {
     nav.destBlocked = true;
+    nav.blockedSec += dtSec; // NAV-DYNBLOCK-STAY-NOEXIT-01
+    if (nav.blockedSec >= 1.0 && nav.blockedRebuilds === 0 && !nav.building) { nav.building = createGrid(pcx, pcz, pos.y); nav.blockedRebuilds++; nav.blockedSec = 0; }
     // 再探索は既存の最短間隔に乗せる (毎tickの A* 再実行を防ぐ)。unknown は待てば回復しうるため予約しない。
     if (kind !== "unknown" && nav.stepsSinceRepath >= NAV.REPATH_MIN_STEPS) nav.forceRepath = true;
     out.move = { x: pos.x, y: pos.y, z: pos.z, yaw: yawHint ?? w.yaw };
@@ -567,6 +573,7 @@ export function navTick(nav, pos, dtSec, opts = {}) {
   const stepKind = step.pos ? stepDestBlock(nav.probe, step.pos) : null;
   if (stepKind === "blocked" || stepKind === "door_hard" || stepKind === "unknown") return blockedStay(stepKind, step.pos?.yaw);
   if (stepKind === "door") synthDoor(step.pos);
+  nav.blockedSec = 0; nav.blockedRebuilds = 0; // NAV-DYNBLOCK-STAY-NOEXIT-01
   nav.destBlocked = false;
   if (step.pos) out.move = step.pos;
   // 経路を歩き切ったが到達圏外のケースは、次tick以降の pathEmpty 判定が

@@ -367,7 +367,7 @@ function rt(bot) {
     nav: null, navDim: null, navMode: "direct", mission: undefined, missionKills: 0, deliveredFlag: false, conv: null, fallbackStreak: 0, lastCtx: null, lastChatAt: 0, lastPraiseAt: 0, lastDangerAt: 0, sideState: { cooldowns: {}, now: 0 }, sideTask: null, sideChase: null, sideHeldTask: null, sideContinuation: false, mTargetLoc: null, mTargetType: null, mTargetEntity: null, mTargetKind: null, mFound: false, mAtReturn: false, mScan: null, percOpps: [], buildPlan: null, hyst: null, suspendNotified: false, usedHonesty: [],
     lastAmbientAt: 0, equipCore: null, equipRestored: false, equipChanged: null, equipChangedAt: 0, equipFromOwner: false, justHealedAt: 0, lastAmmoCount: 0, lastHealCount: 0,
     // v0.3.9: 飛行・目標固定・ウォッチドッグ
-    fly: null, flyDim: null, flyMode: "ground", ownerPosCache: null, moveTracker: null, moveDim: null, moveState: null, moveEvents: [], surfacebreathState: null, workglanceState: null, workglanceSeenAt: 0, chestglanceState: null, lastChestGlance: null, // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行 (状態は遅延生成 createChestGlanceState) catchsightState: null, catchsightPrevItemIds: null, catchsightPending: [], lastCatchSight: null, toolcheckState: null, loadpostureState: null, partnercheckState: null, ownerreturnState: null, idleState: null, lastIdle: null, idleSinceMs: null, idleAnchor: null, toolcheckSample: null, mTargetKey: "", mTargetSince: 0, mLastHave: -1, mBanKey: "", mBanUntil: 0, takeBan: null, pickupBanKey: "", pickupBanSince: 0, pickupBanBest: -1, watchHist: [], watchAt: 0, lastHopAt: 0, followFailSince: 0, followFailKey: "", followFailAnchor: null, followFail: null, followNotifiedKey: "", followTrackId: "", followStartDist: null, followNotifiedAnchorKey: "", followFailGapSince: 0, followFailGapKind: "", followAnchorFolds: 0, followAnchorFoldKey: "",
+    fly: null, flyDim: null, flyMode: "ground", ownerPosCache: null, moveTracker: null, moveDim: null, moveState: null, moveEvents: [], surfacebreathState: null, workglanceState: null, workglanceSeenAt: 0, chestglanceState: null, lastChestGlance: null, // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 記録のみ先行 (状態は遅延生成 createChestGlanceState) catchsightState: null, catchsightPrevItemIds: null, catchsightPending: [], lastCatchSight: null, toolcheckState: null, loadpostureState: null, partnercheckState: null, ownerreturnState: null, idleState: null, lastIdle: null, idleSinceMs: null, idleAnchor: null, toolcheckSample: null, mTargetKey: "", mTargetSince: 0, mLastHave: -1, mBanKey: "", mBanUntil: 0, takeBan: null, pickupBanKey: "", pickupBanSince: 0, pickupBanBest: -1, watchHist: [], watchAt: 0, lastHopAt: 0, followFailSince: 0, followFailKey: "", followFailAnchor: null, followFail: null, followNotifiedKey: "", followTrackId: "", followStartDist: null, followNotifiedAnchorKey: "", followFailGapSince: 0, followFailGapKind: "", followAnchorFolds: 0, followAnchorFoldKey: "", followBestDist: null, followDistFoldRef: null, followDistFolds: 0, followDistFoldKey: "",
     // v0.4.0: 長期自律タスク
     longtask: undefined, ltLegActive: false, mineLeg: null, mineDir: null, spiral: null, d2Anchor: null, // 0-D2 G2: 螺旋入口は tunnel と分離して保持 (破棄は abandonTunnel/resetPlaceState 等)
     // v0.4.1: 失敗記録・装備破損の監視
@@ -6283,25 +6283,30 @@ function handleChatMessage(p, rawIn) {
   if (und?.features?.praise) r.lastPraiseAt = now;
   const ctx = r.lastCtx || buildContext(bot, p).ctx;
 
+  // GATE-CANCEL-3STATE-01 (cyc2620): 中止は mission の状態でなく「畳む対象があるか」で届ける。従来の3分岐は longtask との組合せで届かない・残る欠陥があったため統一する
+  if ((r.mission || r.longtask || r.pendingConditionOrder) && gateCancel(und?.normalized || raw).fire) {
+    const hadMission = !!r.mission, hadLongtask = !!r.longtask, hadPending = !!r.pendingConditionOrder;
+    const onlyPending = !hadMission && !hadLongtask && hadPending;
+    if (onlyPending) {
+      clearPendingCondition(bot, r);
+      system.run(() => { say(p, bot, "分かりました。条件の指示は取り下げました", true); try { conv.hear(raw, "pending_condition_cancel"); } catch {} });
+    } else {
+      system.run(() => {
+        cancelMission(bot, p, r, hadLongtask && !hadMission);
+        if (hadLongtask) abortLongTask(bot, p, r);
+        if (hadLongtask && !hadMission) say(p, bot, "指示、中止しました。……今の作業はここまでです", true);
+        try { conv.hear(raw, "mission_cancel"); } catch {}
+      });
+    }
+    return;
+  }
   // ① ミッション操作コマンド（調停より優先）
   if (r.mission && r.mission.status === "active") {
-    if (gateCancel(und?.normalized || raw).fire) { system.run(() => { cancelMission(bot, p, r); try { conv.hear(raw, "mission_cancel"); } catch {} }); return; }
     if (/進捗|どうなってる|状況は/.test(raw)) {
       const s = missionSummary(r.mission); const cs = s?.currentStep;
       system.run(() => { say(p, bot, `進捗です。${nameOfItem(s.target)}${cs ? ` ${cs.have}/${cs.need}` : ""}。段階は ${s.stepsDone}/${s.stepsTotal} まで進んでいます`, true); try { conv.hear(raw, "mission_status"); } catch {} });
       return;
     }
-  }
-  // PENDING-CANCEL-SUSPENDED-GAP-01: suspended は① (active 限定) と①.4 (!mission) の両方から落ち、中止が届かなかった。単発の suspended に限り cancelMission (保留も畳む) へ届ける
-  if (!r.longtask && r.mission && r.mission.status === "suspended" && gateCancel(und?.normalized || raw).fire) {
-    system.run(() => { cancelMission(bot, p, r); try { conv.hear(raw, "mission_cancel"); } catch {} });
-    return;
-  }
-  // ①.4 E-02: 仕事が無く条件保留だけがある状態でも、中止発話で保留を取り下げられる出口
-  if (!r.mission && r.pendingConditionOrder && gateCancel(und?.normalized || raw).fire) {
-    clearPendingCondition(bot, r);
-    system.run(() => { say(p, bot, "分かりました。条件の指示は取り下げました", true); try { conv.hear(raw, "pending_condition_cancel"); } catch {} });
-    return;
   }
   // 0-F3 (cyc2003): ネザーゲート/ポータルの建築は未対応。知識説明へ流して受理したように見せず、
   // できない部分 (フレーム設置・点火・次元移動) をその場で明示する (0-C7 原則)。質問形は対象外。
