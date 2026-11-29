@@ -285,7 +285,7 @@ function hpOfMeasured(e) { try { const h = e.getComponent("minecraft:health"); i
 const SUSPEND_RESUME_WAIT_MS = 180000;
 const PLAIN_SUSPEND_WAIT_MS = 600000; // cycle0606: 単発 suspended 6理由の期限 (10分)。再開でなく終了掃除への出口
 const PLAIN_SUSPEND_REASONS = new Set(["hostile_stuck", "cannot_return", "no_progress", "cannot_reach_area", "target_not_found", "unknown_step"]);
-const F1_NO_PROGRESS_RESUME_LIMIT = 3; // cycle0033 F1: progress-less resume cutoff
+const F1_NO_PROGRESS_RESUME_LIMIT = 3; const F1_NO_PROGRESS_MS = 90000; // F1-TIME-01: 実進捗なし90秒で打ち切り // cycle0033 F1: progress-less resume cutoff
 const F1_SUSPEND_TOTAL_BACKSTOP = 30; // cycle0033 F1: backstop via persisted suspendCount // RR-05: cannot_recover の回復待ち上限 (出口のない恒久 suspended を作らない)
 // RR-05 (cycle1303): cannot_recover で suspended な mission の再開/待ち/期限切れを集約する唯一の担い手。
 // 戻り値: null=対象外 / "resumed"=HP実測で比>=0.5 を確認し再開 / "waiting"=期限内は破棄しない / "expired"=期限超過 (終了掃除は呼び出し側の文脈別)
@@ -319,11 +319,15 @@ function f1ProgressSnap(bot, r) {
 }
 function f1Progressed(prev, cur) { return cur.leg !== prev.leg || cur.step !== prev.step || cur.have > prev.have || cur.banked > prev.banked || cur.tSteps > prev.tSteps || cur.sK > prev.sK || cur.y < prev.y; }
 function f1ResumeDecision(bot, r) {
-  const m = r.mission, cur = f1ProgressSnap(bot, r), prev = r.f1ProgSnap || null;
-  if (!prev) { r.f1ProgSnap = cur; r.f1NoProgResumes = 0; return (m.suspendCount || 0) >= F1_SUSPEND_TOTAL_BACKSTOP ? "terminate" : "resume"; }
-  if (f1Progressed(prev, cur)) { r.f1NoProgResumes = 0; m.suspendCount = 0; } else r.f1NoProgResumes = (r.f1NoProgResumes || 0) + 1;
-  r.f1ProgSnap = { ...cur, y: Math.min(prev.y, cur.y), tSteps: Math.max(prev.tSteps, cur.tSteps), sK: Math.max(prev.sK, cur.sK) };
-  return r.f1NoProgResumes >= F1_NO_PROGRESS_RESUME_LIMIT ? "terminate" : "resume";
+  // F1-TIME-01 (v0.5.269): 回数でなく「最後の実進捗からの経過時間」で打ち切る。保留→再開は毎秒回るため、
+  // 回数3では1段に数秒かかる掘削 (土・石の螺旋) の途中で打ち切られていた。破壊成功も進捗に数える。
+  const m = r.mission, now = Date.now(), cur = f1ProgressSnap(bot, r), prev = r.f1ProgSnap || null;
+  const lb = r.lastBreak; cur.breakAt = (lb && lb.ok === true && typeof lb.at === "number") ? lb.at : 0;
+  if (!prev) { r.f1ProgSnap = cur; r.f1NoProgResumes = 0; r.f1ProgAt = now; return (m.suspendCount || 0) >= F1_SUSPEND_TOTAL_BACKSTOP ? "terminate" : "resume"; }
+  if (f1Progressed(prev, cur) || cur.breakAt > (prev.breakAt || 0)) { r.f1NoProgResumes = 0; m.suspendCount = 0; r.f1ProgAt = now; } else r.f1NoProgResumes = (r.f1NoProgResumes || 0) + 1;
+  r.f1ProgSnap = { ...cur, y: Math.min(prev.y, cur.y), tSteps: Math.max(prev.tSteps, cur.tSteps), sK: Math.max(prev.sK, cur.sK), breakAt: Math.max(prev.breakAt || 0, cur.breakAt) };
+  if (!r.f1ProgAt) r.f1ProgAt = now;
+  return now - r.f1ProgAt > F1_NO_PROGRESS_MS ? "terminate" : "resume";
 }
 function groundY(dim, x, z, fallback, refY) {
   // BASICS-01: 現在Y近傍の床探索 (窓は fly.js groundNear と同じ +3/-8)。最上部ブロック
@@ -2542,6 +2546,64 @@ function shouldTunnel(bot, r, loc) {
   if (r.tunnel && r.tunnel.key === `${loc.x},${loc.y},${loc.z}`) return true;                       // 掘り始めたら続ける
   return !workStandPoint(bot, loc) || isUnderground(bot, loc);
 }
+// LIQUID-STAND-ESCAPE-01 (v0.5.269): 水・溶岩の上/中で採掘系の処理が止まる問題の一般解。
+// 液体判定は水・溶岩を区別せず (isLiquid または typeId)、乾いた立ち位置 (足・頭が空気、足元が液体でない固体、
+// 足・足元の水平4近傍に液体なし) を近傍から探して退避する。採掘の起点を液体の上に置かない。
+function cellLiquidAt(dim, x, y, z) { try { const b = dim.getBlock({ x, y, z }); if (!b) return null; if (b.isLiquid) return true; const id = b.typeId || ""; return (/(^|:)(flowing_)?(water|lava)$/.test(id)); } catch { return null; } }
+function standOnLiquid(dim, pos) {
+  const x = Math.floor(pos.x), y = Math.floor(pos.y), z = Math.floor(pos.z);
+  return cellLiquidAt(dim, x, y, z) === true || cellLiquidAt(dim, x, y - 1, z) === true;
+}
+function dryStandOk(dim, x, y, z) {
+  try {
+    const f = dim.getBlock({ x, y, z }), h = dim.getBlock({ x, y: y + 1, z }), b = dim.getBlock({ x, y: y - 1, z });
+    if (!f || !h || !b) return false;
+    if (f.typeId !== "minecraft:air" || h.typeId !== "minecraft:air") return false;
+    if (b.isLiquid || !solidOfTypeId(b.typeId)) return false;
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { if (cellLiquidAt(dim, x + dx, y, z + dz) === true || cellLiquidAt(dim, x + dx, y - 1, z + dz) === true) return false; }
+    return true;
+  } catch { return false; }
+}
+function findDryStand(dim, near, radius = 8) {
+  const cx = Math.floor(near.x), cy = Math.floor(near.y), cz = Math.floor(near.z);
+  for (let rr = 1; rr <= radius; rr++) {
+    let best = null;
+    for (let dx = -rr; dx <= rr; dx++) for (let dz = -rr; dz <= rr; dz++) {
+      if (Math.max(Math.abs(dx), Math.abs(dz)) !== rr) continue;
+      for (const dy of [0, 1, -1, 2, -2, 3]) {
+        if (dryStandOk(dim, cx + dx, cy + dy, cz + dz)) { const d = Math.hypot(dx, dz) + Math.abs(dy) * 0.5; if (!best || d < best.d) best = { x: cx + dx + 0.5, y: cy + dy, z: cz + dz + 0.5, d }; break; }
+      }
+    }
+    if (best) return { x: best.x, y: best.y, z: best.z };
+  }
+  return null;
+}
+// 採掘系の作業中に液体の上/中で一定時間動けていなければ、対象を見切って乾いた場所へ退避する。
+// 戻り値 true の間は退避移動中 (呼び出し側が r.target を退避先へ固定する)。
+function tickLiquidEscape(bot, owner, r) {
+  try {
+    const now = Date.now(), pos = bot.location, dim = bot.dimension;
+    const busy = (r.mission && r.mission.status === "active") || r.longtask;
+    if (r.liquidEscape) {
+      const e = r.liquidEscape;
+      if (!busy || now > e.until || Math.hypot(pos.x - e.dest.x, pos.z - e.dest.z) < 1.0) { r.liquidEscape = null; }
+      else return true;
+    }
+    if (!busy || !standOnLiquid(dim, pos)) { r.liquidSince = null; return false; }
+    if (!r.liquidSince || Math.hypot(pos.x - r.liquidSince.x, pos.z - r.liquidSince.z) > 3) { r.liquidSince = { at: now, x: pos.x, z: pos.z }; return false; } // 渡っている最中 (動けている) は退避しない
+    if (now - r.liquidSince.at < 4000) return false;
+    r.liquidSince = null;
+    // 今の対象・掘進状態を畳む (同じ場所へ戻らないよう対象は短期 ban)
+    try { if (r.mTargetLoc) { r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = now + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = now; } } catch {}
+    r.work = null; r.tunnel = null; r.d2Anchor = null; r.spiral = null; r.mineDir = null;
+    const dest = findDryStand(dim, pos, 10);
+    noteFail(bot, "liquid:stand_escape", new Error(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} dest=${dest ? "ok" : "none"}`));
+    if (!dest) { r.mineLeg = null; return false; }
+    r.liquidEscape = { dest, until: now + 12000 };
+    if (!r.liquidWarnAt || now - r.liquidWarnAt > 60000) { r.liquidWarnAt = now; try { say(owner, bot, "足元が水や溶岩で掘れません。乾いた場所へ移ってやり直します", true); } catch {} }
+    return true;
+  } catch { return false; }
+}
 function lavaNear(dim, c) {
   for (const [dx, dy, dz] of [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) {
     try { const b = dim.getBlock({ x: c.x + dx, y: c.y + dy, z: c.z + dz }); if (b && b.typeId.includes("lava")) return true; } catch {}
@@ -2604,10 +2666,13 @@ function tickTunnel(bot, owner, r, ctx, goal) {
   if (hd > 6) {
     if (r.tunnelPath && r.tunnelPath.length) { r.tunnelExiting = true; r.target = { ...r.tunnelPath[r.tunnelPath.length - 1] }; return; } // まず掘った道をたどって地上へ
     if (!isUnderground(bot, { x: bx, y: by, z: bz })) {
-      let topY = goal.y; try { const top = dim.getTopmostBlock({ x: goal.x, z: goal.z }); if (top) topY = top.location.y + 1; } catch {}
+      let topY = goal.y, topLiquid = false; try { const top = dim.getTopmostBlock({ x: goal.x, z: goal.z }); if (top) { topY = top.location.y + 1; topLiquid = !!top.isLiquid || /(water|lava)$/.test(top.typeId || ""); } } catch {}
+      let dryHere = false; if (topLiquid) { const ds = r.tunnel.dryStand || (r.tunnel.dryStand = findDryStand(dim, { x: goal.x, y: topY, z: goal.z }, 8)); if (!ds) { abandonTunnel(bot, owner, r, "LIQUID"); return; } if (Math.hypot(pos.x - ds.x, pos.z - ds.z) > 1.2) { r.target = ds; if (r.tunnel.bestHd === undefined || hd < r.tunnel.bestHd - 1) { r.tunnel.bestHd = hd; r.mTargetSince = Date.now(); } return; } dryHere = true; } // LIQUID-STAND-ESCAPE-01: 真上が水面・溶岩面なら、その上ではなく近くの乾いた地面から掘る
+      if (!dryHere) {
       r.target = { x: goal.x + 0.5, y: Math.max(topY + 1.2, pos.y), z: goal.z + 0.5 };
       if (r.tunnel.bestHd === undefined || hd < r.tunnel.bestHd - 1) { r.tunnel.bestHd = hd; r.mTargetSince = Date.now(); } // 近づいている間は「進捗あり」
       return;
+      }
     }
   }
   let next, cells, spiralOff = false;
@@ -2892,7 +2957,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
   const m = createMission(mo, null);
   try { m.baseForbiddenTargets = baseFb579.map((x) => normForbiddenId(x)).filter((x) => typeof x === "string" && x); } catch {} // v0.5.79: base を mission 本体へ保持 (persistMission の JSON に同梱される)
   try { r.requestedTool = mo.tool ?? null; } catch {} // 0-C4 (cyc2020): 道具指定を実行側の参照点として保持する (mission.order.tool と二重に残し、装備選択の読み手が参照できるようにする)
-  r.mission = m; r.missionKills = 0; try { if (r.huntHits instanceof Map) r.huntHits.clear(); else r.huntHits = new Map(); } catch {} r.suspendNotified = false; r.f1ProgSnap = null; r.f1NoProgResumes = 0; r.mFound = false; r.sideTask = null; r.veinCands = []; r.treeCands = []; // 0-D1: 鉱脈候補は mission 単位 (前 mission の残りを持ち越さない) / 0-D3 R1: 木候補も同様 / F1-RESET-01 (v0.5.270, Claude Code版の統合): F1 進捗スナップショットと無進捗カウンタも mission 単位 (前 mission の最良記録 (y最小・歩数最大へラチェット) を引きずると、新しい mission が開始直後から無進捗扱いになり打ち切られる)
+  r.mission = m; r.missionKills = 0; try { if (r.huntHits instanceof Map) r.huntHits.clear(); else r.huntHits = new Map(); } catch {} r.suspendNotified = false; r.f1ProgSnap = null; r.f1NoProgResumes = 0; r.f1ProgAt = 0; r.liquidRelocs = 0; r.liquidEscape = null; r.mFound = false; r.sideTask = null; r.veinCands = []; r.treeCands = []; // 0-D1: 鉱脈候補は mission 単位 (前 mission の残りを持ち越さない) / 0-D3 R1: 木候補も同様 / F1-RESET-01 (v0.5.270, Claude Code版の統合): F1 進捗スナップショットと無進捗カウンタも mission 単位 (前 mission の最良記録 (y最小・歩数最大へラチェット) を引きずると、新しい mission が開始直後から無進捗扱いになり打ち切られる)
   // POLISH-ANIM-ORDERLOOK-01 feeder: 指示受理の辺で一度だけ発火を記録する (表示層のみ・実機確認待ち)
   try { if (announce && owner) { if (!r.orderlookState) r.orderlookState = createOrderLookState(); const oo = noteOrderAccepted(r.orderlookState, { nowMs: Date.now(), dist: dist(bot.location, owner.location), suppressed: false, danger: false, falling: r.selfFalling === true }); r.orderlookState = oo.state; if (oo.fired) r.lastOrderLook = { at: Date.now() }; } } catch {}
   r.withdrawBlocked = new Set(); r.withdrawCooldownUntil = 0; r.withdrawTargetKey = null; // Phase2 WITHDRAW Step B: 試行済み情報は mission 単位で初期化
@@ -2915,6 +2980,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
 // Phase3 stale是正 F2 (v0.4.22, cycle1301 A05/A16): ミッション終了・差替時に計画系レコードを無効化する。残留した allow を将来の読み手が使う事故を防ぐ (記録の掃除のみ、分岐には使わない)。
 function clearPlanRecords(r) { try { r.planRunner?.cancelCurrent("superseded"); } catch {} try { r.toolNeed = null; r.lastPlan = null; r.lastPlanGate = null; r.lastPlanGateP3 = null; r.lastPlanRevalP4 = null; r.lastPlanGateUnified = null; r.lastPlanRevalFull = null; r.lastPlanRevalAdopt = null; r.lastPlanRevalFullAdopt = null; r.lastPlanGateUnifiedAdopt = null; r.lastGoal = null; r.lastPlanInspect = null; r.lastPlanAt = 0; r.planAdoptSeen = null; r.planAdoptShieldUsedFor = null; r.lastPlanAdoptEffect = null; r.tracePlanSeen = null; r.traceActSeen = null; } catch {} }
 function finishMission(bot, owner, r) {
+  const finishedLegOnly = !!r.mission?.order?.legsOnly; // GEARSET-LEG-CHAIN-01 (v0.5.269): 長期タスクの工程ミッション完了では一式の次部位を始めない
   const prevWin = r.mission?.order?.constraints?.window || null; // WINDOW-END-CHAINPHASE-SCOPE-01 (cyc2432): mission を畳む前に window を捕捉し、次部位へ継承する
   r.mission = null; clearPlanRecords(r);
   r.tunnel = null; r.d2Anchor = null; // TUNNELEXIT-STALE-TUNNEL-01 (cyc2402): 終了経路で掘進状態を畳む (tunnelPath は帰還のため残す。残留すると exitTunnelIfNeeded の !r.tunnel が恒久的に偽になり帰還も clearPathAhead の救済も閉じる)
@@ -2933,7 +2999,7 @@ function finishMission(bot, owner, r) {
   } catch {}
   // 0-F2 (cyc2003): 防具一式の残り部位があれば次を開始する (完了した部位は再開しない)
   try {
-    if (Array.isArray(r.pendingGearSet) && r.pendingGearSet.length && owner) {
+    if (Array.isArray(r.pendingGearSet) && r.pendingGearSet.length && owner && !finishedLegOnly && !r.longtask) {
       const next = r.pendingGearSet.shift();
       if (!r.pendingGearSet.length) r.pendingGearSet = null;
       savePendingGearSet(bot, r); // 0-F R-2 (cyc2379): 消費後の残りを保存し直す (再読込で残りが消えない)
@@ -3196,6 +3262,8 @@ function tickBranchMine(bot, owner, r, ctx) {
   };
   const pos = bot.location, dim = bot.dimension;
   const targetY = leg.depth;
+  // LIQUID-STAND-ESCAPE-01: 液体の上/中から潜り始めない。乾いた立ち位置へ移ってから起点を作る
+  try { if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = findDryStand(dim, pos, 10); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {}
   const digAt = (x, y, z) => {
     let b = null; try { b = dim.getBlock({ x, y, z }); } catch {}
     // INSPECT P0 (v0.4.19): 未読セル (!b / 読み取り例外) は空洞ではない。"unknown" として区別し、降下・前進・掘削の根拠にしない
@@ -3311,6 +3379,7 @@ function tickBranchMine(bot, owner, r, ctx) {
         if (res === "tool") { r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // cycle0922: 道具不足は方向転換では解けないため leg を畳む (toolNeed は tickWork が記録)
         if (res === "unknown") { holdUnknown(); return; }
         if (res === "held") { holdHeld(); return; } // M-1051-1 (cycle1153)
+        if (res === "liquid") { r.spiral = null; r.liquidRelocs = (r.liquidRelocs || 0) + 1; const ds = r.liquidRelocs <= 3 ? findDryStand(dim, { x: pos.x + (Math.floor(pos.x) - c.x) * 4, y: pos.y, z: pos.z + (Math.floor(pos.z) - c.z) * 4 }, 10) : null; if (ds) { r.target = ds; return; } } // LIQUID-STAND-ESCAPE-01: 螺旋の先が液体なら液体から離れた場所で起点を作り直す (最大3回)
         if (res === "blocked" || res === "liquid") { r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // 原点固定の螺旋では方向転換が無意味なため leg を畳み既存中断経路へ
         if (res === "digging") { let bb = null; try { bb = dim.getBlock(c); } catch {} if (!bb || bb.typeId !== "minecraft:air") { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } // 掘り切れていない: 次 tick 持ち越し、移動しない
       }
@@ -5054,14 +5123,16 @@ system.runInterval(() => {
     if (!consumed && !r.longtask && r.toolNeed && tickToolPrepPromote(bot, p, r)) consumed = true;
     tickConditionWindow(bot, p, r, ctx); // R-C2-4 (cyc2380): window 終了監視は mission 稼働中にも評価する (保留側ガードの外)
     if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
-    if (r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
+    let liqEsc = false; try { liqEsc = tickLiquidEscape(bot, p, r); } catch {} // LIQUID-STAND-ESCAPE-01
+    if (!liqEsc && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
     if (!consumed && r.buildPlan && r.buildPlan.stage === "gather" && tickGatherNoProgress(bot, p, r)) consumed = true; // GATHER-NOEXIT: suspended でも評価されるよう active ゲートの外・前
     if (r.mission && r.mission.status === "active") {
       const hm = r.mission.order.constraints.hostiles;
       const suppressed = hm === "ignore" && move && ["guard", "zap", "flee"].includes(move.act) && ctx.self.hpPct >= 0.25;
       const interrupt = move && (move.p || 0) >= 900 && LIFE_CRITICAL_ACTS.has(move.act) && !suppressed;
-      if (!interrupt) consumed = tickMission(bot, p, ctx, scan);
+      if (!interrupt && !liqEsc) consumed = tickMission(bot, p, ctx, scan);
     }
+    if (liqEsc && r.liquidEscape?.dest) { r.target = { ...r.liquidEscape.dest }; consumed = true; } // LIQUID-STAND-ESCAPE-01: 退避中は退避先へ固定
     if (!consumed && r.buildPlan && r.buildPlan.stage === "build") consumed = tickBuild(bot, p, r, ctx);
     if (!consumed) {
       const effRaw = move || { act: mode === "stay" ? "stay_anchor" : "follow", id: "default" };
