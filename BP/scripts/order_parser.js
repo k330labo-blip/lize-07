@@ -995,6 +995,16 @@ const SOLILOQUY_RE = /(なあ|なぁ|いいな|すごく|とても|めっちゃ|
 // 0-C2 条件節 (cycle1215): 文頭の「〜たら／〜ている間」条件を Goal の構造として保持する。
 // 条件節側に対象メンションが無く、後続に対象メンションがある場合だけ条件と認める (汎用形)。
 const RETURN_ACTION_ONLY_RE = /^(?:(?:拠点|家)に)?(?:戻って|帰って|帰還して)(?:きて)?(?:ください|下さい)?$/;
+function conditionKindRoleOf(seg) {
+  let kind = "custom";
+  if (/雨/.test(seg)) kind = "rain";
+  else if (/満腹|お腹いっぱい|腹いっぱい/.test(seg)) kind = "satiety";
+  else if (/夜/.test(seg)) kind = "night";
+  else if (/朝/.test(seg)) kind = "morning";
+  const role = /(?:間だけ|ている間|てる間)$/.test(seg) ? "window" : "start";
+  if (/(?:やんだら|止んだら)$/.test(seg) && kind === "rain") kind = "rain_end";
+  return { kind, role };
+}
 function extractConditionPrefix(text) {
   try {
     const m = String(text ?? "").match(/^([^、。]{2,16}?(?:なったら|になったら|降ったら|やんだら|止んだら|ている間だけ|てる間だけ|間だけ|ている間|てる間|たら))、?(.*)$/);
@@ -1003,17 +1013,57 @@ function extractConditionPrefix(text) {
     if (!rest) return null;
     if (scanMentions(seg, [MATERIAL_INDEX, ENTITY_INDEX]).length) return null;
     if (!scanMentions(rest, [MATERIAL_INDEX, ENTITY_INDEX]).length && !RETURN_ACTION_ONLY_RE.test(rest)) return null; // P5-R06 (COND-RETURN-01)
-    let kind = "custom";
-    if (/雨/.test(seg)) kind = "rain";
-    else if (/満腹|お腹いっぱい|腹いっぱい/.test(seg)) kind = "satiety";
-    else if (/夜/.test(seg)) kind = "night";
-    else if (/朝/.test(seg)) kind = "morning";
-    // R-C2-3+4 (cyc2380): 終端の形から役割と反転を構造として保持する。
-    // 「間(だけ)」形は継続条件 (window)、たら系は開始トリガー (start)。
-    // 「やんだら/止んだら」は雨の場合に限り rain_end (rain の反転) へ。非・雨では custom のまま。
-    const role = /(?:間だけ|ている間|てる間)$/.test(seg) ? "window" : "start";
-    if (/(?:やんだら|止んだら)$/.test(seg) && kind === "rain") kind = "rain_end";
+    const { kind, role } = conditionKindRoleOf(seg);
     return { raw: seg, kind, role };
+  } catch { return null; }
+}
+// P5-R05: 文中・後置の条件節。句境界にある条件節候補を一般規則で拾う。
+const COND_SEG_END_RE = /(?:なったら|になったら|降ったら|やんだら|止んだら|ている間だけ|てる間だけ|間だけ|ている間|てる間|たら)$/;
+function hasPositiveActionBefore(before) {
+  try {
+    const hits = scanMentions(before, [MATERIAL_INDEX, ENTITY_INDEX]);
+    if (!hits.length && !RETURN_ACTION_RE.test(before)) return false;
+    if (!hits.length) return true;
+    const verb = classifyVerb(before);
+    if (!verb) return false;
+    return !findNegatedVerb(before);
+  } catch { return false; }
+}
+function extractConditionAnywhere(text) {
+  try {
+    const t = String(text ?? "");
+    if (!t) return null;
+    const spans = [];
+    let start = 0;
+    for (let i = 0; i <= t.length; i++) {
+      if (i === t.length || t[i] === "、" || t[i] === "。") { spans.push({ seg: t.slice(start, i), start, end: i }); start = i + 1; }
+    }
+    const hasMention = (s2) => scanMentions(s2, [MATERIAL_INDEX, ENTITY_INDEX]).length > 0;
+    const END_RE = /(?:なったら|になったら|降ったら|やんだら|止んだら|ている間だけ|てる間だけ|間だけ|ている間|てる間|たら)/;
+    for (let k = 0; k < spans.length; k++) {
+      const { seg, start: segStart } = spans[k];
+      const em = END_RE.exec(seg);
+      if (!em) continue;
+      const condSeg = seg.slice(0, em.index + em[0].length);
+      if (condSeg.length < 2 || condSeg.length > 16) continue;
+      if (hasMention(condSeg)) continue;
+      const before = t.slice(0, segStart).replace(/[、。]+$/, "");
+      const after = (seg.slice(condSeg.length) + t.slice(spans[k].end)).replace(/^[、。]+/, "");
+      const afterBody = after.replace(/[ねよ。．！!]+$/, "");
+      const { kind, role } = conditionKindRoleOf(condSeg);
+      const condition = { raw: condSeg, kind, role };
+      if (!afterBody) {
+        if (hasMention(before) || RETURN_ACTION_ONLY_RE.test(before) || RETURN_ACTION_RE.test(before)) return { condition, form: "B" };
+        continue;
+      }
+      const afterIsReturnOnly = !hasMention(afterBody) && RETURN_ACTION_ONLY_RE.test(afterBody);
+      if (!hasMention(afterBody) && !afterIsReturnOnly) continue;
+      if (!hasMention(before)) return { condition, form: "A" };
+      if (afterIsReturnOnly) return { condition, form: "B" };
+      if (!hasPositiveActionBefore(before)) return { condition, form: "A" };
+      return { condition, form: "S" };
+    }
+    return null;
   } catch { return null; }
 }
 
@@ -1401,6 +1451,12 @@ export function parseOrder(input) {
   // 3.5) 0-C2 条件節 (cycle1215): 条件は constraints.condition へ保持し、即時発行しない根拠にする
   const condition = extractConditionPrefix(text);
   if (condition) constraints.condition = condition;
+  let seqCondition = null;
+  if (!condition) {
+    const anyCond = extractConditionAnywhere(text);
+    if (anyCond && anyCond.form !== "S") constraints.condition = anyCond.condition;
+    else if (anyCond) seqCondition = anyCond.condition;
+  }
 
   // 4) 句ごとに候補を集める（過去・完了報告と質問文の句は候補にしない）
   const hasQuestionMark = /[？?]/.test(text);
@@ -1488,6 +1544,12 @@ export function parseOrder(input) {
       return { kind: "clarify", target: null, amount: null, constraints, sideTasks: [], negations, unresolved, caps, allowOnly, returnTo, raw };
     }
     return { kind: "forbid", target: null, amount: null, constraints, sideTasks: [], negations, unresolved, caps, returnTo, raw };
+  }
+
+  // P5-R05 形S: 前後とも独立した行動がある逐次形は単一条件スロットでは表現できないため明示 clarify へ倒す
+  if (seqCondition && candidates.length > 0 && !/[？?]/.test(text)) {
+    const un = [{ slot: "condition", reason: "condition_sequence_unsupported" }];
+    return { kind: "clarify", target: null, amount: null, constraints, sideTasks: [], negations, unresolved: un, caps, retainedCandidates: candidates.slice(0, 2).map((c) => ({ target: c.target, amount: c.amount ?? null, verbClass: c.verbClass ?? null })), returnTo, raw };
   }
 
   // 5) 対象ゼロなら、護衛/おまかせ の単独指示だけ拾う
@@ -1848,6 +1910,39 @@ export function resumeClarifyOrder(pc, text) {
 // ============================================================
 const CLARIFY_SOCIAL_RE = /ありがとう|ごめん|すまん|笑|すごい|すごっ|えらい|ないす|ナイス|かわいい|さすが/;
 const CLARIFY_ANSWERISH_RE = /それ|あれ|こっち|そっち|じゃない|じゃなく|ではなく|いらない|要らない|不要|個|つ|本|枚|番目|目$/;
+// P5-R04: 跨発話訂正の検出 (純粋関数)。基底が無ければ常に null。
+const CROSS_CORRECTION_MARKERS = ["やっぱり", "変えて", "変更して", "替えて", "にして"];
+export function detectCrossUtteranceCorrection(base, input) {
+  try {
+    if (!base || !base.targetId) return null;
+    const t = String(input ?? "").trim();
+    if (!t) return null;
+    if (/[？?]/.test(t)) return null;
+    const hits = scanMentions(t, [MATERIAL_INDEX, ENTITY_INDEX]);
+    const normId = (x) => typeof x === "string" ? x.replace(/^minecraft:/, "") : x;
+    const baseId = normId(base.targetId);
+    const targets = [...new Set(hits.map((h) => { const tg = targetOf(h); return normId(tg?.item || tg?.block || tg?.entity || null); }).filter(Boolean))];
+    const hasMarker = CROSS_CORRECTION_MARKERS.some((m) => t.includes(m)) || NEGATION_PATTERNS.correctionMarkers.some((m) => t.includes(m));
+    const hasVerb = !!classifyVerb(t);
+    const amt = (() => { try { const r = amount_parse(t, { itemId: base.targetId }); return r && r.ok ? r : null; } catch { return null; } })();
+    if (targets.length === 1 && targets[0] !== baseId) {
+      if (hasVerb) return null;
+      const hit = hits.find((h) => { const tg = targetOf(h); return normId(tg?.item || tg?.block || tg?.entity) === targets[0]; });
+      if (hasMarker) return { type: "target", target: targetOf(hit), amount: amt ? amt.total : null };
+      const rest = t.replace(hit?.alias || "", "").replace(/[、,\s。]/g, "");
+      if (/^(だよ|です|だ|よ|ね)+$/.test(rest)) return { type: "target", target: targetOf(hit), amount: null };
+      return null;
+    }
+    if (targets.length === 0 || (targets.length === 1 && targets[0] === baseId)) {
+      if (/半分に(?:減ら|へら)/.test(t)) return { type: "amount", amount: null, amountOp: "scale", scale: 0.5 };
+      if (!hasMarker) return null;
+      if (amt && typeof amt.total === "number" && amt.total > 0) return { type: "amount", amount: amt.total, amountOp: "set" };
+      return null;
+    }
+    return null;
+  } catch { return null; }
+}
+
 export function classifyClarifyUnmatched(pc, text, und, strikes) {
   try {
     const t = String(text || "").trim();

@@ -25,7 +25,7 @@ import { buildRecipes, WOOD_SPECIES } from "./recipes.js"; // Phase3 (v0.4.14): 
 import { chooseGoal } from "./planner.js";
 import createWorldMemory from "./world_memory.js";
 import { genSpeech } from "./gen_speech.js";
-import { parseOrder, resumeClarifyOrder, classifyClarifyUnmatched } from "./order_parser.js";
+import { parseOrder, resumeClarifyOrder, classifyClarifyUnmatched, detectCrossUtteranceCorrection } from "./order_parser.js";
 import { orderAmountOrDefault } from "./qty_default_math.js"; // 0-N1 QTY-DEFAULT-01 (cyc2447): 数量省略時の対象別デフォルト (純粋核)
 import { isSmeltStationId, selectKnownSmeltStation, rankKnownSmeltStations, hasSmeltStationBeyondCap, classifyKnownSmeltOutcome } from "./station_math.js";
 import { acceptPersistObject, stampPersistVersion } from "./persist_registry.js"; // PERSIST-REGISTRY-01 第2段2a (cyc2497): 帯域内 v:1 の判定・付与 (純粋核) // SMELT-STATION-LIT-01 (cyc2477): 精錬設備集合の単一の正 (純粋核)
@@ -3489,7 +3489,7 @@ function tickToolPrepPromote(bot, owner, r) {
     if (remain <= 0) return false;
     const needTotal = countOfGroup(countInv(bot), mo.target) + remain + sideFold; // leg の need は lt 意味論 (手持ち+不足分、材料不足差し込みの前例)
     const resumeLeg = { type: "gather", item: mo.target, need: needTotal, via: null, yRange: null, depth: mineDepthFor(mo.target), crafts: 0, needs: null, station: null, sideTasks };
-    r.longtask = { target: mo.target, name: mo.name || lname(mo.target), amount: mo.amount, legs: [resumeLeg], legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], startedAt: m.startedAt || Date.now(), toolRepairs: r.toolPrepTotal || 0, toolPrepFails: r.toolPrepFailTotal || 0 }; // cycle2058: 失敗 streak も昇格を跨いで引き継ぐ
+    r.longtask = { target: mo.target, name: mo.name || lname(mo.target), amount: mo.amount, legs: [resumeLeg], legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null, startedAt: m.startedAt || Date.now(), toolRepairs: r.toolPrepTotal || 0, toolPrepFails: r.toolPrepFailTotal || 0 }; // cycle2058: 失敗 streak も昇格を跨いで引き継ぐ
     r.mission = null; r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
     persistMission(bot, r, true); saveLongTask(bot, r);
     // toolNeed は消さない: 次 tick の tickLongTask が既存消費点で道具準備 leg を resumeLeg の前へ差し込む
@@ -5825,7 +5825,40 @@ function releaseRestrictions(bot, r, o) {
   }
   return { changed, notes };
 }
+// P5-R04: 実行中 mission への訂正 (対象/数量の差し替え) の実行。
+function applyMissionCorrection(p, bot, r, o) {
+  const corr = o.correctionOfMission;
+  const old = r.mission;
+  if (!old || (old.status !== "active" && old.status !== "suspended")) return false;
+  if (r.ltLegActive || r.pendingAfterTool) { say(p, bot, "今は工程の途中です。その指示が終わってから、訂正を言ってください", true); return true; }
+  const bo = old.order || {};
+  const oldMain = (old.steps || []).find((s) => s && (s.type === "gather_block" || s.type === "hunt_entity"));
+  const mo = { kind: bo.kind || "gather", give: !!bo.give, target: bo.target ?? null, amount: bo.amount ?? null, constraints: bo.constraints || { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: Array.isArray(bo.sideTasks) ? bo.sideTasks : [], returnTo: bo.returnTo || "owner", name: bo.name ?? null, tool: bo.tool ?? null, placement: bo.placement ?? null, gearSet: Array.isArray(bo.gearSet) ? bo.gearSet : null };
+  if (corr.type === "target") {
+    const nm = parserOrderToMission(o);
+    mo.target = nm.target; mo.name = nm.name ?? null;
+    if (typeof o.amount === "number" && o.amount > 0) mo.amount = o.amount;
+    mo.sideTasks = [];
+  } else if (corr.type === "amount") {
+    if (corr.amountOp === "scale") mo.amount = Math.max(1, Math.ceil((bo.amount ?? 1) * (corr.scale || 1)));
+    else if (typeof corr.amount === "number" && corr.amount > 0) mo.amount = corr.amount;
+    else return false;
+  } else return false;
+  cancelMission(bot, p, r, true);
+  startMission(bot, p, r, mo);
+  if (corr.type === "amount" && r.mission && r.mission !== old) {
+    try {
+      const ns = (r.mission.steps || []).find((s) => s && (s.type === "gather_block" || s.type === "hunt_entity"));
+      if (ns && oldMain) { ns.have = oldMain.have || 0; ns.banked = oldMain.banked || 0; ns.lastHave = oldMain.lastHave || 0; persistMission(bot, r, true); }
+    } catch {}
+  }
+  say(p, bot, corr.type === "target" ? `分かりました。${mo.name || "対象"}に変えます` : `分かりました。${mo.amount}個に変えます`, true);
+  return true;
+}
+
 function startOrderFromParser(p, bot, r, o) {
+  // P5-R04: 訂正と判定できた発話だけ、mission ガード群より手前で差し替えへ分岐する。
+  if (o && o.correctionOfMission) { return applyMissionCorrection(p, bot, r, o); }
   // 0-C2 (cycle1215): 条件付き注文は即時発行しない。条件を保持して保留し、その旨を返す。
   if (o.constraints?.condition) {
     // R-C2-2 (cyc2372): 評価方法が無い条件 (custom 等) は発火口が無いため保留にしない。
@@ -5918,6 +5951,7 @@ function startOrderFromParser(p, bot, r, o) {
     else if (reason === "chainmail_not_craftable") say(p, bot, "鎖の防具は作れません。作業台にレシピがありません。別の素材で、部位と一緒に言ってください", true); // 0-F R-5 (cyc2392)
     else if (reason === "netherite_upgrade_only") say(p, bot, "ネザライト防具は、直接は作れません。ダイヤ防具を鍛冶で強化する形です。ダイヤの部位で言ってください", true); // 0-F R-5 (cyc2392)
     else if (reason === "armor_part_without_material") say(p, bot, "どの素材か分かりません。ダイヤや鉄など、素材と部位を一緒に言ってください", true); // 0-F R-5 (cyc2392)
+    else if (reason === "condition_sequence_unsupported") say(p, bot, "条件の前の行動と、条件が来てからの行動を続けて行う形は、まだできません。分けて頼んでください。この指示は受けていません", true); // P5-R05 形S
     else say(p, bot, "何を指しているか分かりませんでした。名前で教えてください", true);
     return;
   }
@@ -5940,7 +5974,7 @@ function startOrderFromParser(p, bot, r, o) {
       mo.amount = 10000;
       say(p, bot, `上限は10,000個です。${mo.name || "その品物"}は10,000個で受けます`, true);
     }
-    if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return; }
+    if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return false; }
     let have = 0; try { have = countOfGroup(countInv(bot), mo.target); } catch { have = 0; }
     if (have >= mo.amount) {
       const moved = deliverAmountToOwner(bot, p, mo.target, mo.amount);
@@ -5983,7 +6017,7 @@ function startOrderFromParser(p, bot, r, o) {
         say(p, bot, "設置場所つきの建築は、まだできません。場所なしで頼んでください", true); return;
       }
       if (!bp) {
-        if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return; }
+        if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return false; }
         const itemId = placementItemIdOf(o.target);
         // PLACE-ANCHOR-01 (0-N6, cyc2451): 基準物が辞書で解決できなかった設置は、
         // 発話者基準へ無言で倒さず明示して止める (0-C7 の原則)。
@@ -6026,7 +6060,7 @@ function startOrderFromParser(p, bot, r, o) {
         let allOk = true;
         for (let gi = 0; gi < o.gearSet.length; gi++) { const gid = o.gearSet[gi]; let ok = false; try { const pl = planLongTask({ target: "minecraft:" + gid, amount: Math.max(1, Math.floor(gearCounts?.[gi] ?? 1)) * gearSetsN }, countInv(bot), invDurabilityOf(bot)); ok = !!(pl && pl.feasible); } catch {} if (!ok) { allOk = false; break; } }
         if (!allOk) { if (Array.isArray(o.gearPartNames) && o.gearPartNames.length) say(p, bot, `${o.gearMaterial || ""}の${o.gearPartNames.join("と")}は、今の調達経路では作りきれません`, true); else say(p, bot, `${o.gearMaterial || ""}の一式は、今の調達経路では作りきれません。部位ごとに頼んでください`, true); return; }
-        if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return; }
+        if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return false; }
         r.pendingGearSet = gearSeq.slice(1).map((gid) => "minecraft:" + gid);
         savePendingGearSet(bot, r); // 0-F R-2 (cyc2379): 設定と同時に DP へ保存する
         mo0.amount = 1; mo0.target = "minecraft:" + gearSeq[0];
@@ -6039,17 +6073,17 @@ function startOrderFromParser(p, bot, r, o) {
         for (const t of [mo0.target, String(mo0.target).includes(":") ? null : "minecraft:" + mo0.target]) { if (!t || craftable) continue; try { const pl = planLongTask({ ...mo0, target: t }, countInv(bot), invDurabilityOf(bot)); if (pl && pl.feasible) { craftable = true; mo0.target = t; } } catch {} }
       }
       if (!craftable) { say(p, bot, "その建物は、まだ図面がありません。……小屋なら建てられます", true); return; }
-      if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return; }
+      if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return false; }
       startMission(bot, p, r, mo0);
       return;
     }
-    if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return; }
+    if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return false; }
     startBuild(bot, p, r, bp.name, buildOrderOf(bp.blocks), p.location, true, o.constraints?.window || null); // WINDOW-END-BUILDPLAN-SCOPE-01 (cyc2429)
     return;
   }
   const mo = parserOrderToMission(o);
   if (!mo.target) { say(p, bot, "対象が分かりませんでした。素材の名前を入れて、もう一度どうぞ", true); return; }
-  if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return; } // SUSPENDED-ORDER-REPLACE-SILENT-01 (cyc2471)
+  if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return false; } // SUSPENDED-ORDER-REPLACE-SILENT-01 (cyc2471)
   // forbids G5-b (cycle0855): 混在注文の negations もセッション禁止へ記録する (単独 forbid・clarify 除外と統一する裁定)。
   // 肯定対象自身は parserOrderToMission と同じく除外する (自己禁止の防止)。記録は mission が実際に始まる直前でのみ行う。
   if ((o.negations || []).length) { try { recordSessionForbids(bot, r, { negations: (o.negations || []).filter((n) => { const nid = n?.target?.item || n?.target?.block || n?.target?.entity; return nid && nid !== mo.target; }) }); } catch {} }
@@ -6163,9 +6197,18 @@ function handleChatMessage(p, rawIn) {
         return;
       }
       if (res.action === "order" && res.order && res.order.kind !== "clarify") {
-        conv.clearPendingClarify(res.reason || "answered"); persistConv(bot, r);
         const ord = res.order;
-        system.run(() => { startOrderFromParser(p, bot, r, ord); try { conv.hear(raw, "clarify_resume"); } catch {} });
+        // P5-R04 入口B: 訂正の聞き返しへの回答で mission がある場合は差し替えとして消費する
+        if (pc.reason === "correction_without_base" && r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) {
+          ord.correctionOfMission = { type: "target", target: ord.target || null, amount: null };
+          if (!(typeof ord.amount === "number" && ord.amount > 0)) ord.amount = r.mission.order?.amount ?? null;
+        }
+        // P5-R04 C4: 保持の消去は開始の成否が分かってから (拒否時は保持と DP を残す)
+        system.run(() => {
+          const consumed = startOrderFromParser(p, bot, r, ord);
+          if (consumed !== false) { try { conv.clearPendingClarify(res.reason || "answered"); persistConv(bot, r); } catch {} }
+          try { conv.hear(raw, "clarify_resume"); } catch {}
+        });
         return;
       }
       // cycle1640: 限定破棄。質問・社交・長文などの挟み言葉では保持を残し (strikes はリセット)、回答試行の外れが2回連続した時だけ破棄する (TTL 90秒が出口)
@@ -6190,6 +6233,20 @@ function handleChatMessage(p, rawIn) {
         const replaced = String(und?.normalized || raw).replace(/さっきの|あの|その|それ|あれ/, ref.target.name);
         const reparsed = parseOrder(replaced);
         if (reparsed && reparsed.kind !== "clarify") parsed = reparsed;
+      }
+    }
+  } catch {}
+  // P5-R04 入口A: 実行中 mission への跨発話訂正。基底は実行中 mission 本体から取る。
+  try {
+    const _baseMis = (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) ? r.mission : null;
+    if (_baseMis && (!parsed || parsed.kind === "clarify")) {
+      const _bo = _baseMis.order || {};
+      const _corr = detectCrossUtteranceCorrection({ kind: _bo.kind || "gather", targetId: typeof _bo.target === "string" ? _bo.target : (_bo.target?.item || _bo.target?.block || _bo.target?.entity || null), amount: _bo.amount ?? null }, und?.normalized || raw);
+      if (_corr) {
+        const ord = { kind: "gather", target: null, amount: null, constraints: _bo.constraints || { hostiles: "default" }, sideTasks: [], negations: [], unresolved: [], returnTo: _bo.returnTo || "owner", raw, correctionOfMission: _corr };
+        if (_corr.type === "target") { ord.target = _corr.target; ord.amount = _corr.amount ?? _bo.amount ?? null; ord.kind = _bo.kind || "gather"; }
+        system.run(() => { startOrderFromParser(p, bot, r, ord); try { conv.hear(raw, "correction_replace"); } catch {} });
+        return;
       }
     }
   } catch {}
