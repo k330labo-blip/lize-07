@@ -148,6 +148,41 @@ function compare(value, op, target) {
  *   { type:"inventory_at_least", item, count, priority, source, id,
  *     predicates:[{ fact:"inv.<item>", op:">=", value:count }] }
  */
+// Phase5 R02 U4: 言語由来の注文から Goal 構造を組む (影同伴専用・読み手なし)。
+// 述語化できるのは在庫述語が効く範囲 (gather/build/give で item 対象と確定 amount があるもの) のみ。
+// それ以外は goal:null + reason を返し、述語化できないことを黙って潰さない。
+export function makeOrderGoal(orderLike, missionLike) {
+  try {
+    if (!isObj(orderLike) || !isObj(missionLike)) return null;
+    const copyArr = (v) => Array.isArray(v) ? v.map((x) => (isObj(x) ? { ...x } : x)) : [];
+    const mc = isObj(missionLike.constraints) ? missionLike.constraints : {};
+    const oc = isObj(orderLike.constraints) ? orderLike.constraints : {};
+    const constraints = {
+      forbiddenTargets: copyArr(mc.forbiddenTargets),
+      caps: copyArr(mc.caps ?? orderLike.caps),
+      window: mc.window ? { ...mc.window } : (oc.window ? { ...oc.window } : null),
+      allowOnly: mc.allowOnly ? (isObj(mc.allowOnly) ? { ...mc.allowOnly } : mc.allowOnly) : null,
+      condition: oc.condition ? { ...oc.condition } : null,
+    };
+    const unresolved = Array.isArray(orderLike.unresolved) ? [...orderLike.unresolved] : [];
+    const kind = typeof orderLike.kind === "string" ? orderLike.kind : missionLike.kind;
+    const isGive = kind === "give" || missionLike.give === true;
+    const kindOk = isGive || kind === "gather" || kind === "build" || missionLike.kind === "gather";
+    const target = missionLike.target;
+    const orderTargetIsBlock = !!(orderLike.target && typeof orderLike.target === "object" && orderLike.target.block && !orderLike.target.item);
+    let goal = null, reason = null;
+    if (typeof target !== "string" || !target) reason = "target_unresolved";
+    else if (orderTargetIsBlock) reason = "predicate_kind_unsupported";
+    else if (!kindOk) reason = "predicate_kind_unsupported";
+    else if (typeof missionLike.amount !== "number" || !Number.isFinite(missionLike.amount) || missionLike.amount <= 0) reason = "amount_unresolved";
+    else {
+      goal = makeInvGoal(target, missionLike.amount, { source: "language" });
+      if (!goal) reason = "target_unresolved";
+    }
+    return { goal, key: goal ? goalKey(goal) : null, constraints, unresolved, reason };
+  } catch { return null; }
+}
+
 export function makeInvGoal(item, count, opts = {}) {
   try {
     if (!validItem(item)) return null;

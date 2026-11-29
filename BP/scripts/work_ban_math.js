@@ -12,6 +12,10 @@
 import { banKeyFor } from "./trunk_ban.js";
 
 export const WORK_BAN_MS = 60000;
+/** HARVEST-REPLANT-OCCLUSION-CYCLE-01: 未成熟作物が遮蔽のときの生育待ち defer。
+ *  通常の到達不能 ban (60秒) では生育が進まず同一周期が反復するため、
+ *  作物遮蔽に限って選出側の後回しを生育尺度へ伸ばす。一般遮蔽には使わない。 */
+export const CROP_OCCLUSION_DEFER_MS = 300000;
 
 export function createWorkBanState() {
   return { byKey: Object.create(null) };

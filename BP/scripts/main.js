@@ -16,7 +16,7 @@ import { plan as goapPlan, sourcingActions } from "./goap.js"; // Phase3 GOAP-li
 import { createPlanRunner, createSystemScheduler } from "./goap_runner.js"; // Phase4 P4-A S2-2 (cyc2364): 配線のみ (request は S2-3 まで出さない・挙動変化なし)
 import { buildEvaluationFromCtx } from "./goap_state.js"; // Phase3 (v0.4.14): 影評価 state builder (CRAFT/PLACE 含む計画空間、三状態)
 import { evaluateFirstStepP3, buildP3Material } from "./goap_exec.js";
-import { makeInvGoal, evalGoal, goalKey } from "./goal_pred.js"; // Phase3 NQ-02 (v0.4.17): Goal述語の正式表現 (記録専用) // Phase3 S1a (v0.4.15): Plan第一手ゲート (記録専用、実行・分岐は変えない)
+import { makeInvGoal, evalGoal, goalKey, makeOrderGoal } from "./goal_pred.js"; // Phase3 NQ-02 (v0.4.17): Goal述語の正式表現 (記録専用) // Phase3 S1a (v0.4.15): Plan第一手ゲート (記録専用、実行・分岐は変えない)
 import { revalidateP4 } from "./goap_revalidate.js";
 import { buildUnifiedRecord, buildAdoptUnifiedRecord } from "./goap_unified.js";
 import { computePlanSig, needRemainOf } from "./goap_sig.js"; // Phase3 S1b P4拡張 (v0.4.22): 計画署名・残必要量 (記録専用)
@@ -90,7 +90,7 @@ import { banKeyFor, matchesBan, isBanned, filterBanned, isTrunkType, entityBanKe
 import { treeNeighbors, mergeTreeCands } from "./tree_cont_math.js"; // 0-D3 R1 (cycle0583): 同じ木の継続候補
 import { resolveTrunkBase } from "./trunk_descent_math.js"; // 0-C R-C6-2 (cyc2391): 幹下降補正の純粋核 (横枝から幹最下段へ)
 import { createTakeBanState, recordTakeBan, isTakeBanned, pruneTakeBans, clearAllTakeBans } from "./take_ban_math.js"; // TR2136-01 (cycle2200): 回収全量失敗の実行側見切り
-import { createWorkBanState, recordWorkBan, isWorkBanned, pruneWorkBans, filterWorkBanned } from "./work_ban_math.js"; // cycle0832 F5: work層の見切り ban (hold枯渇後に到達不能候補を選び直す無限ループの是正)
+import { createWorkBanState, recordWorkBan, isWorkBanned, pruneWorkBans, filterWorkBanned, CROP_OCCLUSION_DEFER_MS } from "./work_ban_math.js"; // cycle0832 F5: work層の見切り ban (hold枯渇後に到達不能候補を選び直す無限ループの是正)
 import { createOreSpotState, noteOreSpot, sampleOreSpot } from "./orespot_math.js"; // POLISH-ANIM-ORESPOT-01 (cycle0832): 貴重鉱石への二度見 (表示層のみ・実機確認待ち)
 import { createHomesightState, noteHomesight, sampleHomesight } from "./homesight_math.js"; // POLISH-ANIM-HOMESIGHT-01 (cycle0900): 拠点が見える距離まで帰ってきたときの小さな頷き (表示層のみ・実機確認待ち)
 import { createSleepwatchState, noteSleepwatch, sampleSleepwatch, sleepwatchYawPullDeg } from "./sleepwatch_math.js"; // POLISH-ANIM-SLEEPWATCH-01 (cycle0910): 主人が眠り始めた瞬間に一度だけ頭を向け直す見守り視線 (表示層のみ・実機確認待ち)
@@ -1251,6 +1251,17 @@ function digBlockAt(bot) {
   return (x, y, z) => { try { const b = dim.getBlock({ x, y, z }); if (!b) return null; return { typeId: b.typeId, solid: solidOfTypeId(b.typeId), liquid: !!b.isLiquid }; } catch { return null; } };
 }
 // 要望バッチA (v0.4.88): tickWork の掘削瞬間に見つけた遮蔽セルへ作業を差し替える (startWork の dig_first と同型)
+// HARVEST-REPLANT-OCCLUSION-CYCLE-01: dig_first の遮蔽が「未成熟作物」かを判定する。
+// swapWorkToOccluder 内の成熟確認と同じ読み方。作物でない遮蔽・成熟作物・読取不能は false。
+function occluderIsImmatureCrop(bot, gate) {
+  try {
+    const cell = gate?.cell, block = gate?.block;
+    if (!cell || !block || !isCropBlock(block.typeId)) return false;
+    const bb = bot.dimension.getBlock(cell);
+    let g = null; try { g = bb?.permutation?.getState("growth") ?? bb?.permutation?.getState("age"); } catch {}
+    return !isCropMature(block.typeId, g);
+  } catch { return false; }
+}
 function swapWorkToOccluder(bot, r, w, gate) {
   const cell = gate.cell, block = gate.block;
   if (!cell || !block) return false;
@@ -1368,9 +1379,21 @@ function tickWork(bot, owner, r, ctx) {
       }
     }
     if (!retried) { r.lastDigHold = { why: gate.why, loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, gate.why)) { r.work = null; r.workHoldLeg = null; return false; } return true; }
-    if (gate.action === "dig_first") { if (!swapWorkToOccluder(bot, r, w, gate)) { r.lastDigHold = { why: "dig_first_unbreakable", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "dig_first_unbreakable")) { r.work = null; r.workHoldLeg = null; return false; } } else r.workHoldLeg = null; return true; }
+    if (gate.action === "dig_first") { if (!swapWorkToOccluder(bot, r, w, gate)) {
+      if (occluderIsImmatureCrop(bot, gate)) { // 遮蔽が未成熟作物: 生育待ちとして即 defer し、30秒 hold＋60秒 ban の周期を作らない
+        try { if (!r.workBan) r.workBan = createWorkBanState(); const bt = w.main || w; recordWorkBan(r.workBan, bt.loc || bt, bt.typeId, Date.now(), CROP_OCCLUSION_DEFER_MS); pruneWorkBans(r.workBan, Date.now()); } catch {}
+        r.lastDigHold = { why: "crop_occluded_defer", loc: { ...w.loc }, at: Date.now() };
+        r.work = null; r.workHoldLeg = null; return false;
+      }
+      r.lastDigHold = { why: "dig_first_unbreakable", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "dig_first_unbreakable")) { r.work = null; r.workHoldLeg = null; return false; } } else r.workHoldLeg = null; return true; }
   }
-  else if (gate.action === "dig_first") { if (!swapWorkToOccluder(bot, r, w, gate)) { r.lastDigHold = { why: "dig_first_unbreakable", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "dig_first_unbreakable")) { r.work = null; r.workHoldLeg = null; return false; } } else r.workHoldLeg = null; return true; }
+  else if (gate.action === "dig_first") { if (!swapWorkToOccluder(bot, r, w, gate)) {
+      if (occluderIsImmatureCrop(bot, gate)) { // 遮蔽が未成熟作物: 生育待ちとして即 defer し、30秒 hold＋60秒 ban の周期を作らない
+        try { if (!r.workBan) r.workBan = createWorkBanState(); const bt = w.main || w; recordWorkBan(r.workBan, bt.loc || bt, bt.typeId, Date.now(), CROP_OCCLUSION_DEFER_MS); pruneWorkBans(r.workBan, Date.now()); } catch {}
+        r.lastDigHold = { why: "crop_occluded_defer", loc: { ...w.loc }, at: Date.now() };
+        r.work = null; r.workHoldLeg = null; return false;
+      }
+      r.lastDigHold = { why: "dig_first_unbreakable", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "dig_first_unbreakable")) { r.work = null; r.workHoldLeg = null; return false; } } else r.workHoldLeg = null; return true; }
   r.workHoldLeg = null; // cycle0033 F2: hold escaped into digging = progress, clear the hold counter
   // POLISH-ANIM-LOOKLEAD-01 feeder (cycle2036): 破壊完了 (w.left tick 後) を予定行動とし、残り 250ms から視線を対象へ先行させる (表示層のみ・実機確認待ち)
   try {
@@ -5811,7 +5834,9 @@ function parserOrderToMission(o) {
   // SHEAR-HONEST-01 (0-N5, cyc2452): 毛刈り意図の羊毛注文は、使わないハサミ指定を消費し
   // (調達・装備・「ハサミでやります」を出さない)、方式明示の印だけを mission へ保持する。
   const shearDisc = shearDisclosureFor({ tool: o.tool, target: t.item || t.block || null, raw: o.raw, kind: o.kind });
-  return { kind: o.kind === "hunt" ? "hunt" : o.kind === "goto" ? "goto" : "gather", give: o.kind === "give", target: t.item || t.block || t.entity || null, amount: orderAmountOrDefault(o), constraints: { hostiles, forbiddenTargets, caps: Array.isArray(o.caps) ? o.caps : [], window: o.constraints?.window ? { raw: o.constraints.window.raw || "", kind: o.constraints.window.kind || "" } : null, allowOnly: aoId ? { target: aoId, verb: o.allowOnly.verb ?? null } : null }, sideTasks, returnTo: o.returnTo === "home" ? "home" : "owner", name: t.name || null, tool: shearDisc ? null : (o.tool ?? null), shearHonest: !!shearDisc, placement: o.placement ?? null, gearSet: Array.isArray(o.gearSet) ? o.gearSet : null, area: (o.area && Number.isFinite(o.area.x) && Number.isFinite(o.area.y) && Number.isFinite(o.area.z)) ? { x: o.area.x, y: o.area.y, z: o.area.z, dim: o.area.dim ?? null } : null }; // 0-C2 (cycle1215): caps を mission 制約へ同梱 (保持のみ)。0-C4 (cycle1321): 道具と設置位置も保持する。R-C2-4 (cyc2380): window 写しも保持する。R-C2-6 U6-2 (cyc2384): 注文自身の allowOnly も写す (永続化はしない)
+  const mo = { kind: o.kind === "hunt" ? "hunt" : o.kind === "goto" ? "goto" : "gather", give: o.kind === "give", target: t.item || t.block || t.entity || null, amount: orderAmountOrDefault(o), constraints: { hostiles, forbiddenTargets, caps: Array.isArray(o.caps) ? o.caps : [], window: o.constraints?.window ? { raw: o.constraints.window.raw || "", kind: o.constraints.window.kind || "" } : null, allowOnly: aoId ? { target: aoId, verb: o.allowOnly.verb ?? null } : null }, sideTasks, returnTo: o.returnTo === "home" ? "home" : "owner", name: t.name || null, tool: shearDisc ? null : (o.tool ?? null), shearHonest: !!shearDisc, placement: o.placement ?? null, gearSet: Array.isArray(o.gearSet) ? o.gearSet : null, area: (o.area && Number.isFinite(o.area.x) && Number.isFinite(o.area.y) && Number.isFinite(o.area.z)) ? { x: o.area.x, y: o.area.y, z: o.area.z, dim: o.area.dim ?? null } : null }; // 0-C2 (cycle1215): caps を mission 制約へ同梱 (保持のみ)。0-C4 (cycle1321): 道具と設置位置も保持する。R-C2-4 (cyc2380): window 写しも保持する。R-C2-6 U6-2 (cyc2384): 注文自身の allowOnly も写す (永続化はしない)
+  try { mo.dual = makeOrderGoal(o, mo); } catch { mo.dual = null; } // R02 U4: 言語由来 Goal の影同伴 (記録のみ・読み手なし。mission への保持は mission.js の order 写しが担う)
+  return mo;
 }
 
 // Phase5 否定配線 (NEGW): 禁止・聞き返しは mission を作らない。記録と復唱/聞き返しのみ。
@@ -5868,10 +5893,10 @@ function applyMissionCorrection(p, bot, r, o) {
   if (r.ltLegActive || r.pendingAfterTool) { say(p, bot, "今は工程の途中です。その指示が終わってから、訂正を言ってください", true); return true; }
   const bo = old.order || {};
   const oldMain = (old.steps || []).find((s) => s && (s.type === "gather_block" || s.type === "hunt_entity"));
-  const mo = { kind: bo.kind || "gather", give: !!bo.give, target: bo.target ?? null, amount: bo.amount ?? null, constraints: bo.constraints || { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: Array.isArray(bo.sideTasks) ? bo.sideTasks : [], returnTo: bo.returnTo || "owner", name: bo.name ?? null, tool: bo.tool ?? null, placement: bo.placement ?? null, gearSet: Array.isArray(bo.gearSet) ? bo.gearSet : null };
+  const mo = { kind: bo.kind || "gather", give: !!bo.give, dual: bo.dual ?? null, target: bo.target ?? null, amount: bo.amount ?? null, constraints: bo.constraints || { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: Array.isArray(bo.sideTasks) ? bo.sideTasks : [], returnTo: bo.returnTo || "owner", name: bo.name ?? null, tool: bo.tool ?? null, placement: bo.placement ?? null, gearSet: Array.isArray(bo.gearSet) ? bo.gearSet : null };
   if (corr.type === "target") {
     const nm = parserOrderToMission(o);
-    mo.target = nm.target; mo.name = nm.name ?? null;
+    mo.target = nm.target; mo.name = nm.name ?? null; mo.dual = nm.dual ?? null;
     if (typeof o.amount === "number" && o.amount > 0) mo.amount = o.amount;
     mo.sideTasks = [];
   } else if (corr.type === "amount") {

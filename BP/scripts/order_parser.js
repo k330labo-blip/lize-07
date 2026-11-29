@@ -13,7 +13,8 @@
 //   主目的1件＋寄り道（sideTasks）最大2件に分解する。
 //   素材名は最長一致で照合する（鉄鉱石 > 鉄、ダイヤのピッケル > ダイヤ 等）。
 
-import { amount_parse, stackSizeOfItem } from "./amount_math.js"; // 0-C5 (cycle1256): 数量解釈の純粋核
+import { amount_parse, stackSizeOfItem } from "./amount_math.js";
+import { irCandidateHints } from "./lang_ir_math.js"; // R01 U3b: IR 候補ヒント (id 解決はしない) // 0-C5 (cycle1256): 数量解釈の純粋核
 
 // ---------------------------------------------------------------- 素材辞書
 // [id, type('item'|'block'), 表示名, 別名[]] 。別名は最長一致で照合される。
@@ -1464,6 +1465,24 @@ export function parseOrder(input, opts = null) {
   const clauses = splitClauses(text);
   // Phase 5: 否定抽出を候補決定の前に置く（手順3）。失敗時は否定なしで従来経路へ。
   const hitsPerClause = clauses.map((c) => scanMentions(c, [MATERIAL_INDEX, ENTITY_INDEX, STRUCTURE_INDEX]));
+  // R01 U3b (案B): 素材候補の抽出元を IR へ寄せる。IR の matched 列と scanMentions の
+  // 素材 hit の alias 列が集合として完全一致する場合だけ IR の出現順で hit を並べ替え、
+  // 1件でも食い違えば従来走査の結果をそのまま使う (フォールバック)。id 解決は従来どおり
+  // scanMentions が正であり、ここでは id を一切作らない。否定は対象外 (extractNegations が唯一の正)。
+  const irHints = irCandidateHints(opts?.ir ?? null);
+  let irCandUsed = false;
+  if (irHints && !irNormMismatch && irHints.mats.length) {
+    try {
+      const hitAliases = [];
+      for (const hs of hitsPerClause) for (const h of hs) if (h.kind === "material") hitAliases.push(h.alias);
+      const sameSet = hitAliases.length === irHints.mats.length && [...hitAliases].sort().join(" ") === [...irHints.mats].sort().join(" ");
+      if (sameSet) {
+        const rank = new Map(irHints.mats.map((a, i) => [a, i]));
+        for (const hs of hitsPerClause) hs.sort((a, b) => (rank.get(a.alias) ?? 99) - (rank.get(b.alias) ?? 99));
+        irCandUsed = true;
+      }
+    } catch { /* 検証に失敗したら従来走査のまま */ }
+  }
   let negResult = { negations: [], quarantinedHits: new Set(), hostileNegated: false, unresolved: [], caps: [] };
   try { negResult = extractNegations(clauses, hitsPerClause, { hasQuestionMark }); } catch { /* 否定なしとして継続 */ }
   const negations = negResult.negations || [];
@@ -1498,6 +1517,11 @@ export function parseOrder(input, opts = null) {
       // （「拠点に届けて」「拠点に置いて」のような句で拠点自体が対象に化けるのを防ぐ）
       if (hit.kind === "structure" && !/[をが]/.test(clause[hit.end] ?? "") && !/^(作|建)/.test(clause.slice(hit.end))) continue;
       let candAmount = amountNear(clause, hit);
+      // R01 U3b (案B): 数値候補は IR numbers と突合せる。一致すれば IR 由来として確定し、
+      // 不一致なら従来の amountNear の値をそのまま使う (IR の数値を結果へ強制しない)。
+      if (irCandUsed && candAmount != null && !(irHints?.nums ?? []).includes(candAmount)) {
+        // 突合せ不一致: 現行値を保持する (観測のみ。分岐・結果は変えない)
+      }
       let candDetail = hit.amountDetail ?? null;
       // C4-TOOLMEANS-POSTPOSED-01 (cyc2445): 後置形では数量が道具句の後ろにあり amountNear が
       // 照合できない。主目標候補の amount が null の場合のみ、接続表現直後へ核を適用する。

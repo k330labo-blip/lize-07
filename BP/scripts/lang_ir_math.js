@@ -21,6 +21,18 @@ export function buildLangIR(und) {
   } catch { return null; }
 }
 
+// R01 U3b: IR から候補抽出の材料 (matched 文字列・数値・出現順) だけを取り出す純粋核。
+// id 解決はしない (解決の正は order_parser の scanMentions)。IR 側に id 変換表は作らない。
+export function irCandidateHints(ir) {
+  try {
+    if (!ir || typeof ir !== "object") return null;
+    const mats = (Array.isArray(ir.materials) ? ir.materials : []).map((m) => (typeof m?.matched === "string" && m.matched) ? m.matched : null).filter(Boolean);
+    const nums = (Array.isArray(ir.numbers) ? ir.numbers : []).map((n) => (typeof n?.value === "number" && Number.isFinite(n.value)) ? n.value : null).filter((v) => v !== null);
+    if (!mats.length && !nums.length) return null;
+    return { mats, nums };
+  } catch { return null; }
+}
+
 export function compareLangIR(ir, parsed) {
   try {
     if (!ir || typeof ir !== "object") return { agree: false, diffs: [{ cls: "other", detail: "invalid_input" }] };
