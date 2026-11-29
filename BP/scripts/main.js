@@ -71,7 +71,9 @@ import { createFallLandState, onVerticalStep, falllandCurrent } from "./fallland
 import { createLandEnvState, noteLandEnv, landEnvCurrent } from "./land02_math.js"; // POLISH-ANIM-LAND-02 (cycle0252): 着地表現の環境差 (記録のみ先行・実機確認待ち)
 import { createRoutecheckState, noteRoutecheck, sampleRoutecheck } from "./routecheck_math.js";
 import { createInspectAgg, recordInspectEval, summarizeInspectAgg, formatInspectSummaryLines } from "./goap_inspect_agg.js";
-import { createInspectSuppress, decideInspectSuppress } from "./goap_inspect_suppress.js"; // Phase6 P6-04 R-7 (cyc2598): 反復抑制の影判定 (段Aは記録のみ・読み手なし) // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ (挙動不変) / S0-1.5 (cycle0252): 表示読み手
+import { createInspectSuppress, decideInspectSuppress } from "./goap_inspect_suppress.js";
+import { handForNeed, planInspectHand } from "./inspect_hands.js"; // Phase6 段2 C2 (cyc2600): INSPECT 実行手の知識表+判断核 (束縛は runInspectHand・観測専用)
+import { createInspectReturn, noteInspectResult, takeReturnFor, keyOfInspectNeed } from "./goap_inspect_return.js"; // Phase6 段2前提 (cyc2600): inspect結果の計画復帰レコード (記録と消費のみ・factStatus上書きは2c裁定後) // Phase6 P6-04 R-7 (cyc2598): 反復抑制の影判定 (段Aは記録のみ・読み手なし) // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ (挙動不変) / S0-1.5 (cycle0252): 表示読み手
 import { stashWorkProgress, takeStashedLeft, clearStashFor } from "./work_stash_math.js"; // A06-03 (cycle0224): r.work 差替で失われる掘削進捗の退避/復元 (純粋核)
 import { createCombatEndState, noteCombatEnd, sampleCombatEnd } from "./combatend_math.js"; // POLISH-ANIM-COMBATEND-01 (cycle0224): 戦闘終了確定時の息継ぎ (表示層のみ・実機確認待ち)
 import { createYieldState, noteYield, sampleYield } from "./yield_math.js"; // POLISH-ANIM-YIELD-01 (cycle0153): 狭い通路での半歩の譲り (表示層のみ・実機確認待ち) // POLISH-ANIM-ROUTECHECK-01 (cycle0117): 長距離移動中の進路確認 (表示層のみ・実機確認待ち) // POLISH-ANIM-FALLLAND-01 (cycle0057): 落下ポーズ+着地クッション (表示層のみ・実機確認待ち)
@@ -370,7 +372,7 @@ function rt(bot) {
     // v0.4.0: 長期自律タスク
     longtask: undefined, ltLegActive: false, mineLeg: null, mineDir: null, spiral: null, d2Anchor: null, // 0-D2 G2: 螺旋入口は tunnel と分離して保持 (破棄は abandonTunnel/resetPlaceState 等)
     // v0.4.1: 失敗記録・装備破損の監視
-    failLog: [], lastFail: null, failCount: 0, equipPrev: null, equipPollAt: 0, weaponBrokeUntil: 0, armorBrokeUntil: 0, depFailSaidAt: 0,
+    failLog: [], lastFail: null, failCount: 0, equipPrev: null, equipPollAt: 0, weaponBrokeUntil: 0, armorBrokeUntil: 0, armorBrokeUntilBySlot: {}, depFailSaidAt: 0,
     // Phase 0 負荷対策: persistMission の dirty 判定と scanBlockNear の型別キャッシュ
     missionSig: null, mScanMap: null, logScanCursor: 0 });
   const r = bots.get(bot.id);
@@ -482,7 +484,7 @@ function pollEquipBreakage(bot, r) {
   if (!prev) return;
   if (r.equipChangedAt && now - r.equipChangedAt < 8000) return; // 付け替え直後は判定しない
   if (prev.Mainhand && !cur.Mainhand) { r.weaponBrokeUntil = now + 120000; noteFail(bot, "equip:weapon_lost", new Error(prev.Mainhand)); }
-  for (const s of ["Head", "Chest", "Legs", "Feet"]) if (prev[s] && !cur[s]) { r.armorBrokeUntil = now + 120000; noteFail(bot, "equip:armor_lost", new Error(prev[s])); }
+  for (const s of ["Head", "Chest", "Legs", "Feet"]) if (prev[s] && !cur[s]) { if (!r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot = {}; r.armorBrokeUntilBySlot[s] = now + 120000; r.armorBrokeUntil = Math.max(r.armorBrokeUntil || 0, now + 120000); noteFail(bot, "equip:armor_lost", new Error(prev[s])); }
 }
 function equipCoreOf(bot, r) {
   if (r.equipCore) return r.equipCore;
@@ -989,6 +991,8 @@ function buildContext(bot, owner) {
     }
     if (eqCore && c.x.armorBroke) {
       for (const slot of ["Head", "Chest", "Legs", "Feet"]) {
+        const slotUntil = r.armorBrokeUntilBySlot ? (r.armorBrokeUntilBySlot[slot] || 0) : (r.armorBrokeUntil || 0);
+        if (!(Date.now() < slotUntil)) continue; // INT-1 (cyc2600): 破損窓内にある部位だけを供給する
         let cur = null; try { cur = eqCore.getEquipped(slot); } catch {}
         if (!cur && hasSpareFor(slot, null)) c.x.equipSpareSlots.push(slot);
       }
@@ -1618,7 +1622,7 @@ function tickAutonomy(bot, owner, ctx, effMove) {
             attempted = true;
             let okSwap = false;
             try { const sr = core.setEquip(slot, { typeId: cand, amount: 1 }); okSwap = !!sr?.ok; if (okSwap) { try { core.refresh(); } catch {} try { okSwap = core.getEquipped(slot)?.typeId === cand; } catch { okSwap = false; } } } catch { okSwap = false; }
-            if (okSwap) { swappedAny = true; if (slot === "Mainhand") r.weaponBrokeUntil = 0; else r.armorBrokeUntil = 0; }
+            if (okSwap) { swappedAny = true; if (slot === "Mainhand") r.weaponBrokeUntil = 0; else { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = 0; r.armorBrokeUntil = r.armorBrokeUntilBySlot ? Math.max(0, ...["Head", "Chest", "Legs", "Feet"].map((s) => r.armorBrokeUntilBySlot[s] || 0)) : 0; } } else if (slot !== "Mainhand") { if (r.armorBrokeUntilBySlot) r.armorBrokeUntilBySlot[slot] = Date.now() + 120000; r.armorBrokeUntil = Math.max(r.armorBrokeUntil || 0, Date.now() + 120000); } // INT-1 (cyc2600): 成功部位だけ解除し、失敗部位の窓は試行時刻から張り直す (P-5)
           }
         }
       } catch {}
@@ -2354,6 +2358,44 @@ function inspectBlockNear(bot, r, typeId) {
   } catch {}
   return out;
 }
+
+// Phase6 段2 C2 (cyc2600): INSPECT 実行手の実API束縛 (観測専用)。判断は inspect_hands.planInspectHand。
+// 統括裁定: 影評価時点では r.target を奪わない (mission 実行中の目標競合回避)。範囲外は move を記録のみとし、
+// 移動の実束縛は計画復帰経路 (C3) と同一単位で解禁する。読めなかった場合は unknown とし候補を消さない。
+function runInspectHand(bot, r, need) {
+  const out0 = { scope: need?.scope ?? null, item: (typeof need?.item === "string" && need.item) ? need.item : (need?.fact ?? null), fact: need?.fact ?? null, state: "unknown", at: Date.now(), via: need?.via ?? null };
+  try {
+    const hand = handForNeed(need);
+    if (!hand || hand.kind === "observe_source") return out0;
+    const wm = wmemOf(bot);
+    const dimId = bot.dimension.id;
+    let candidates = [];
+    try {
+      if (hand.candidateSource === "containers" && wm?.knownContainers) candidates = wm.knownContainers(dimId) || [];
+      else if (hand.candidateSource === "workstations" && wm?.knownWorkstations) candidates = wm.knownWorkstations(dimId) || [];
+    } catch { candidates = []; }
+    const plan = planInspectHand(need, { candidates, selfPos: bot.location, suppress: null });
+    if (plan.action === "move") { out0.moveDeferred = r.mission ? "mission_active" : "shadow_feeder"; try { r.lastInspectHand = out0; } catch {} return out0; }
+    if (plan.action !== "run" || !plan.target) { try { r.lastInspectHand = out0; } catch {} return out0; }
+    const tp = { x: Math.floor(plan.target.x), y: Math.floor(plan.target.y), z: Math.floor(plan.target.z) };
+    let b = null; try { b = bot.dimension.getBlock(tp); } catch { b = null; }
+    if (!b) { try { r.lastInspectHand = out0; } catch {} return out0; }
+    if (hand.kind === "observe_container") {
+      let cont = null; try { cont = b.getComponent("minecraft:inventory")?.container || null; } catch { cont = null; }
+      if (cont) {
+        const cc = Object.create(null); let total = 0;
+        try { for (let i = 0; i < cont.size; i++) { const it = cont.getItem(i); if (it) { cc[it.typeId] = (cc[it.typeId] || 0) + it.amount; total += it.amount; } } } catch {}
+        try { if (wm?.recordContainer) wm.recordContainer(tp, dimId, { kind: b.typeId, source: "direct_inspect", confidence: 1, contents: cc }); } catch {}
+        out0.state = "present"; out0.count = (typeof out0.item === "string" && cc[out0.item]) ? cc[out0.item] : total;
+      } else if (!isContainerBlock(b.typeId)) { out0.state = "absent"; try { if (wm?.forgetContainer) wm.forgetContainer(tp, dimId); } catch {} }
+    } else if (hand.kind === "observe_station") {
+      if (isSmeltStationId(b.typeId)) { try { if (wm?.recordWorkstation) wm.recordWorkstation(tp, dimId, b.typeId, { source: "direct_inspect", confidence: 1 }); } catch {} out0.state = "present"; }
+      else { out0.state = "absent"; try { if (wm?.forgetWorkstation) wm.forgetWorkstation(tp, dimId); } catch {} }
+    }
+  } catch {}
+  try { r.lastInspectHand = out0; } catch {}
+  return out0;
+}
 // Phase2 WITHDRAW 実体 (v0.4.8 Step A): withdraw.js executor へ実API ports を接続する。呼び出し口 (mission/planner) は Step B 以降
 function runWithdraw(bot, r, args) {
   const home = args?.from?.home === true ? homeOf(bot) : null;
@@ -3057,7 +3099,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
   return m;
 }
 // Phase3 stale是正 F2 (v0.4.22, cycle1301 A05/A16): ミッション終了・差替時に計画系レコードを無効化する。残留した allow を将来の読み手が使う事故を防ぐ (記録の掃除のみ、分岐には使わない)。
-function clearPlanRecords(r) { try { r.planRunner?.cancelCurrent("superseded"); } catch {} try { r.toolNeed = null; r.lastPlan = null; r.lastPlanGate = null; r.lastPlanGateP3 = null; r.lastPlanRevalP4 = null; r.lastPlanGateUnified = null; r.lastPlanRevalFull = null; r.lastPlanRevalAdopt = null; r.lastPlanRevalFullAdopt = null; r.lastPlanGateUnifiedAdopt = null; r.lastGoal = null; r.lastPlanInspect = null; r.lastPlanAt = 0; r.planAdoptSeen = null; r.planAdoptShieldUsedFor = null; r.lastPlanAdoptEffect = null; r.tracePlanSeen = null; r.traceActSeen = null; } catch {} }
+function clearPlanRecords(r) { try { r.planRunner?.cancelCurrent("superseded"); } catch {} try { r.toolNeed = null; r.lastPlan = null; r.lastPlanGate = null; r.lastPlanGateP3 = null; r.lastPlanRevalP4 = null; r.lastPlanGateUnified = null; r.lastPlanRevalFull = null; r.lastPlanRevalAdopt = null; r.lastPlanRevalFullAdopt = null; r.lastPlanGateUnifiedAdopt = null; r.lastGoal = null; r.lastPlanInspect = null; r.inspectReturn = null; r.lastInspectReturnUsed = null; r.lastPlanAt = 0; r.planAdoptSeen = null; r.planAdoptShieldUsedFor = null; r.lastPlanAdoptEffect = null; r.tracePlanSeen = null; r.traceActSeen = null; } catch {} }
 function finishMission(bot, owner, r) {
   const finishedLegOnly = !!r.mission?.order?.legsOnly; // GEARSET-LEG-CHAIN-01 (v0.5.269): 長期タスクの工程ミッション完了では一式の次部位を始めない
   const prevWin = r.mission?.order?.constraints?.window || null; // WINDOW-END-CHAINPHASE-SCOPE-01 (cyc2432): mission を畳む前に window を捕捉し、次部位へ継承する
@@ -4480,9 +4522,10 @@ function tickMission(bot, owner, ctx, scan) {
           }
         } catch { try { r.lastFailBlend = { at: Date.now(), shadow: true, error: true }; } catch {} }
         // Phase6 UNKNOWN→INSPECT段1 (cycle1850, a05設計): UNKNOWN が計画を塞ぐ内訳を候補形で影記録 (分岐・実行・ゲートには使わない。読み手は 6-ML 層1 の source 限定・記録のみ接続のみ)
+        try { if (r.inspectReturn && r.lastPlanInspect?.needs) { for (const pn of r.lastPlanInspect.needs) { const used = takeReturnFor(r.inspectReturn, keyOfInspectNeed(pn), r.lastPlan?.at ?? null); if (used) { r.lastInspectReturnUsed = used; break; } } } } catch {} // Phase6 段2前提 (cyc2600): 復帰レコードの消費は記録のみ (factStatus上書きは2c裁定後の P-R3)
         try { r.lastPlanInspect = { ...deriveInspectNeeds({ planOk: !!res?.ok, planReason: res?.ok ? null : (res?.reason || null), factStatus: ev?.meta?.factStatus ?? null, stationStatus: ev?.meta?.stationStatus ?? null, firstPre: r.lastPlan?.a1?.pre ?? null, chestObserved: (ev?.meta?.chest && Number.isFinite(ev.meta.chest.observed)) ? ev.meta.chest.observed : null, target: material.step.target }), planOk: !!res?.ok, at: r.lastPlan.at }; } catch { r.lastPlanInspect = null; }
         // 6-ML INSPECT 層1 (cycle1940): 影記録の直後に source スコープ (via === "inspect_block_near") の need 先頭1件だけ inspectBlockNear へ渡し、EXP 記録を開始する。戻り値は分岐・実行・ゲートに使わない (記録のみ)。chest/station スコープは対象外
-        try { const need1 = (r.lastPlanInspect?.needs || []).find((n) => n && n.via === "inspect_block_near" && typeof n.item === "string" && n.item); if (need1) inspectBlockNear(bot, r, need1.item); } catch {}
+        try { const needs = (r.lastPlanInspect?.needs || []).filter((n) => n && typeof n.item === "string" && n.item); const need1 = needs.find((n) => n.via === "inspect_block_near"); if (need1) { const out1 = inspectBlockNear(bot, r, need1.item); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need1), resultState: out1?.state ?? "unknown", source: out1?.source ?? null, confidence: out1?.confidence ?? 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } const need2 = needs.find((n) => n.via !== "inspect_block_near" && handForNeed(n)); if (need2 && !need1) { const out2 = runInspectHand(bot, r, need2); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need2), resultState: out2?.state ?? "unknown", source: "hand", confidence: out2?.state === "present" ? 1 : 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } } catch {}
         // Phase6 INSPECT S0-1 (cycle0153): 記録専用カウンタ。別 try で1点だけ接続し、戻り値は分岐・計画・ゲートへ渡さない。clearPlanRecords には登録しない (mission 終了で集計が消えないため)
         try { if (!r.inspectAgg) r.inspectAgg = createInspectAgg(); recordInspectEval(r.inspectAgg, r.lastPlanInspect); } catch {}
         try { if (!r.inspectSuppress) r.inspectSuppress = createInspectSuppress(); r.lastInspectSuppress = decideInspectSuppress(r.inspectSuppress, r.lastPlanInspect); } catch {}
