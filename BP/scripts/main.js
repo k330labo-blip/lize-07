@@ -849,8 +849,8 @@ function buildContext(bot, owner) {
       if (!b) { pc.failedCells++; percCache.set(`${bx + dx},${by + dy},${bz + dz}`, null); continue; } const tid = b.typeId; const dd = Math.hypot(dx, dy, dz); percCache.set(`${bx + dx},${by + dy},${bz + dz}`, tid);
       // 0-P: このセルのゲート評価は遅延・1回だけ (複数分岐が同じセルを見ても DDA を繰り返さない)。例外時は見えなかった側 (false) へ倒す
       let seenCache = null; const seen = () => { if (seenCache === null) { try { seenCache = canObserve(percTypeAt, percEye, { x: b.location.x, y: b.location.y, z: b.location.z }, { maxDist: 8, yawDeg: (() => { try { const ry = bot.getRotation?.()?.y; return Number.isFinite(ry) ? ry : undefined; } catch { return undefined; } })() }) /* FOV第2単位 (cyc2492): 知覚ライトへ現在の顔の向きを供給し正面視野を必須化 (向き不明時は従来互換) */; } catch { seenCache = false; } } return seenCache; };
-      if ((tid.includes("_log") || tid.includes("_wood") || (tid.endsWith("_stem") && /(crimson|warped)/.test(tid))) && seen()) { if (pc.tree < 0 || dd < pc.tree) pc.tree = dd; if (!forbT(tid) && !wbanned(b.location, tid) && (selD.tree < 0 || dd < selD.tree)) { selD.tree = dd; r.percTargets.tree = { x: b.location.x, y: b.location.y, z: b.location.z, typeId: tid }; } }
-      else if ((tid.includes("_ore") || tid === "minecraft:ancient_debris") && seen()) { if (VALUABLE_ORES.has(tid)) pc.oreValuable = true; if (pc.ore < 0 || dd < pc.ore) pc.ore = dd; if (!forbT(tid) && !wbanned(b.location, tid) && (selD.ore < 0 || dd < selD.ore)) { selD.ore = dd; r.percTargets.ore = { x: b.location.x, y: b.location.y, z: b.location.z, typeId: tid }; } }
+      if ((tid.includes("_log") || tid.includes("_wood") || (tid.endsWith("_stem") && /(crimson|warped)/.test(tid))) && seen()) { if (pc.tree < 0 || dd < pc.tree) pc.tree = dd; if (!forbT(tid) && !wbanned(b.location, tid) && (selD.tree < 0 || dd < selD.tree)) { selD.tree = dd; r.percTargets.tree = { x: b.location.x, y: b.location.y, z: b.location.z, typeId: tid }; } try { noteSurveyObservation(dim.id, b.location, tid); } catch {} }
+      else if ((tid.includes("_ore") || tid === "minecraft:ancient_debris") && seen()) { if (VALUABLE_ORES.has(tid)) pc.oreValuable = true; if (pc.ore < 0 || dd < pc.ore) pc.ore = dd; if (!forbT(tid) && !wbanned(b.location, tid) && (selD.ore < 0 || dd < selD.ore)) { selD.ore = dd; r.percTargets.ore = { x: b.location.x, y: b.location.y, z: b.location.z, typeId: tid }; } try { noteSurveyObservation(dim.id, b.location, tid); } catch {} }
       else if (NATURAL_STONE.has(tid) && seen()) { if (pc.stone < 0 || dd < pc.stone) pc.stone = dd; if (!forbT(tid) && !wbanned(b.location, tid) && (selD.stone < 0 || dd < selD.stone)) { selD.stone = dd; r.percTargets.stone = { x: b.location.x, y: b.location.y, z: b.location.z, typeId: tid }; } }
       else if (Object.prototype.hasOwnProperty.call(CROP_MATURITY_MAX, tid) && seen()) {
         let g = null; try { g = b.permutation?.getState("growth") ?? b.permutation?.getState("age"); } catch {}
@@ -1476,7 +1476,7 @@ function tickWork(bot, owner, r, ctx) {
     if (takeFromInv(bot, seedId, 1)) { try { b.setType(w.typeId); try { sfxPlace(bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId); } catch {} } catch {} } // POLISH-SND-PLACE-01 残件 (cycle2036): 植え直しへの設置音配線 (表示層のみ)
   }
   r.lastBreak = { act: "BREAK", ok: true, reason: null, item: w.typeId, gained: gain ? gain[1] : 0, at: Date.now() }; commitLastAction(r, r.lastBreak);
-  try { if (String(w.typeId || "").includes("_ore")) { const rawNb = veinNeighbors(w.loc, w.typeId, (p) => { try { const bb = bot.dimension.getBlock(p); return bb ? bb.typeId : null; } catch { return null; } }); /* 0-P S4: 掘削で露出した面6近傍だけを観測として確定する (未露出の先行列挙は X-ray)。視点 dugEye は視認系 eye (bot+1.6) とは別物で掘削セル中心に置く (掘削による露出そのものが根拠 method:"dug")。provider は掘削セルを air として返す (eye と一組の前提) */ const dugEye = { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }; const obsProv = (x, y, z) => { if (x === w.loc.x && y === w.loc.y && z === w.loc.z) return "minecraft:air"; try { const bb = bot.dimension.getBlock({ x, y, z }); return bb ? bb.typeId : null; } catch { return null; } }; const nb = rawNb.filter((c) => { try { return canObserve(obsProv, dugEye, c.loc, { maxDist: 32 }); } catch { return false; } }) /* FOV第2単位 (cyc2492) dug 例外の明記: method:"dug" は掘削で露出した面6近傍の確認であり、掘削セル中心の dugEye が根拠で視認ではないため yaw は供給しない (A13 完了条件4の例外形。テストで固定) */.map((c) => ({ ...c, method: "dug", at: Date.now() })); const prev = filterBanned(Array.isArray(r.veinCands) ? r.veinCands.filter((c) => c && !(c.loc.x === w.loc.x && c.loc.y === w.loc.y && c.loc.z === w.loc.z)) : [], r.mBanKey, r.mBanUntil, Date.now()).filter((c) => !isBanned(c.loc, c.typeId ?? null, r.mBanKey, r.mBanUntil, Date.now())); /* 0-D1 (cycle1514): 登録段でも ban 中セルを持ち込まない */ const nbF = filterBanned(nb, r.mBanKey, r.mBanUntil, Date.now()); for (let i = nb.length - 1; i >= 0; i--) if (!nbF.includes(nb[i])) nb.splice(i, 1); const seen = new Set(prev.map((c) => `${c.loc.x},${c.loc.y},${c.loc.z}`)); for (const c of nb) { const k = `${c.loc.x},${c.loc.y},${c.loc.z}`; if (!seen.has(k)) { seen.add(k); prev.push(c); } } r.veinCands = capVeinCands(prev, bot.location); } } catch {} // 0-D1+0-P S4: 掘削で露出した面6近傍だけを次候補として保持し上限は距離順
+  try { if (String(w.typeId || "").includes("_ore")) { const rawNb = veinNeighbors(w.loc, w.typeId, (p) => { try { const bb = bot.dimension.getBlock(p); return bb ? bb.typeId : null; } catch { return null; } }); /* 0-P S4: 掘削で露出した面6近傍だけを観測として確定する (未露出の先行列挙は X-ray)。視点 dugEye は視認系 eye (bot+1.6) とは別物で掘削セル中心に置く (掘削による露出そのものが根拠 method:"dug")。provider は掘削セルを air として返す (eye と一組の前提) */ const dugEye = { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }; const obsProv = (x, y, z) => { if (x === w.loc.x && y === w.loc.y && z === w.loc.z) return "minecraft:air"; try { const bb = bot.dimension.getBlock({ x, y, z }); return bb ? bb.typeId : null; } catch { return null; } }; const nb = rawNb.filter((c) => { try { return canObserve(obsProv, dugEye, c.loc, { maxDist: 32 }); } catch { return false; } }) /* FOV第2単位 (cyc2492) dug 例外の明記: method:"dug" は掘削で露出した面6近傍の確認であり、掘削セル中心の dugEye が根拠で視認ではないため yaw は供給しない (A13 完了条件4の例外形。テストで固定) */.map((c) => ({ ...c, method: "dug", at: Date.now() })); const prev = filterBanned(Array.isArray(r.veinCands) ? r.veinCands.filter((c) => c && !(c.loc.x === w.loc.x && c.loc.y === w.loc.y && c.loc.z === w.loc.z)) : [], r.mBanKey, r.mBanUntil, Date.now()).filter((c) => !isBanned(c.loc, c.typeId ?? null, r.mBanKey, r.mBanUntil, Date.now())); /* 0-D1 (cycle1514): 登録段でも ban 中セルを持ち込まない */ const nbF = filterBanned(nb, r.mBanKey, r.mBanUntil, Date.now()); for (let i = nb.length - 1; i >= 0; i--) if (!nbF.includes(nb[i])) nb.splice(i, 1); const seen = new Set(prev.map((c) => `${c.loc.x},${c.loc.y},${c.loc.z}`)); for (const c of nb) { const k = `${c.loc.x},${c.loc.y},${c.loc.z}`; if (!seen.has(k)) { seen.add(k); prev.push(c); } } try { for (const c of nb) if (c && c.loc && c.typeId) noteSurveyObservation(bot.dimension.id, c.loc, c.typeId); } catch {} r.veinCands = capVeinCands(prev, bot.location); } } catch {} // 0-D1+0-P S4: 掘削で露出した面6近傍だけを次候補として保持し上限は距離順
   try { if (isTrunkType(w.typeId)) { const mt = r.mission?.steps?.[r.mission?.currentStep]?.target ?? null;
     const mtTail = String(mt || "").split(":").pop();
     let al = null;
@@ -1484,7 +1484,7 @@ function tickWork(bot, owner, r, ctx) {
       al = allowedLogIds(mt, LOG_BLOCK_IDS);
       if (isTrunkType(mt)) { const norm = String(mt).startsWith("minecraft:") ? mt : "minecraft:" + String(mt).split(":").pop(); if (!al.includes(norm)) al.push(norm); } // R3: stem・stripped 等 LOG9 外の幹対象は自身を補完 (総称 log へは自己追加しない)
     }
-    const tnb = treeNeighbors(w.loc, w.typeId, (p) => { try { const bb = bot.dimension.getBlock(p); return bb ? bb.typeId : null; } catch { return null; } }, al); /* 0-P S4: 掘削で露出した面6近傍だけを観測として確定する (vein と同型。dugEye は掘削セル中心で視認系 eye とは別物、provider の air 特例と一組) */ const dugEyeT = { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }; const obsProvT = (x, y, z) => { if (x === w.loc.x && y === w.loc.y && z === w.loc.z) return "minecraft:air"; try { const bb = bot.dimension.getBlock({ x, y, z }); return bb ? bb.typeId : null; } catch { return null; } }; const tnbG = tnb.filter((c) => { try { return canObserve(obsProvT, dugEyeT, c.loc, { maxDist: 32 }); } catch { return false; } }) /* FOV第2単位 (cyc2492): tree 側も vein と同じ dug 例外 (掘削露出が根拠、yaw 非供給を明記) */.map((c) => ({ ...c, method: "dug", at: Date.now() })); const prevT = filterBanned(Array.isArray(r.treeCands) ? r.treeCands.filter((c) => c && !(c.loc.x === w.loc.x && c.loc.y === w.loc.y && c.loc.z === w.loc.z)) : [], r.mBanKey, r.mBanUntil, Date.now()); r.treeCands = mergeTreeCands(prevT, filterBanned(tnbG, r.mBanKey, r.mBanUntil, Date.now()), 32, bot.location); } } catch {} // 0-D3 R1: 同じ木の接続原木を次候補として保持 (上限は距離順 D3-R5 cyc2396)
+    const tnb = treeNeighbors(w.loc, w.typeId, (p) => { try { const bb = bot.dimension.getBlock(p); return bb ? bb.typeId : null; } catch { return null; } }, al); /* 0-P S4: 掘削で露出した面6近傍だけを観測として確定する (vein と同型。dugEye は掘削セル中心で視認系 eye とは別物、provider の air 特例と一組) */ const dugEyeT = { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }; const obsProvT = (x, y, z) => { if (x === w.loc.x && y === w.loc.y && z === w.loc.z) return "minecraft:air"; try { const bb = bot.dimension.getBlock({ x, y, z }); return bb ? bb.typeId : null; } catch { return null; } }; const tnbG = tnb.filter((c) => { try { return canObserve(obsProvT, dugEyeT, c.loc, { maxDist: 32 }); } catch { return false; } }) /* FOV第2単位 (cyc2492): tree 側も vein と同じ dug 例外 (掘削露出が根拠、yaw 非供給を明記) */.map((c) => ({ ...c, method: "dug", at: Date.now() })); const prevT = filterBanned(Array.isArray(r.treeCands) ? r.treeCands.filter((c) => c && !(c.loc.x === w.loc.x && c.loc.y === w.loc.y && c.loc.z === w.loc.z)) : [], r.mBanKey, r.mBanUntil, Date.now()); try { for (const c of tnbG) if (c && c.loc && c.typeId) noteSurveyObservation(bot.dimension.id, c.loc, c.typeId); } catch {} r.treeCands = mergeTreeCands(prevT, filterBanned(tnbG, r.mBanKey, r.mBanUntil, Date.now()), 32, bot.location); } } catch {} // 0-D3 R1: 同じ木の接続原木を次候補として保持 (上限は距離順 D3-R5 cyc2396)
   r.work = null;
   return true;
 }
@@ -2439,8 +2439,8 @@ function itemTypeOf(e) { try { return e.getComponent("minecraft:item")?.itemStac
 const LOG_BLOCK_IDS = ["minecraft:oak_log", "minecraft:spruce_log", "minecraft:birch_log", "minecraft:jungle_log", "minecraft:acacia_log", "minecraft:dark_oak_log", "minecraft:mangrove_log", "minecraft:cherry_log", "minecraft:pale_oak_log"];
 
 // ---------- v0.4.66: チャンク調査 (区画 = 4×4 チャンク = 64×64 ブロック、高さ全体) ----------
-// リゼのいる区画を 1 tick に 1 チャンクずつ getBlocks で調べ、原木と鉱石の位置を記録する。
-// 地下の鉱石も分かる。見つからなければ mission 側の探索が「まだ調べていない隣の区画」へ向かう。
+// リゼのいる区画を 1 tick に 1 チャンクずつ観測パスし、実際に観測した原木と鉱石の位置だけを記録する (フェーズ1 Step2)。
+// 隠れた鉱石は分からない。見つからなければ mission 側の探索が「まだ調べていない隣の区画」へ向かう。
 // チャンクは読み込まれている必要があるため、エンティティ側に minecraft:tick_world (半径4チャンク) を付けて、
 // リゼ自身がチャンクローダーとして周囲を読み込み続ける。
 const ORE_IDS = ["coal_ore", "deepslate_coal_ore", "iron_ore", "deepslate_iron_ore", "copper_ore", "deepslate_copper_ore",
@@ -2451,10 +2451,9 @@ const SURVEY_IDS = [...LOG_BLOCK_IDS, ...ORE_IDS];
 const REGION_SIZE = 64;                 // 4 チャンク
 const SURVEY_TTL_MS = 15 * 60 * 1000;   // 調査結果の保持時間
 const SURVEY_HITS_CAP = 96;             // 区画ごと・種類ごとに覚える位置の上限
-const SURVEY_ITER_CAP = 1200;           // 1 チャンクで見る一致位置の上限
+// フェーズ1 Step2 (xray-removal): survey は列挙しないため、隠れ件数に依存する切断・分割は存在しない。
 const EXPLORE_MAX_RING = 3;             // 探索開始区画から何区画先まで調べに行くか (±3 = 7×7 区画 ≒ ±220 ブロック)
 const surveys = new Map();              // "dim:rx,rz" -> { dim, rx, rz, at, doneMask, fails, hits: { typeId: [{x,y,z}] } }
-let surveyIds = SURVEY_IDS.slice();     // 使えない ID が見つかったら外す
 let surveyLatch = createSurveyLatch(); // cycle0628: 旧 surveyBroken (恒久ラッチ) を survey_broken.js のラッチ (クールダウン回復つき) へ置換
 let surveyGlobalEvents = []; // cycle0628: 区画隔離イベントの直近ログ (全体 trip の拡散判定用)
 let surveySlowUntil = 0;
@@ -2467,86 +2466,55 @@ function surveyFresh(sv) { return !!sv && Date.now() - sv.at < SURVEY_TTL_MS; }
 function surveyDone(sv) { return !!sv && sv.doneMask === 0xffff && sv.doneAt != null; }
 // 完了の書き込みはこの1箇所に寄せる: doneMask と doneAt と at を同一 now で書く。
 function markSurveyDone(sv) { const now = Date.now(); sv.doneMask = 0xffff; sv.doneAt = now; sv.at = now; }
-function surveyAvailable() { try { surveyLatch = recoverSurveyLatch(surveyLatch, Date.now()).latch; } catch {} return surveyLatchAvailable(surveyLatch, Date.now()) && !!mcServer.BlockVolume; } // cycle0628: 述語の呼び出し時に遅延回復を書き戻す (実行部が止まっていてもクールダウンで回復する)
+function surveyAvailable() { try { surveyLatch = recoverSurveyLatch(surveyLatch, Date.now()).latch; } catch {} return surveyLatchAvailable(surveyLatch, Date.now()); } // cycle0628: 述語の呼び出し時に遅延回復を書き戻す / フェーズ1 Step2: survey は列挙 API を使わないため列挙 API の有無に紐付けない
 function requestSurvey(dimId, rx, rz, prio = 1) {
   if (!surveyAvailable()) return null;
   const key = surveyKeyOf(dimId, rx, rz);
   let sv = surveys.get(key);
-  if (!sv) { sv = { dim: dimId, rx, rz, at: Date.now(), doneMask: 0, doneAt: null, fails: 0, hits: {}, wantAt: Date.now() }; surveys.set(key, sv); }
+  if (!sv) { sv = { dim: dimId, rx, rz, at: Date.now(), doneMask: 0, obsMask: 0, doneAt: null, fails: 0, hits: {}, wantAt: Date.now() }; surveys.set(key, sv); }
   else if (!surveyFresh(sv) && !surveyDone(sv)) { // SURVEY-PARTIAL-UNLOADED-RESET 是正 (cycle0252 案A): 部分進捗 (doneMask!=0) かヒットがある区画は鮮度切れで消さず at だけ打ち直す (調べた事実は鮮度と分離)。hits/seen は対で保持し units も保持する。陳腐ヒットの誤誘導は lookupSurvey の実ブロック再検証で止まる
     if (sv.doneMask !== 0 || (sv.hits && Object.keys(sv.hits).length > 0)) { sv.at = Date.now(); }
-    else { sv.doneMask = 0; sv.doneAt = null; sv.fails = 0; sv.hits = {}; sv.seen = {}; sv.units = undefined; sv.nextIdx = 0; sv.lookMask = 0; sv.at = Date.now(); } // survey 案R (cycle2036): seen も hits と対で初期化 / 0-O1 (cyc2510): 観測被覆も対で初期化
+    else { sv.doneMask = 0; sv.obsMask = 0; sv.doneAt = null; sv.fails = 0; sv.hits = {}; sv.seen = {}; sv.nextIdx = 0; sv.lookMask = 0; sv.at = Date.now(); } // survey 案R (cycle2036): seen も hits と対で初期化 / 0-O1 (cyc2510): 観測被覆も対で初期化
   }
   // ラッチ済み sv は失効しても作り直さない: doneMask/doneAt/hits は保持し、wantAt/prio のみ更新する。
   sv.wantAt = Date.now(); sv.prio = prio;
   if (surveys.size > 400) { const old = pickSurveyEvictions([...surveys.entries()], 100, Date.now(), SURVEY_TTL_MS); for (const [k] of old) surveys.delete(k); } // survey 案C (cycle2006): 複合削除キー (survey_evict.js)
   return sv;
 }
-// survey CAP B-prime (cycle1703): unit-based progress helpers. splitVolume untouched (shared utility)
-function halveUnit(va, vb) {
-  const sx = vb.x - va.x + 1, sy = vb.y - va.y + 1, sz = vb.z - va.z + 1;
-  if (sx <= 1 && sy <= 1 && sz <= 1) return null;
-  if (sy >= sx && sy >= sz) { const m = va.y + Math.floor(sy / 2) - 1; return [[va, { ...vb, y: m }], [{ ...va, y: m + 1 }, vb]]; }
-  if (sx >= sz) { const m = va.x + Math.floor(sx / 2) - 1; return [[va, { ...vb, x: m }], [{ ...va, x: m + 1 }, vb]]; }
-  const m = va.z + Math.floor(sz / 2) - 1; return [[va, { ...vb, z: m }], [{ ...va, z: m + 1 }, vb]];
+// フェーズ1 Step2: recordHit の呼び出しは noteSurveyObservation 経由のみ。供給源はゲート通過済みの観測だけ (知覚ライト seen / 掘削露出 dug / scan の gated 結果)。
+// フェーズ1 Step2 (xray-removal): survey の供給源は「実際に観測したセル」だけ。列挙はしない。
+// 呼び出し側はゲート (露出+LOS+FOV / dug は掘削露出) を通過した観測だけを渡すこと。
+// 区画が未登録 (requestSurvey されていない) なら索引化しない。重複・上限は recordHitReservoir が担保する。
+function noteSurveyObservation(dimId, loc, typeId) {
+  try {
+    if (!loc || !typeId || !SURVEY_IDS.includes(typeId)) return false;
+    const rg = regionOf(loc.x, loc.z);
+    const sv = surveys.get(surveyKeyOf(dimId, rg.rx, rg.rz));
+    if (!sv) return false;
+    recordHit(sv, typeId, { x: loc.x, y: loc.y, z: loc.z });
+    return true;
+  } catch { return false; }
 }
-// 0-P S3: 呼び出しはゲート通過後の観測済みヒットだけに限る (呼び出し点は surveyChunk の1箇所のみ)。
 function recordHit(sv, id, loc) {
   recordHitReservoir(sv, id, loc, SURVEY_HITS_CAP); // survey 案R (cycle2036): drop-new を廃しリザーバサンプリングへ委譲 (survey_reservoir.js が単一の正)
 }
-// 1 chunk survey. Returns: "done" | "partial" | "unloaded" | "error"  (partial = progress saved in sv.units)
-// 0-P (cyc2485 S3): survey 用の観測材料。provider は生読みを typeId|null へ落とすだけ (null=未読込/失敗=unknown)。
+// survey 用の観測者 eye (0-P S3 / フェーズ1 Step2 で存続)。
 function surveyEyeFor(dim, cx, cz) { try { let best = null, bd = Infinity; for (const e of dim.getEntities({ type: BOT_ID })) { const d = Math.hypot(e.location.x - (cx * 16 + 8), e.location.z - (cz * 16 + 8)); if (d < bd) { bd = d; best = e; } } let _sy; try { const ry = best.getRotation?.()?.y; if (Number.isFinite(ry)) _sy = ry; } catch {} return best ? { x: best.location.x, y: best.location.y + 1.6, z: best.location.z, yawDeg: _sy } : null; /* FOV第2単位 (cyc2492): survey 観測者の向きも eye へ記録しゲートへ渡す */ } catch { return null; } }
-function surveyProviderFor(dim) { const cache = new Map(); return (x, y, z) => { const k = `${x},${y},${z}`; if (cache.has(k)) return cache.get(k); let t = null; try { const b = dim.getBlock({ x, y, z }); t = b ? b.typeId : null; } catch { t = null; } cache.set(k, t); return t; }; }
-function surveyChunk(sv, idx) {
+// フェーズ1 Step2 (xray-removal): 1 チャンク分の「観測パス」。ブロック列挙は一切しない。
+// 役割は (1) 観測者が認識距離内にいることの確認 (2) 実 yaw の見回し被覆への記録 (3) そのチャンクを観測パス済み (sv.obsMask) にすること、だけ。
+// ヒットはフィーダ (noteSurveyObservation) が供給し、本関数は供給しない。
+// Returns: "observed" | "partial" (向き不明で被覆が進まない) | "unloaded" (観測者不在・距離外)
+function surveyObserveChunk(sv, idx) {
   const dim = world.getDimension(sv.dim);
   const cx = sv.rx * 4 + (idx & 3), cz = sv.rz * 4 + (idx >> 2);
-  let minY = -64, maxY = 319; try { minY = dim.heightRange.min; maxY = dim.heightRange.max - 1; } catch {}
-  const eye = surveyEyeFor(dim, cx, cz); if (!eye) return "unloaded"; // 0-P S3: 観測者がいない区画は走査しない (調べたのに何も観測していない区画を作らない)
-  const provider = surveyProviderFor(dim);
-  // 0-O1 SURVEY-LOOK-SYNC-01 (cyc2510): この走査で実際に観測した向きを区画の被覆へ記録する。
-  // 向きが読めない場合は FOV ゲート自体が適用されない (outOfView が false) ため、全方向を観測した互換扱いにする。
-  try { sv.lookMask = Number.isFinite(eye.yawDeg) ? noteSurveyLook(sv.lookMask || 0, eye.yawDeg) : FULL_LOOK_MASK; } catch {}
-  if (!sv.units) sv.units = {};
-  if (!sv.units[idx]) sv.units[idx] = splitVolume({ x: cx * 16, y: minY, z: cz * 16 }, { x: cx * 16 + 15, y: maxY, z: cz * 16 + 15 });
-  const stack = sv.units[idx];
-  let budget = 0;
-  while (stack.length > 0) {
-    const unit = stack[stack.length - 1];
-    const freshStart = budget === 0;
-    let list = null;
-    try { list = dim.getBlocks(new mcServer.BlockVolume(unit[0], unit[1]), { includeTypes: surveyIds }, false); }
-    catch (err) {
-      const msg = String(err && (err.name || "") + " " + (err.message || err));
-      if (/unloaded/i.test(msg)) return "unloaded";
-      warnOnce("survey:" + msg.slice(0, 60), `[LIZE] chunk survey error: ${msg}`);
-      if (!sv.idCheck) {
-        sv.idCheck = true;
-        const okIds = [];
-        for (const id of surveyIds) { try { dim.containsBlock(new mcServer.BlockVolume({ x: cx * 16, y: 0, z: cz * 16 }, { x: cx * 16, y: 0, z: cz * 16 }), { includeTypes: [id] }, true); okIds.push(id); } catch {} }
-        if (okIds.length && okIds.length < surveyIds.length) { surveyIds = okIds; return "error"; }
-      }
-      return "error";
-    }
-    let truncated = false;
-    // 0-P S3 (X-ray防止): 生ヒットはこの配列の外へ出さない。ゲート (露出+視線+距離64) を通った分だけを
-    // recordHit で sv.hits (観測済み索引) へ入れ、通らなかった分は件数も含めて破棄する (sv.seen にも載せない)。
-    const rawCells = [];
-    for (const loc of list.getBlockLocationIterator()) {
-      if (++budget > SURVEY_ITER_CAP) { truncated = true; break; }
-      rawCells.push({ x: loc.x, y: loc.y, z: loc.z });
-    }
-    try { const observed = gateScanResults(provider, eye, rawCells, { maxDist: 64, method: "seen", at: Date.now(), yawDeg: (eye && Number.isFinite(eye.yawDeg)) ? eye.yawDeg : undefined }) /* FOV第2単位 (cyc2492): survey は観測者の向きが eye に記録されている場合のみ FOV を適用 (記録なしは従来互換・観測者不在は走査自体を開始しない既存形) */; for (const ob of observed) if (ob.cell && ob.typeId) recordHit(sv, ob.typeId, ob.cell); } catch {}
-    rawCells.length = 0;
-    if (!truncated) { stack.pop(); continue; }
-    if (freshStart) {
-      stack.pop();
-      const halves = halveUnit(unit[0], unit[1]);
-      if (halves) for (const h of halves) stack.push(h);
-    }
-    return "partial";
-  }
-  return "done";
+  const eye = surveyEyeFor(dim, cx, cz); if (!eye) return "unloaded";
+  const dCentre = Math.hypot(eye.x - (cx * 16 + 8), eye.z - (cz * 16 + 8));
+  if (!(dCentre <= 64)) return "unloaded";
+  if (!Number.isFinite(eye.yawDeg)) return "partial";
+  try { sv.lookMask = noteSurveyLook(sv.lookMask || 0, eye.yawDeg); } catch {}
+  if (!sv.obsMask) sv.obsMask = 0;
+  sv.obsMask |= (1 << idx);
+  return "observed";
 }
 // 調査の実行: 毎 tick、待ちのある区画を 1 チャンクだけ進める (重い時は間引く)
 system.runInterval(() => {
@@ -2563,12 +2531,11 @@ system.runInterval(() => {
     const idx = (start + k) % 16;
     if (sv.doneMask & (1 << idx)) continue;
     const t0 = Date.now();
-    let res = "error"; try { res = surveyChunk(sv, idx); } catch { res = "error"; }
+    let res = "error"; try { res = surveyObserveChunk(sv, idx); } catch { res = "error"; }
     const ms = Date.now() - t0;
     if (ms > 25) surveySlowUntil = Date.now() + ms * 2; // 処理落ち防止: 重かった分だけ次を遅らせる
     sv.nextIdx = (idx + 1) % 16;
-    if (res === "done" && !lookCoverageComplete(sv.lookMask || 0)) { sv.fails = 0; sv.unloadedStreak = 0; sv.at = Date.now(); sv.wantAt = sv.at; if (sv.units) delete sv.units[idx]; } // 0-O1 (cyc2510): 全方向を実際に観測するまでは完了にしない。走査済みユニットは被覆が揃った後の再走査で別方向のヒットを拾えるよう戻す (進捗として鮮度だけ供給する形は partial と同形)
-    else if (res === "done") { sv.fails = 0; sv.unloadedStreak = 0; sv.doneMask |= (1 << idx); sv.at = Date.now(); sv.wantAt = sv.at; if (sv.doneMask === 0xffff && sv.doneAt == null) sv.doneAt = sv.at; } // cyc2367 SURVEY-WANTAT-FREEZE-01: 進捗が wantAt 窓も供給する
+    if (res === "observed") { sv.fails = 0; sv.unloadedStreak = 0; sv.at = Date.now(); sv.wantAt = sv.at; if ((sv.obsMask || 0) === 0xffff && lookCoverageComplete(sv.lookMask || 0) && sv.doneAt == null) markSurveyDone(sv); } // フェーズ1 Step2: 完了は「全チャンク観測パス済み＋全方向を実際に観測した」の両立でのみ
     else if (res === "partial") { sv.fails = 0; sv.unloadedStreak = 0; sv.at = Date.now(); sv.wantAt = sv.at; } // cyc2367 SURVEY-WANTAT-FREEZE-01 // B-prime: progress refreshes freshness only / cycle0628: 進捗で fails リセット (survey_broken.js の nextFails と同義。断片抽出ハーネスと両立させるため実行部は自己完結形で書く)
     else if (res === "error") { sv.fails++; if (sv.fails > 40) { sv.quarantinedUntil = Date.now() + 900000; sv.fails = 0; /* cycle0659: reset fails on quarantine */ try { surveyGlobalEvents = pruneGlobalErrorEvents([...surveyGlobalEvents, { key: surveyKeyOf(sv.dim, sv.rx, sv.rz), at: Date.now() }], Date.now()); if (shouldTripGlobalLatch(surveyGlobalEvents, Date.now())) { surveyLatch = tripSurveyLatch(surveyLatch, Date.now()); console.warn("[LIZE] chunk survey paused (failures spread across regions, cooldown recovery)"); } } catch {} } } // cycle0628: 単一区画の失敗では全体を止めず当該区画だけ15分隔離。全体停止は複数区画への拡散時のみ＋5分クールダウンで回復 (恒久ラッチ surveyBroken は廃止)
     else if (res === "unloaded") { sv.unloadedStreak = (sv.unloadedStreak || 0) + 1; if (sv.unloadedStreak >= 32) { sv.unloadedUntil = Date.now() + 60000; sv.unloadedStreak = 0; } } // cyc2369 SURVEY-UNLOADED-NOEXIT-01: 失敗でも進捗でもないので fails には載せず、専用カウンタ32回(2巡)で60秒の一時除外にする
