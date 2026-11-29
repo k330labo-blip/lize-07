@@ -246,6 +246,15 @@ export function evalGoal(goal, world) {
 }
 
 /**
+ * goalSatisfiedGate(lastGoal) -> boolean  (U4b / EVALGOAL-READER-01)
+ * True only for a TRUE lastGoal with a non-empty key. FALSE/UNKNOWN/missing
+ * are all false (legacy behaviour). Pure, exception-safe, input unchanged.
+ */
+export function goalSatisfiedGate(lastGoal) {
+  try { return !!lastGoal && lastGoal.state === "TRUE" && typeof lastGoal.key === "string" && lastGoal.key.length > 0; } catch { return false; }
+}
+
+/**
  * goalKey(goal) -> string
  * Deterministic, stable identity key for dedup / plan-cache use.
  *   inventory goal : "goal:inv:<item>>=<count>"

@@ -16,7 +16,7 @@ import { plan as goapPlan, sourcingActions } from "./goap.js"; // Phase3 GOAP-li
 import { createPlanRunner, createSystemScheduler } from "./goap_runner.js"; // Phase4 P4-A S2-2 (cyc2364): 配線のみ (request は S2-3 まで出さない・挙動変化なし)
 import { buildEvaluationFromCtx } from "./goap_state.js"; // Phase3 (v0.4.14): 影評価 state builder (CRAFT/PLACE 含む計画空間、三状態)
 import { evaluateFirstStepP3, buildP3Material } from "./goap_exec.js";
-import { makeInvGoal, evalGoal, goalKey, makeOrderGoal } from "./goal_pred.js"; // Phase3 NQ-02 (v0.4.17): Goal述語の正式表現 (記録専用) // Phase3 S1a (v0.4.15): Plan第一手ゲート (記録専用、実行・分岐は変えない)
+import { makeInvGoal, evalGoal, goalKey, makeOrderGoal, goalSatisfiedGate } from "./goal_pred.js"; // Phase3 NQ-02 (v0.4.17): Goal述語の正式表現 (記録専用) // Phase3 S1a (v0.4.15): Plan第一手ゲート (記録専用、実行・分岐は変えない)
 import { revalidateP4 } from "./goap_revalidate.js";
 import { buildUnifiedRecord, buildAdoptUnifiedRecord } from "./goap_unified.js";
 import { computePlanSig, needRemainOf } from "./goap_sig.js"; // Phase3 S1b P4拡張 (v0.4.22): 計画署名・残必要量 (記録専用)
@@ -2424,7 +2424,7 @@ function runInspectHand(bot, r, need, suppressHold = false) {
       else if (hand.candidateSource === "workstations" && wm?.knownWorkstations) candidates = wm.knownWorkstations(dimId) || [];
     } catch { candidates = []; }
     const plan = planInspectHand(need, { candidates, selfPos: bot.location, suppress: suppressHold ? "hold" : null }); // INSPECT-SUPPRESS-FEEDER-GATE-01: feeder 絞り込みが主ゲート、本引数は直接呼び出し時の二重防御
-    if (plan.action === "move") { out0.moveDeferred = r.mission ? "mission_active" : "shadow_feeder"; try { r.lastInspectHand = out0; } catch {} return out0; }
+    if (plan.action === "move") { out0.moveDeferred = r.mission ? "mission_active" : "shadow_feeder"; try { if (plan.target && Number.isFinite(plan.target.x)) { const pk = (need?.scope || "?") + ":" + (out0.item || "?"); out0.moveTarget = { x: Math.floor(plan.target.x), y: Math.floor(plan.target.y), z: Math.floor(plan.target.z) }; if (!r.inspectMovePending || r.inspectMovePending.key !== pk || r.inspectMovePending.target?.x !== out0.moveTarget.x || r.inspectMovePending.target?.z !== out0.moveTarget.z) r.inspectMovePending = { key: pk, need: { scope: need?.scope ?? null, item: out0.item, fact: need?.fact ?? null, via: need?.via ?? null }, target: out0.moveTarget, dim: dimId, at: Date.now(), tries: 0 }; } } catch {} try { r.lastInspectHand = out0; } catch {} return out0; } // INSPECT-MOVE-BIND-01 (cyc2629): arrival target kept in pending (never writes the move target inside this function; cyc2600 ruling kept). Consumption is in the !consumed branch of the main loop (patch 2)
     if (plan.action !== "run" || !plan.target) { try { r.lastInspectHand = out0; } catch {} return out0; }
     const tp = { x: Math.floor(plan.target.x), y: Math.floor(plan.target.y), z: Math.floor(plan.target.z) };
     let b = null; try { b = bot.dimension.getBlock(tp); } catch { b = null; }
@@ -3115,7 +3115,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
   return m;
 }
 // Phase3 stale是正 F2 (v0.4.22, cycle1301 A05/A16): ミッション終了・差替時に計画系レコードを無効化する。残留した allow を将来の読み手が使う事故を防ぐ (記録の掃除のみ、分岐には使わない)。
-function clearPlanRecords(r) { try { r.planRunner?.cancelCurrent("superseded"); } catch {} try { r.toolNeed = null; r.lastPlan = null; r.lastPlanGate = null; r.lastPlanGateP3 = null; r.lastPlanRevalP4 = null; r.lastPlanGateUnified = null; r.lastPlanRevalFull = null; r.lastPlanRevalAdopt = null; r.lastPlanRevalFullAdopt = null; r.lastPlanGateUnifiedAdopt = null; r.lastGoal = null; r.lastPlanInspect = null; r.inspectReturn = null; r.lastInspectReturnUsed = null; r.inspect2c = null; r.lastInspectCandidate = null; r.lastPlanAt = 0; r.planAdoptSeen = null; r.planAdoptShieldUsedFor = null; r.lastPlanAdoptEffect = null; r.tracePlanSeen = null; r.traceActSeen = null; } catch {} }
+function clearPlanRecords(r) { try { r.planRunner?.cancelCurrent("superseded"); } catch {} try { r.toolNeed = null; r.lastPlan = null; r.lastPlanGate = null; r.lastPlanGateP3 = null; r.lastPlanRevalP4 = null; r.lastPlanGateUnified = null; r.lastPlanRevalFull = null; r.lastPlanRevalAdopt = null; r.lastPlanRevalFullAdopt = null; r.lastPlanGateUnifiedAdopt = null; r.lastGoal = null; r.lastGoalRead = null; r.inspectMovePending = null; r.lastPlanInspect = null; r.inspectReturn = null; r.lastInspectReturnUsed = null; r.inspect2c = null; r.lastInspectCandidate = null; r.lastPlanAt = 0; r.planAdoptSeen = null; r.planAdoptShieldUsedFor = null; r.lastPlanAdoptEffect = null; r.tracePlanSeen = null; r.traceActSeen = null; } catch {} }
 function finishMission(bot, owner, r) {
   const finishedLegOnly = !!r.mission?.order?.legsOnly; // GEARSET-LEG-CHAIN-01 (v0.5.269): 長期タスクの工程ミッション完了では一式の次部位を始めない
   const prevWin = r.mission?.order?.constraints?.window || null; // WINDOW-END-CHAINPHASE-SCOPE-01 (cyc2432): mission を畳む前に window を捕捉し、次部位へ継承する
@@ -4458,7 +4458,19 @@ function tickMission(bot, owner, ctx, scan) {
   try {
     if (step && step.type === "gather_block" && step.target && Date.now() - (r.lastPlanAt || 0) > 5000) {
       let containers = []; try { const wm = wmemOf(bot); if (wm?.knownContainers) containers = wm.knownContainers(bot.dimension.id); } catch {}
-      const srcState = ft.found ? "present" : ((ft.detail?.state === "unknown" || ft.detail?.state === "pending") ? "unknown" : "absent");
+      let srcState = ft.found ? "present" : ((ft.detail?.state === "unknown" || ft.detail?.state === "pending") ? "unknown" : "absent");
+      // GOAP-2C-STATE-01 case C stage 1 (cyc2631): only when ft is unknown, merge an established 2c source return into the build input and consume it at apply time (ft wins; builder unchanged). chest/station excluded
+      try {
+        if (srcState === "unknown" && r.inspectReturn && r.inspect2c && r.lastPlanInspect) {
+          const bkBuild = bindKeyOf({ missionId: m?.id ?? "m", stepIndex: m?.currentStep ?? 0, stepType: step.type, stepTarget: step.target, planOk: !!r.lastPlanInspect.planOk });
+          const srcKey = `source:${step.target}`;
+          const ent = r.inspectReturn.byKey?.[srcKey];
+          if (bkBuild && ent && !ent.consumed && ent.resultState === "present" && isTwoCCandidate(r.inspect2c, bkBuild, srcKey)) {
+            const usedSrc = takeReturnFor(r.inspectReturn, srcKey, Date.now());
+            if (usedSrc) { srcState = "present"; r.lastInspectReturnUsed = usedSrc; }
+          }
+        }
+      } catch {}
       // NQ-01 P1 (v0.4.18): 同スコープの実測距離を影評価へ追加するだけ (新規走査なし、分岐不変)。
       // ft.kind==="item" はドロップ、"block" は採取源。"entity"/未発見は両方 null (UNKNOWN)
       let sourceDist = null, dropDist = null;
@@ -4482,6 +4494,7 @@ function tickMission(bot, owner, ctx, scan) {
         r.lastPlan = { ok: !!res?.ok, reason: res?.ok ? null : (res?.reason || null), steps: psteps, cost: res?.ok ? (res.cost ?? null) : null, at: material.requestAt, candKey: null, pk: psteps.some((s) => typeof s === "string" && (s.startsWith("CRAFT:") || s.startsWith("PLACE:") || s.startsWith("SMELT:"))) ? "craft" : "gather", unk: Array.isArray(ev.meta?.unknownReasons) ? ev.meta.unknownReasons.length : 0 };
         // Phase3 NQ-02 (v0.4.17): Goal述語の正式表現で現在目標を記録のみ (分岐・実行は変えない)。ev.state は flat GOAP state で、inv fact の有無が三状態を担う
         try { const gg = makeInvGoal(material.step.target, Math.max(1, material.step.need || 1), { source: "mission" }); r.lastGoal = gg ? { goal: gg, key: goalKey(gg), state: evalGoal(gg, ev.state), at: r.lastPlan.at } : null; } catch { r.lastGoal = null; }
+        let goalSat = false; try { goalSat = goalSatisfiedGate(r.lastGoal); if (goalSat) r.lastGoalRead = { action: "skip_shadow_work", key: r.lastGoal.key, at: r.lastPlan.at }; } catch { goalSat = false; } // U4b (EVALGOAL-READER-01): only a fresh same-tick TRUE is read; FALSE/UNKNOWN keep legacy behaviour
         // Phase3 S1b前提工事 P1/P2 (v0.4.17→v0.4.19 残欠是正): 第一手の pre と計画時 factStatus/state を追加保持のみ (既存7フィールド不変、読み手は Phase4)。v0.4.19: 対を局所で完成させてから公開し、第一手が無い計画では a1:null を明示、snap へ対同一性の at を付ける (cycle1156/a05)
         try { const pair = buildP3Material(res, ev); r.lastPlan.a1 = pair.a1; r.lastPlan.snap = pair.snap ? { factStatus: pair.snap.factStatus, state: pair.snap.state, at: r.lastPlan.at, chest: pair.snap.chest ?? null, stationStatus: pair.snap.stationStatus ?? null, unknownFacts: Array.isArray(pair.snap.unknownFacts) ? pair.snap.unknownFacts : [] } : null; } catch { try { r.lastPlan.a1 = null; r.lastPlan.snap = null; } catch {} }
         // Phase3 P3本体化 (v0.4.24): 旧ゲート (S1a) の記録は廃止し、第一手ゲートの正は P3 のみとした。r.lastPlanGate フィールド自体は互換のため clearPlanRecords の null 代入でのみ保持する (書込み停止)
@@ -4522,8 +4535,8 @@ function tickMission(bot, owner, ctx, scan) {
               const blended = emp.n >= FB_MIN_N ? blendSuccessP(prior, emp, FB_W) : prior;
               per[kind] = { prior, blended, n: emp.n, ok: emp.ok, fails: emp.fails, mapped: true };
             }
-            let fork = { skipped: "no_blend_change" };
-            if (Object.values(per).some((x) => x.mapped && x.blended !== x.prior)) {
+            let fork = { skipped: "no_blend_change" }; if (goalSat) fork = { skipped: "goal_satisfied" };
+            if (!goalSat && Object.values(per).some((x) => x.mapped && x.blended !== x.prior)) {
               const acts2 = (material.evActions || []).map((a) => {
                 const kind = typeof a?.id === "string" ? a.id.split(":")[0] + ":" : "";
                 const x = per[kind];
@@ -4548,6 +4561,7 @@ function tickMission(bot, owner, ctx, scan) {
             const prev = [...(r.lastPlanInspect.needs || [])].sort((a, b) => (a?.scope === "source" ? 0 : 1) - (b?.scope === "source" ? 0 : 1));
             for (const pn of prev) {
               const k = keyOf2cNeed(pn); if (!k || !bk || !isTwoCCandidate(r.inspect2c, bk, k)) continue;
+              if (pn.scope === "source") break; // GOAP-2C-STATE-01 case C stage 1: source is applied/consumed at build time; do not consume it in same-round derive, and keep the one-per-evaluation stop semantics
               const used = takeReturnFor(r.inspectReturn, k, r.lastPlan?.at ?? null);
               if (!used) continue;
               r.lastInspectReturnUsed = used;
@@ -4557,7 +4571,7 @@ function tickMission(bot, owner, ctx, scan) {
             }
           }
         } catch {}
-        try { r.lastPlanInspect = { ...deriveInspectNeeds({ planOk: !!res?.ok, planReason: res?.ok ? null : (res?.reason || null), factStatus: fsForDerive, stationStatus: ev?.meta?.stationStatus ?? null, firstPre: r.lastPlan?.a1?.pre ?? null, chestObserved: (ev?.meta?.chest && Number.isFinite(ev.meta.chest.observed)) ? ev.meta.chest.observed : null, target: material.step.target }), planOk: !!res?.ok, at: r.lastPlan.at }; } catch { r.lastPlanInspect = null; }
+        try { r.lastPlanInspect = goalSat ? { needed: false, needs: [], skipped: [], planOk: !!res?.ok, at: r.lastPlan.at, goalSatisfied: true } : { ...deriveInspectNeeds({ planOk: !!res?.ok, planReason: res?.ok ? null : (res?.reason || null), factStatus: fsForDerive, stationStatus: ev?.meta?.stationStatus ?? null, firstPre: r.lastPlan?.a1?.pre ?? null, chestObserved: (ev?.meta?.chest && Number.isFinite(ev.meta.chest.observed)) ? ev.meta.chest.observed : null, target: material.step.target }), planOk: !!res?.ok, at: r.lastPlan.at }; } catch { r.lastPlanInspect = null; } // U4b: satisfied rounds skip need derivation and record a compatible shape
         let inspectSupDec = null; try { if (!r.inspectSuppress) r.inspectSuppress = createInspectSuppress(); inspectSupDec = decideInspectSuppress(r.inspectSuppress, r.lastPlanInspect); r.lastInspectSuppress = inspectSupDec; } catch {} // INSPECT-SUPPRESS-FEEDER-GATE-01 (cyc2628): 判定を feeder より先に確定し発火ゲートへ使う
         // 6-ML INSPECT 層1 (cycle1940): 影記録の直後に source スコープ (via === "inspect_block_near") の need 先頭1件だけ inspectBlockNear へ渡し、EXP 記録を開始する。戻り値は分岐・実行・ゲートに使わない (記録のみ)。chest/station スコープは対象外
         try { const needs = (r.lastPlanInspect?.needs || []).filter((n) => n && typeof n.item === "string" && n.item); const supKeysGate = new Set((inspectSupDec?.suppressed || []).map((s) => s?.key).filter((x) => typeof x === "string")); const need1 = needs.find((n) => n.via === "inspect_block_near" && !supKeysGate.has(keyOfInspectNeed(n))); if (need1) { const out1 = inspectBlockNear(bot, r, need1.item); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need1), resultState: out1?.state ?? "unknown", source: out1?.source ?? null, confidence: out1?.confidence ?? 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } const need2 = needs.find((n) => n.via !== "inspect_block_near" && handForNeed(n) && !supKeysGate.has(keyOfInspectNeed(n))); if (need2 && !need1) { const out2 = runInspectHand(bot, r, need2, supKeysGate.has(keyOfInspectNeed(need2))); try { if (!r.inspectReturn) r.inspectReturn = createInspectReturn(); noteInspectResult(r.inspectReturn, { key: keyOfInspectNeed(need2), resultState: out2?.state ?? "unknown", source: "hand", confidence: out2?.state === "present" ? 1 : 0, at: Date.now(), planAt: r.lastPlan?.at ?? null }); } catch {} } } catch {}
@@ -5421,6 +5435,19 @@ system.runInterval(() => {
       } catch {}
       r.ownerPosCache = { x: p.location.x, y: p.location.y, z: p.location.z };
       r.target = execTarget(bot, p, eff, ctx, scan);
+      // INSPECT-MOVE-BIND-01 (cyc2629): consume INSPECT move pending (same shape as returnLatch). Not entered on consumed ticks, so it never steals the move target during a mission
+      try {
+        const pd = r.inspectMovePending;
+        if (pd && !r.returnLatch) {
+          const pdHand = handForNeed(pd.need);
+          const pdRange = typeof pdHand?.range === "number" ? pdHand.range : 0;
+          const pdCenter = { x: pd.target.x + 0.5, y: pd.target.y + 0.5, z: pd.target.z + 0.5 };
+          const pdDist = dist(bot.location, pdCenter);
+          if (!pdHand || bot.dimension.id !== pd.dim || Date.now() - (pd.at || 0) > 120000) { r.inspectMovePending = null; }
+          else if (pdDist <= pdRange) { r.inspectMovePending = null; const outP = runInspectHand(bot, r, pd.need); try { if (outP?.moveDeferred) { r.lastInspectMoveFail = { key: pd.key, at: Date.now(), reason: "still_move_after_arrival" }; } } catch {} }
+          else if (!LIFE_CRITICAL_ACTS.has(eff.act)) { r.target = pdCenter; r.moveAct = "follow"; }
+        }
+      } catch {}
       // FOLLOW-WALK-NOEXIT-01 縮小形 (cyc2501) + RETURN-NOEXIT-01 (cyc2527・方向(a)裁定) + REST-NOEXIT-01 (cyc2581・A04-1): 純follow と帰還・休息帰還 (return_home/go_home/rest_at_home) の未到達に出口を持たせる (記録+1回通知+stay格下げ)
       try {
         const ffBusy = !(r.mission && r.mission.status === "active") && !r.longtask && !r.buildPlan;
