@@ -70,7 +70,8 @@ export function spiralStepCell(state, k = state.k) {
 // 既に空いているセル (地表直下の頭上など) は掘らずに開通済みとして扱う。
 export function spiralDigCells(state, k) {
   const f = spiralStepCell(state, k);
-  return [{ x: f.x, y: f.y + 1, z: f.z }, f];
+  // STAIR-HEADROOM-01 (v0.5.300): 前の段から移る瞬間の頭上 (足元+2) も開ける。足元+2 は 1 周前の段の床 (足元+3) の直下で、どの段の床でもない
+  return [{ x: f.x, y: f.y + 2, z: f.z }, { x: f.x, y: f.y + 1, z: f.z }, f];
 }
 
 // ステップ j の床セル (絶対に掘らない)

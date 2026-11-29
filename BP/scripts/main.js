@@ -63,7 +63,7 @@ import { applyDryoffYaw, isDryoffActive, noteDryoff as noteDryoffState } from ".
 import { noteBreathCold } from "./breath_cold_math.js"; // POLISH-FX-BREATHCOLD-01 (cycle1343): 寒冷地での白い排気 (表示層のみ・粒子ID未照合のため記録のみ・実機確認待ち)
 import { fromCraftResult } from "./actions_contract.js"; // 6-ML (cycle1322): CRAFT/SMELT 実行結果の正規化 (記録専用)
 import { fromEquipmentResult } from "./actions_contract.js"; // 6-ML (cyc1939): ATTACK (shootAt) 実行結果の正規化 (記録専用) // POLISH-ANIM-SKYGLANCE-01 (cycle1133): 雨の降り始めに空を見上げる (表示層のみ) // POLISH-ANIM-SUMMONSCAN-01 (cycle1110): 召喚・復元直後の見回し (表示層のみ)
-import { createSpiral, spiralStepCell, spiralDigCells, spiralStepsTotal, spiralHeading, spiralLocateK, chooseSpiralVariant } from "./spiral.js";
+import { createSpiral, spiralStepCell, spiralDigCells, spiralStepsTotal, spiralHeading, spiralLocateK, chooseSpiralVariant, spiralCycle } from "./spiral.js";
 import { steerDecision, collectHints, chooseHint, hintDirection, inDepthBand, SURVEY_HINT, reSteerDir } from "./survey_hint.js"; // cycle2333: R1 reSteerDir 配線 (発火点限定) // キュー7 (cycle1443): surveyヒントで坑道を誘導する純粋核 (ヒント無し時は従来ランダムへ完全フォールバック)
 import { createGuardState, decideResteer, recordBlocked, recordResteerApplied, legKeyOf } from "./resteer_guard_math.js"; // cycle0005: resteer F-1/F-2 ガード純粋核 (元凶方向への復帰禁止・再blocked無効化・blocked累計30秒の出口・距離/深度ガード)
 import { createWakestretchState, noteWakestretch, wakestretchCurrent, applyWakestretchPitch } from "./wakestretch_math.js"; // POLISH-ANIM-WAKESTRETCH-01 (cycle0005): 長い待機明けの小さな伸び (表示層のみ・実機確認待ち)
@@ -83,7 +83,7 @@ import { extractItemData, applyItemData, normalizeSavedInv } from "./inv_item_da
 import { applyRecallcheckPitch, isRecallcheckActive, shouldRecallcheck } from "./recallcheck_math.js"; // POLISH-ANIM-RECALLCHECK-01 (cycle1238)
 import { createLevelupNodState, noteOwnerLevel, applyLevelupNodPitch, isLevelupNodActive } from "./levelupnod_math.js"; // POLISH-ANIM-LEVELUPNOD-01 (cyc2059 pure core / cyc2122 feeder wiring)
 import { createEndgoalState, stepEndgoal, ENDGOAL_MILESTONES, endgoalPhaseTimedOut } from "./endgoal_math.js";
-import { SUSTAIN_DP_KEY, makeSustainState, serializeSustain, restoreSustain, resumePlan, suspendSustain, decideBranchGeom, branchCellFor, dirVecFor, decideFullStorage, containerRecordFor, BRANCH_INTERVAL, BRANCH_LENGTH } from "./sustain_math.js"; // フェーズ4 単位2-a (SUSTAIN-STATE-CONNECT-01): 持続採掘の状態接続 // ENDGOAL W-A (cyc2363): 段階1 shadow feeder (記録と節目ログのみ・実行はしない)
+import { SUSTAIN_DP_KEY, makeSustainState, serializeSustain, restoreSustain, resumePlan, suspendSustain, decideBranchGeom, branchCellFor, dirVecFor, decideToolExit, decideSustainEnd, decideLayerHazard, pitLayerCells, PIT_DEFAULT_SIZE, decideFullStorage, containerRecordFor, BRANCH_INTERVAL, BRANCH_LENGTH } from "./sustain_math.js"; // フェーズ4 単位2-a (SUSTAIN-STATE-CONNECT-01): 持続採掘の状態接続 // ENDGOAL W-A (cyc2363): 段階1 shadow feeder (記録と節目ログのみ・実行はしない)
 import { createShiverState, noteShiverSample, applyShiverYaw, isShiverActive } from "./shiver_math.js"; // POLISH-ANIM-SHIVER-01 (cyc2355): 寒冷時の小刻みな震え feeder (表示層のみ・実機確認待ち)
 import { createChestGlanceState } from "./chestglance_math.js"; // POLISH-ANIM-CHESTGLANCE-01 (cyc2363): 純粋核先行・記録のみ (feeder 未接続のため発火しない)
 import { createHeedState, noteHeed as noteHeedState, sampleHeed } from "./heed_math.js";
@@ -290,10 +290,10 @@ function hpOf(e) { try { const h = e.getComponent("minecraft:health"); return { 
 // RR-05 (cycle1303): 実測できた HP だけを返す。再開判定は未実測 (UNKNOWN) を満タンと読まない
 function hpOfMeasured(e) { try { const h = e.getComponent("minecraft:health"); if (!h) return null; const cur = h.currentValue, max = h.effectiveMax || h.maxValue || 20; if (!Number.isFinite(cur) || !Number.isFinite(max) || max <= 0) return null; return { cur, max }; } catch { return null; } }
 const SUSPEND_RESUME_WAIT_MS = 180000;
-const PLAIN_SUSPEND_WAIT_MS = 600000; // cycle0606: 単発 suspended 6理由の期限 (10分)。再開でなく終了掃除への出口
+const PLAIN_SUSPEND_WAIT_MS = 600000; const PLAIN_RETRY_WAIT_MS = 45000, PLAIN_RETRY_MAX = 3, PLAIN_RETRY_REASONS = new Set(["target_not_found", "no_progress", "cannot_reach_area"]); // cycle0606: 単発 suspended 6理由の期限 (10分)。再開でなく終了掃除への出口
 const PLAIN_SUSPEND_REASONS = new Set(["hostile_stuck", "cannot_return", "no_progress", "cannot_reach_area", "target_not_found", "unknown_step"]);
-const F1_NO_PROGRESS_RESUME_LIMIT = 3; const F1_NO_PROGRESS_MS = 90000; // F1-TIME-01: 実進捗なし90秒で打ち切り // cycle0033 F1: progress-less resume cutoff
-const F1_SUSPEND_TOTAL_BACKSTOP = 30; // cycle0033 F1: backstop via persisted suspendCount // RR-05: cannot_recover の回復待ち上限 (出口のない恒久 suspended を作らない)
+const F1_NO_PROGRESS_RESUME_LIMIT = 3; const F1_NO_PROGRESS_MS = 240000; // PERSIST-01: 90秒→4分 // F1-TIME-01: 実進捗なし90秒で打ち切り // cycle0033 F1: progress-less resume cutoff
+const F1_SUSPEND_TOTAL_BACKSTOP = 120; // PERSIST-01: 30→120 // cycle0033 F1: backstop via persisted suspendCount // RR-05: cannot_recover の回復待ち上限 (出口のない恒久 suspended を作らない)
 // RR-05 (cycle1303): cannot_recover で suspended な mission の再開/待ち/期限切れを集約する唯一の担い手。
 // 戻り値: null=対象外 / "resumed"=HP実測で比>=0.5 を確認し再開 / "waiting"=期限内は破棄しない / "expired"=期限超過 (終了掃除は呼び出し側の文脈別)
 function tickSuspendedResume(bot, r) {
@@ -319,6 +319,25 @@ function tickPlainSuspendExpiry(bot, r) {
   if (!m.suspendWaitSince || !Number.isFinite(m.suspendWaitSince) || m.suspendWaitSince <= 0 || m.suspendWaitSince > Date.now()) { m.suspendWaitSince = Date.now(); persistMission(bot, r, true); }
   if (Date.now() - m.suspendWaitSince > PLAIN_SUSPEND_WAIT_MS) return "expired";
   return "waiting";
+}
+// PERSIST-01 (v0.5.300→v0.5.301 分離): 単発の「見つからない/進まない/辿り着けない」保留を、45秒おいて探索状態を掃除してから最大3回やり直す。
+// tickPlainSuspendExpiry (期限出口の担い手) は変えず、その手前で呼ぶ別担い手とする。legsOnly (長期タスク・建築の工程) は対象外。
+// 掃除なしの再開は即再保留ループになるため、段階・巡回点・停滞の各カウンタを0へ戻す。上限超過後は従来どおり10分の期限出口へ落ちる。
+function tickPlainRetry(bot, r) {
+  const m = r && r.mission; if (!m || m.status !== "suspended" || m.order?.legsOnly) return null;
+  if (!m.suspendWaitSince || !Number.isFinite(m.suspendWaitSince)) return null; // 打刻は tickPlainSuspendExpiry が担う
+  if (PLAIN_RETRY_REASONS.has(m.suspendReason) && (m.plainRetries || 0) < PLAIN_RETRY_MAX && Date.now() - m.suspendWaitSince > PLAIN_RETRY_WAIT_MS) {
+    try {
+      const st = m.steps?.[m.currentStep];
+      if (st) { for (const k of ["searchStage", "searchObs", "searchWp", "wpObs", "unknownObs", "regionObs", "regionTotalObs", "regionFrozenObs", "routeFrozenObs", "stallObs", "foundStallObs", "wdFrozenObs"]) if (k in st) st[k] = 0; st.searchCenter = null; }
+      m.plainRetries = (m.plainRetries || 0) + 1; m.blocked = null; m.status = "active"; m.suspendReason = null; m.suspendWaitSince = null; r.suspendNotified = false;
+      r.plainDigFoldedFor = null; // 潜行もやり直す
+      noteFail(bot, "mission:plain_retry", new Error(String(m.plainRetries)));
+      persistMission(bot, r, true);
+      return "resumed";
+    } catch {}
+  }
+  return null;
 }
 function f1ProgressSnap(bot, r) {
   const m = r?.mission, st = (m && Array.isArray(m.steps)) ? (m.steps[m.currentStep] || null) : null;
@@ -831,7 +850,7 @@ function buildContext(bot, owner) {
   if (scan && scan.nearestVisibleHostile) { try { c.danger.visualOwnerTargeted = dist(scan.nearestVisibleHostile.location, owner.location) < dist(scan.nearestVisibleHostile.location, bot.location); } catch {} } // 0-O2: visual 版は視認済みの最寄り敵だけで判定する
   // バイオーム正規化（getBiome の長いID → ルール語彙）
   try {
-    const bt = dim.getBiome(bot.location); const bid = (bt?.id || bt?.name || "").toLowerCase(); r.biomeInferred = false;
+    const bt = dim.getBiome(bot.location); const bid = (bt?.id || bt?.name || "").toLowerCase(); r.biomeInferred = false; r.biomeId = bid; r.biomeIdAt = Date.now();
     c.x.biome = bid.includes("desert") ? "desert" : /snow|ice|frozen/.test(bid) ? "snow" : bid.includes("jungle") ? "jungle" : /ocean|sea|beach|river/.test(bid) ? "ocean" : /cave|dripstone|lush|deep_dark/.test(bid) ? "cave" : /mountain|peak|meadow|grove|slopes/.test(bid) ? "mountain" : bid.includes("swamp") ? "swamp" : bid.includes("savanna") ? "savanna" : bid.includes("taiga") ? "taiga" : bid.includes("forest") ? "forest" : bid.includes("mushroom") ? "mushroom" : "plains";
   } catch { c.x.biome = c.owner.underground ? "cave" : "plains"; r.biomeInferred = true; }
   // 世界記憶
@@ -1420,6 +1439,8 @@ function tickWork(bot, owner, r, ctx) {
   // v0.4.65: 届く距離はプレイヤーと同じく「目の高さ→ブロック中心」で測る（足元基準だと幹の上や樹冠の下で届かない）
   const eye = { x: bot.location.x, y: bot.location.y + 1.6, z: bot.location.z };
   // 要望バッチA (v0.4.88): 掘削ゲート。距離だけでなく「目から最初にぶつかる固体か」「開いた空間に面しているか」を掘削の瞬間に検査する。w.left は dig のときだけ進める
+  // LAVA-SAFETY-01 (v0.5.303): 安全層。通常作業 (via=work) でも溶岩に面したブロックは掘らず、その対象を2分避ける (坑道・螺旋は各経路の前段で同じ判定を持つ)。
+  try { if ((w.gateVia || "work") === "work" && lavaNear(bot.dimension, w.loc)) { r.lastLavaGuard = { ...w.loc, at: Date.now(), via: "work" }; r.lastDigHold = { why: "lava_adjacent", loc: { ...w.loc }, at: Date.now() }; try { if (!r.workBan) r.workBan = createWorkBanState(); const bt = w.main || w; recordWorkBan(r.workBan, bt.loc || bt, bt.typeId, Date.now(), 120000); pruneWorkBans(r.workBan, Date.now()); } catch {} noteFail(bot, "work:lava_adjacent", new Error(`${w.loc.x},${w.loc.y},${w.loc.z}`)); r.work = null; r.workHoldLeg = null; return false; } } catch {}
   let gate = null;
   try { gate = evaluateDig(digBlockAt(bot), eye, w.loc, { reach: WORK_REACH, feetCell: { x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) }, via: w.gateVia || "work" }); } catch { gate = { action: "hold", why: "gate_error" }; } // 要望バッチA GAP-1 (cycle0821): ゲート例外時は fail-closed (距離のみで掘らない)
   if (!gate) { r.lastDigHold = { why: "gate_error", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "gate_error")) { r.work = null; r.workHoldLeg = null; return false; } return true; }
@@ -2242,6 +2263,7 @@ function persistSustain(bot, r, force = false) {
 function startSustainState(bot, r, input) {
   const s = makeSustainState(input);
   if (!s) return null;
+  r.sustainUserStopped = false;
   r.sustain = s; r.sustainPlan = null; r.sustainSuspendedAt = null;
   persistSustain(bot, r, true);
   return s;
@@ -2254,7 +2276,7 @@ function suspendSustainState(bot, r) {
 }
 function clearSustainState(bot, r) {
   if (!r) return;
-  r.sustain = null; r.sustainPlan = null; r.sustainSuspendedAt = null; r.sustainGeom = null; r.sustainStorage = null; // 単位2-c2b/2-d: 揮発の幾何状態と保管ステージも破棄する
+  r.sustain = null; r.sustainPlan = null; r.sustainSuspendedAt = null; r.sustainGeom = null; r.sustainStorage = null; r.sustainReturn = null; r.sustainTool = null; // 単位2-c2b/2-d/2-e: 揮発状態も破棄する
   persistSustain(bot, r, true);
 }
 function takeSustainResumePlan(r) {
@@ -2292,10 +2314,10 @@ function tickSustainDescent(bot, owner, r, ctx) {
       missionActive: !!(r.mission && r.mission.status === "active"), longtaskActive: !!r.longtask,
       existingLeg: r.mineLeg, spiralActive: !!(r.spiral && r.mineLeg && r.spiral.key === `${r.mineLeg.item || ""}@${r.mineLeg.depth ?? ""}`),
       driving: !!r.sustainDescent,
-      suspendAgeMs: r.sustainSuspendedAt ? Date.now() - r.sustainSuspendedAt : null });
+      suspendAgeMs: (r.sustainSuspendedAt && !r.sustainUserStopped) ? Date.now() - r.sustainSuspendedAt : null }); // SUSTAIN-END-01: ユーザー中止の保留は自動再開しない
     if (dec.action === "none") return false;
     if (dec.action === "revive") { r.sustainSuspendedAt = null; r.sustain = { ...st, phase: "resume_check" }; persistSustain(bot, r, true); return false; } // resume_check 経由で次元再確認を通す (保存された予定の直接実行はしない S2/S5 を維持)。駆動は次 tick の drive が担う
-    if (dec.action === "suspend") { r.sustainDescent = null; r.spiral = null; suspendSustainState(bot, r); return false; } // E5: 鉱場状態は保存形で保持する
+    if (dec.action === "suspend") { r.sustainDescent = null; r.spiral = null; if (bestPickLevel(bot) === 0 && tickSustainTool(bot, owner, r, ctx)) return true; suspendSustainState(bot, r); return false; } // 単位2-e: ツルハシ喪失が原因なら保留でなく再作成へ。それ以外は従来どおり E5 で保持する // E5: 鉱場状態は保存形で保持する
     if (dec.action === "complete") {
       if (r.mineLeg && r.mineLeg.sustain) r.mineLeg = null;
       r.sustainDescent = null;
@@ -2321,11 +2343,200 @@ function tickSustainDescent(bot, owner, r, ctx) {
 // 進捗の置き場: 主坑道進行・枝内長は揮発の r.sustainGeom で数え、DP へ保存するのは枝完了時の
 // progress.branchIndex のみ (SUSTAIN_FIELDS は増やさない)。例外を投げず、譲るときは false を返す。
 function sustainGeomDirIndex(vec) { for (let i = 0; i < 4; i++) { const d = dirVecFor(i); if (d && d.x === vec.x && d.z === vec.z) return i; } return -1; }
+// SUSTAIN-END-01 (v0.5.303): 開始指示から目標 (鉱物と個数) を読む。「ダイヤが10個集まるまで」「鉄を32個」等。
+// 鉱物名が無い・個数が無い場合は目標なし (区画の掘り尽くし・無進捗・中止で終わる)。開始時の所持数を base として保存する。
+const SUSTAIN_GOAL_WORDS = [[/ダイヤ/, "minecraft:diamond"], [/エメラルド/, "minecraft:emerald"], [/ラピス/, "minecraft:lapis_lazuli"], [/レッドストーン/, "minecraft:redstone"], [/石炭/, "minecraft:coal"], [/(鉄|てつ)/, "minecraft:raw_iron"], [/金(?!属)/, "minecraft:raw_gold"], [/銅/, "minecraft:raw_copper"], [/丸石/, "minecraft:cobblestone"]];
+function parseSustainGoal(bot, raw) {
+  try {
+    const m = String(raw || "").match(/(\d+)\s*(個|こ|つ|スタック)/); if (!m) return null;
+    let count = parseInt(m[1], 10); if (m[2] === "スタック") count *= 64;
+    if (!Number.isInteger(count) || count <= 0) return null;
+    let item = null; for (const [re, id] of SUSTAIN_GOAL_WORDS) if (re.test(raw)) { item = id; break; }
+    if (!item) return null;
+    let base = 0; try { base = countInv(bot)[item] || 0; } catch {}
+    return { item, count: Math.min(count, 10000), base };
+  } catch { return null; }
+}
+// SUSTAIN-END-01 (v0.5.303): 持続採掘の終了条件の接続 (branch / pit 共通)。判断は decideSustainEnd (純粋核)。
+// 目標到達 (goal: 開始時の所持数から count 増えた) ／ 掘り尽くし (branch: 枝の本数上限、pit: 目標深度まで) ／
+// 無進捗 (5分間1ブロックも掘れず何も増えない)。中止は既存の「やめて」経路。終了時は理由を明示し、荷物は手元。
+function tickSustainEnd(bot, owner, r) {
+  try {
+    const st = r.sustain; if (!st) return false;
+    const now = Date.now();
+    const lb = r.lastBreak; const breakAt = (lb && lb.ok === true && Number.isFinite(lb.at)) ? lb.at : 0;
+    let idle = r.sustainIdle;
+    if (!idle || idle.key !== `${st.kind}@${st.origin?.x},${st.origin?.z}`) idle = r.sustainIdle = { key: `${st.kind}@${st.origin?.x},${st.origin?.z}`, at: now, breakAt };
+    if (breakAt > idle.breakAt) { idle.breakAt = breakAt; idle.at = now; }
+    let have = null; try { if (st.goal) have = countInv(bot)[st.goal.item] || 0; } catch { have = null; }
+    const maxLayer = st.kind === "pit" && Number.isFinite(st.targetDepth) ? Math.floor(st.origin.y) - Math.floor(st.targetDepth) : null;
+    const dec = decideSustainEnd({ kind: st.kind, goal: st.goal, have, branchIndex: st.progress?.branchIndex || 0, layer: st.progress?.layer || 0, maxLayer, idleMs: now - idle.at });
+    if (dec.action !== "end") return false;
+    const label = st.kind === "pit" ? "露天掘り" : "ブランチマイニング";
+    const msg = dec.exit === "goal" ? `${label}を終えます。目標の${nameOfItem(st.goal.item)}${st.goal.count}個が集まりました`
+      : dec.exit === "exhausted" ? (st.kind === "pit" ? `${label}を終えます。目標の深さまで掘り下げました` : `${label}を終えます。この区画は掘り尽くしました`)
+      : `${label}を止めます。しばらく何も掘れず、何も増えませんでした`;
+    noteFail(bot, "sustain:end", new Error(`${dec.exit}`));
+    r.sustainIdle = null;
+    clearSustainState(bot, r);
+    try { say(owner, bot, `${msg}。荷物は手元にあります`, true); } catch {}
+    return true;
+  } catch { return false; }
+}
+// SUSTAIN-PIT-01 (v0.5.303): 単位3 露天掘りの駆動 (0-M)。持続型の共通枠 (保存形・満杯保管・ツール再作成・終了条件) を共用し、専用の別系統にしない。
+// 幾何は sustain_math (pitLayerCells: 層ごとの蛇行順、外周の螺旋段を床として残す) が単一の正。掘削は通常の作業層
+// (startWork/tickWork: 立ち位置・掘削ゲート・溶岩安全層) へ委ね、直書きしない。人工物・容器・構造物・岩盤は掘らない。
+// E3: 掘る層かその上の面に液体が見えたら進めず保留 (decideLayerHazard)。層を掘り終えたら、新しく露出した外壁の鉱石を拾ってから次の層へ。
+function tickSustainPit(bot, owner, r, ctx) {
+  try {
+    const st = r.sustain;
+    if (!st || st.kind !== "pit") return false;
+    const now = Date.now();
+    if (st.phase === "suspended") { if (r.sustainSuspendedAt && !r.sustainUserStopped && now - r.sustainSuspendedAt >= 60000) { r.sustain = { ...st, phase: "resume_check" }; r.sustainSuspendedAt = null; persistSustain(bot, r, true); } return false; }
+    if (st.phase === "resume_check" || st.phase === "active") {
+      const curDim = String(bot.dimension?.id || "");
+      if (st.origin?.dim && curDim && curDim !== st.origin.dim && !curDim.endsWith(st.origin.dim)) return false; // 別次元では動かない (戻ったら再開)
+      r.sustain = { ...st, phase: "at_depth" }; persistSustain(bot, r, true); return false;
+    }
+    if (st.phase !== "at_depth") return false;
+    if (r.sustainStorage || ctx?.inv?.full) { if (tickSustainStorage(bot, owner, r, ctx)) return true; if (r.sustainStorage) return true; }
+    if (r.sustainTool || bestPickLevel(bot) === 0) { if (tickSustainTool(bot, owner, r, ctx)) return true; if (r.sustainTool) return true; }
+    if (r.mission && r.mission.status === "active") return false;
+    if (r.longtask) return false;
+    if (tickSustainEnd(bot, owner, r)) return true;
+    const size = st.area || PIT_DEFAULT_SIZE, layer = st.progress?.layer || 0, dim = bot.dimension;
+    const cells = pitLayerCells(st.origin, size, layer);
+    // E3: この層・すぐ上の面 (掘った後に流れ込む面) に液体があれば進めない
+    let fluid = false;
+    for (const c of cells) { for (const dy of [0, 1]) { try { const b = dim.getBlock({ x: c.x, y: c.y + dy, z: c.z }); if (b && (b.isLiquid || /(water|lava)$/.test(b.typeId || ""))) { fluid = true; break; } } catch {} } if (fluid) break; }
+    const hz = decideLayerHazard("pit", { fluidInflow: fluid });
+    if (hz.action === "pause_layer") { noteFail(bot, "sustain:pit_fluid", new Error(String(layer))); r.work = null; suspendSustainState(bot, r); try { say(owner, bot, `露天掘りは${layer}層目で水か溶岩が出たので、いったん止めます。片付いたら「露天掘りして」でまた続けます`, true); } catch {} return true; }
+    if (!r.pitSkip || r.pitSkip.layer !== layer) r.pitSkip = { layer, keys: new Set(), wall: null };
+    const skip = r.pitSkip;
+    if (r.work) { tickWork(bot, owner, r, ctx); return true; } // 掘削中のセルを最後まで
+    const pos = bot.location;
+    const minable = (c) => {
+      const k = `${c.x},${c.y},${c.z}`; if (skip.keys.has(k)) return null;
+      let b = null; try { b = dim.getBlock(c); } catch { return null; }
+      if (!b || b.typeId === "minecraft:air" || b.isLiquid) return null;
+      const id = b.typeId;
+      if (id === "minecraft:bedrock" || isArtificialId(id) || isContainerBlock(id) || structureGuard(dim, c) || requiredPickLevel(id) > bestPickLevel(bot)) { skip.keys.add(k); return null; }
+      return { ...c, typeId: id };
+    };
+    let next = null, bestD = Infinity;
+    for (const c of cells) { const m = minable(c); if (!m) continue; const d = Math.hypot(c.x + 0.5 - pos.x, c.y - pos.y, c.z + 0.5 - pos.z); if (d < bestD) { bestD = d; next = m; } }
+    if (!next) {
+      // 層の掘り終わり: 外壁で新しく露出した鉱石 (内側が空いた面) を拾う
+      if (!skip.wall) {
+        skip.wall = [];
+        const ox = Math.floor(st.origin.x), oz = Math.floor(st.origin.z), y = Math.floor(st.origin.y) - layer;
+        for (let i = -1; i <= size; i++) for (const [dx, dz] of [[i, -1], [i, size], [-1, i], [size, i]]) {
+          if ((dx === -1 || dx === size) && (dz === -1 || dz === size)) continue;
+          const c = { x: ox + dx, y, z: oz + dz };
+          let b = null; try { b = dim.getBlock(c); } catch {}
+          if (b && /_ore$/.test(b.typeId || "") && !lavaNear(dim, c)) skip.wall.push({ ...c, typeId: b.typeId });
+        }
+      }
+      while (skip.wall.length) {
+        const w = skip.wall[0];
+        let b = null; try { b = dim.getBlock(w); } catch {}
+        if (!b || b.typeId !== w.typeId) { skip.wall.shift(); continue; }
+        if (startWork(bot, r, w)) { tickWork(bot, owner, r, ctx); return true; }
+        skip.wall.shift();
+      }
+      const nl = layer + 1;
+      r.sustain = { ...st, progress: { ...(st.progress || {}), layer: nl } }; persistSustain(bot, r, true);
+      r.pitSkip = null;
+      noteFail(bot, "sustain:pit_layer", new Error(String(nl)));
+      return true;
+    }
+    if (startWork(bot, r, next)) { tickWork(bot, owner, r, ctx); return true; }
+    skip.keys.add(`${next.x},${next.y},${next.z}`); // 立てられない (ban 中・禁止等): この層では飛ばす
+    return true;
+  } catch { return true; }
+}
+// フェーズ4 単位2-e (SUSTAIN-TOOL-REMAKE-01): ツルハシ喪失時の再作成。判断は decideToolExit (純粋核)、
+// 計画は planLongTask (planBootstrap の 0-B/0-J 枠を通る)、実行は再作成 longtask (sustainToolRemake 印) へ委ねる。
+// 進行は揮発 r.sustainTool のみ (SUSTAIN_FIELDS は増やさない)。不変条件: (a) 発火は bestPickLevel===0 の実測時のみ
+// (b) 成否は「ツルハシを所持した」実測でのみ判定 (c) E2 は clearSustainState＋明示発話で荷物は手元 (d) 再作成中は幾何・降下を進めない
+// (e) 完了時は resume_check へ渡す (保存された枝位置を直接実行しない)。300秒・試行2回で E2 へ合流し、無限保留にしない。
+const SUSTAIN_TOOL_TIMEOUT_MS = 300000, SUSTAIN_TOOL_MAX_ATTEMPTS = 2;
+function tickSustainTool(bot, owner, r, ctx) {
+  try {
+    const st = r.sustain;
+    if (!st || st.phase === "suspended") { r.sustainTool = null; return false; }
+    const now = Date.now();
+    let t = r.sustainTool;
+    if (bestPickLevel(bot) >= 1) {
+      if (!t) return false;
+      r.sustainTool = null;
+      if (r.longtask && r.longtask.sustainToolRemake) { r.longtask = null; r.ltLegActive = false; r.mineLeg = null; r.spiral = null; saveLongTask(bot, r); }
+      r.sustainGeom = null; r.sustainReturn = null;
+      r.sustain = { ...st, phase: "resume_check" }; r.sustainPlan = resumePlan(r.sustain); persistSustain(bot, r, true);
+      try { say(owner, bot, "ツルハシを作り直しました。続きを掘ります", true); } catch {}
+      return true;
+    }
+    const stopE2 = (why) => {
+      noteFail(bot, "sustain:tool_e2", new Error(why));
+      if (r.longtask && r.longtask.sustainToolRemake) { r.longtask = null; r.ltLegActive = false; saveLongTask(bot, r); }
+      clearSustainState(bot, r);
+      try { say(owner, bot, "ツルハシを作り直せませんでした。ブランチマイニングはここで止めます。荷物は手元に残してあります", true); } catch {}
+      return true;
+    };
+    if (!t) { t = r.sustainTool = { stage: "decide", startedAt: now, lastProgressAt: now, attempts: 0 }; try { say(owner, bot, "ツルハシが無くなりました。作り直してから続けます", true); } catch {} }
+    if (now - t.startedAt > SUSTAIN_TOOL_TIMEOUT_MS) return stopE2("timeout");
+    if (t.stage === "await_longtask") {
+      if (r.longtask && r.longtask.sustainToolRemake) return true; // 駆動は tickLongTask が担う (本体ループで sustain より先行)
+      t.stage = "decide"; // 中止・中断で longtask が消えたのにツルハシが無い: 判断から入り直す
+    }
+    if (t.stage === "done") t.stage = "decide"; // 完了印はあるのに所持していない (落とした等): 判断から入り直す
+    if (t.attempts >= SUSTAIN_TOOL_MAX_ATTEMPTS) return stopE2("attempts");
+    if (r.longtask || (r.mission && r.mission.status === "active")) return true; // 他の作業が居る間は起動しない (奪わない)
+    let plan = null; try { plan = planLongTask({ target: "minecraft:stone_pickaxe", amount: 1 }, countInv(bot), invDurabilityOf(bot)); } catch { plan = null; }
+    const feasible = !!(plan && plan.feasible && Array.isArray(plan.legs) && plan.legs.length);
+    const canRecraft = feasible && plan.legs.every((l) => l && (l.type === "craft" || l.type === "smelt"));
+    const dec = decideToolExit({ pickaxeUsable: false, canRecraft, canGatherToolMaterial: feasible && !canRecraft });
+    if (dec.action === "stop") return stopE2("no_route");
+    const mo = { kind: "gather", target: "minecraft:stone_pickaxe", amount: 1, constraints: { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: [], returnTo: "owner", name: "石のツルハシ", tool: null, placement: null };
+    startLongTask(bot, owner, r, mo, plan, false);
+    if (r.longtask) { r.longtask.sustainToolRemake = true; saveLongTask(bot, r); }
+    t.stage = "await_longtask"; t.attempts++; t.lastProgressAt = now;
+    noteFail(bot, "sustain:tool_remake_start", new Error(`${dec.action} attempt=${t.attempts}`));
+    return true;
+  } catch { return true; } // 例外時も掘削へ落とさない (安全側)
+}
+// フェーズ4 単位2-e (SUSTAIN-2E-RETURN-01): 鉱場復帰。移動は deposit_home 往路と同じ r.target 作法。
+// 復帰中は tickBranchMine を一切呼ばない (現在位置で掘るため、離れた場所での掘削を構造的に防ぐ)。
+// 到達判定はセル基準 (水平<=1 かつ |dy|<=2): 幾何の計数は足元セル一致が前提で、手前で復元すると計数が永久に合わない。
+// 120秒無到達は suspend (粘らない)。
+function tickSustainReturn(bot, owner, r, ctx) {
+  try {
+    const st = r.sustain; const ret = r.sustainReturn;
+    if (!st || st.phase !== "at_depth" || !ret || !ret.cell) { r.sustainReturn = null; return false; }
+    const pos = bot.location; if (!pos) return true; // 位置不明の間は掘らず待つ
+    const curDim = String(bot.dimension?.id || "");
+    if (st.origin?.dim && curDim && curDim !== st.origin.dim && !curDim.endsWith(st.origin.dim)) { r.sustainReturn = null; suspendSustainState(bot, r); return true; } // 別次元では復帰できない。保留へ (E5)
+    const now = Date.now();
+    if (!ret.startedAt) ret.startedAt = now;
+    const cx = Math.floor(pos.x), cy = Math.floor(pos.y), cz = Math.floor(pos.z);
+    if (Math.abs(cx - ret.cell.x) <= 1 && Math.abs(cz - ret.cell.z) <= 1 && Math.abs(cy - ret.cell.y) <= 2) {
+      if (ret.geom) r.sustainGeom = ret.geom; // 作業面の幾何 (枝の途中を含む) を復元して続きから
+      r.sustainReturn = null;
+      return false; // 到達した tick は幾何へ渡す
+    }
+    if (now - ret.startedAt > 120000) { r.sustainReturn = null; r.target = null; suspendSustainState(bot, r); return true; } // 無到達で粘らない
+    r.target = { x: ret.cell.x + 0.5, y: ret.cell.y, z: ret.cell.z + 0.5 };
+    return true;
+  } catch { return true; } // 例外時も掘削へ落とさない (安全側)
+}
 function tickSustainBranch(bot, owner, r, ctx) {
   try {
     const st = r.sustain;
-    if (!st || st.phase !== "at_depth") return false;
+    if (!st || st.phase !== "at_depth" || st.kind !== "branch") return false; // pit は tickSustainPit が担う (v0.5.303)
     if (r.sustainStorage || ctx?.inv?.full) { if (tickSustainStorage(bot, owner, r, ctx)) return true; if (r.sustainStorage) return true; } // 単位2-d: 満杯時は幾何より先に保管を処理する。保管中は幾何へ進まない
+    if (r.sustainTool || bestPickLevel(bot) === 0) { if (tickSustainTool(bot, owner, r, ctx)) return true; if (r.sustainTool) return true; } // 単位2-e (SUSTAIN-TOOL-REMAKE-01): ツルハシが無ければ幾何より先に再作成を処理する。再作成中は幾何へ進まない
+    if (r.sustainReturn) { if (tickSustainReturn(bot, owner, r, ctx)) return true; if (r.sustainReturn) return true; } // 単位2-e: 保管で作業面を離れた後は、戻るまで掘らない
+    if (r.sustainReturn == null && !(r.mission && r.mission.status === "active") && !r.longtask && tickSustainEnd(bot, owner, r)) return true; // SUSTAIN-END-01: 目標到達・掘り尽くし・無進捗で終える
     if (r.mission && r.mission.status === "active") return false; // 降下側 decide と同じ譲り条件
     if (r.longtask) return false;
     if (r.mineLeg && !r.mineLeg.sustain) return false; // mission 由来 leg は奪わない
@@ -2347,6 +2558,15 @@ function tickSustainBranch(bot, owner, r, ctx) {
     // タイミング規則 (§5-3): 計数は tick 冒頭の足元セルが「期待する次セル」と一致したときだけ行う。
     const cur = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
     const cellEq = (c) => !!c && c.x === cur.x && c.y === cur.y && c.z === cur.z;
+    // 単位2-e ガード (v0.5.302 統合時に位置是正: ドラフト指定の leg 再合成直前では g.lastCell = cur の後になり常に一致して発火しないため、計数より前で判定する): 幾何があるのに足元が幾何の現在セルから離れている (保管・外力・想定外の移動) 場合は
+    // その場で掘らず復帰へ倒す。tickBranchMine は現在位置で掘るため、この検査が無いと鉱場でない場所を掘る。
+    {
+      const exp = g.lastCell || g.anchor;
+      if (exp && (Math.abs(cur.x - exp.x) > 2 || Math.abs(cur.z - exp.z) > 2 || Math.abs(cur.y - exp.y) > 2)) {
+        if (!r.sustainReturn) { r.sustainReturn = { cell: { x: exp.x, y: exp.y, z: exp.z }, geom: g, startedAt: null }; }
+        return true; // 次 tick から tickSustainReturn が引き取る
+      }
+    }
     if (g.mode === "main") {
       if (cellEq(branchCellFor(g.anchor, g.dir, g.mainProg + 1, 0, 0))) g.mainProg++;
     } else if (g.mode === "branch") {
@@ -2379,6 +2599,19 @@ function tickSustainBranch(bot, owner, r, ctx) {
     return true;
   } catch { return false; }
 }
+// フェーズ4 単位2-e (SUSTAIN-2E-RETURN-01): 保管で作業面を離れる前の退避。
+// 復帰先は origin (地表の開始地点) ではなく幾何の現在セル。sustainReturn が既にある場合は
+// 上書きしない (復帰途中で満杯が再発火しても元の作業面を失わない)。SUSTAIN_FIELDS は増やさない。
+function snapshotSustainReturn(r) {
+  try {
+    if (!r || r.sustainReturn) return;
+    const g = r.sustainGeom; if (!g || !g.anchor) return;
+    const cell = g.lastCell || g.anchor;
+    r.sustainReturn = { cell: { x: cell.x, y: cell.y, z: cell.z },
+      geom: { anchor: { ...g.anchor }, dir: { ...g.dir }, mainProg: g.mainProg, branchProg: g.branchProg, side: g.side, mode: g.mode, lastCell: { ...(g.lastCell || g.anchor) }, branchedAt: g.branchedAt ?? null },
+      startedAt: null };
+  } catch {}
+}
 // フェーズ4 単位2-d (SUSTAIN-2D-FULL-01): 満杯時の入庫/現地チェスト接続。判断は decideFullStorage (純粋核)、
 // 転送は transferFiltered (残量は手元へ戻る=消失なし)、記録は containerRecordFor の pos/dim のみを使い
 // opts は作り替える (kind=実ブロックtypeId, source="sustain": そのまま渡すと world_memory の k が "branch" で汚染される)。
@@ -2391,12 +2624,18 @@ function tickSustainStorage(bot, owner, r, ctx) {
     const now = Date.now();
     let ss = r.sustainStorage;
     if (!ss) { ss = r.sustainStorage = { stage: "decide", startedAt: now, lastProgressAt: now }; }
-    if (now - (ss.lastProgressAt || ss.startedAt || now) > 120000) { r.sustainStorage = null; suspendSustainState(bot, r); return true; } // 粘らない: 保留へ倒し既存の再開経路で戻る
+    if (now - (ss.lastProgressAt || ss.startedAt || now) > 120000) { if (ss.stage !== "decide") { if (r.sustain) r.sustain = { ...r.sustain, storageFails: (r.sustain.storageFails || 0) + 1 }; /* SUSTAIN-2D-STORAGE-FAIL-EXIT-01: 恒常失敗を数える (保存形で累積) */ } r.sustainStorage = null; suspendSustainState(bot, r); return true; } // 粘らない: 保留へ倒し既存の再開経路で戻る
     const hasChest = () => (countInv(bot)["minecraft:chest"] || 0) > 0;
     if (ss.stage === "decide") {
+      if ((st.storageFails || 0) >= 3) { // SUSTAIN-2D-STORAGE-FAIL-EXIT-01 (v0.5.302): 保管の恒常失敗は E1 と同格に打ち切る (無言ループ禁止)
+        noteFail(bot, "sustain:storage_fail_exit", new Error(String(st.storageFails)));
+        clearSustainState(bot, r);
+        try { say(owner, bot, "満杯の保管に続けて失敗したため、ここで止めます。荷物は手元に残してあります", true); } catch {}
+        return true;
+      }
       const home = homeOf(bot); const entry = homeEntryPoint(bot, home);
       const dec = decideFullStorage({ homeRegistered: !!home, homeReachable: !!entry, hasChest: hasChest(), canMakeChest: false, canGatherChestMaterial: false });
-      if (dec.action === "deposit_home") { ss.stage = "deposit_home"; ss.lastProgressAt = now; return true; }
+      if (dec.action === "deposit_home") { snapshotSustainReturn(r); ss.stage = "deposit_home"; ss.lastProgressAt = now; return true; } // 単位2-e: 作業面を離れる前に復帰先を退避する
       if (dec.action === "place_chest") { ss.stage = "place_chest"; ss.lastProgressAt = now; return true; }
       // stop (E1): 保管経路が無い。荷物は手元に残したまま打ち切りを明示して状態を破棄する (再開は新規入口から)
       clearSustainState(bot, r);
@@ -2411,7 +2650,7 @@ function tickSustainStorage(bot, owner, r, ctx) {
       if (dist(bot.location, entry) <= DELIVER_RANGE) {
         r.justDeposited = false;
         execArrive(bot, owner, { act: "deposit" }, ctx, null);
-        if (r.justDeposited) { r.sustainStorage = null; return true; } // 入庫完了。次 tick から幾何へ戻る (満杯が解けていなければ decide から入り直す)
+        if (r.justDeposited) { if (r.sustain && r.sustain.storageFails) r.sustain = { ...r.sustain, storageFails: 0 }; /* 成功で数え直し */ r.sustainStorage = null; persistSustain(bot, r, true); return true; } // 入庫完了。次 tick から幾何へ戻る (満杯が解けていなければ decide から入り直す)
         ss.stage = hasChest() ? "place_chest" : "suspend"; ss.lastProgressAt = now; return true; // 拠点側で入らなかった: 現地チェストへ、無ければ保留
       }
       return true;
@@ -2427,15 +2666,15 @@ function tickSustainStorage(bot, owner, r, ctx) {
         if (!solidAt(dim, { x: c.x, y: c.y - 1, z: c.z })) continue; // 下が固体でない所には置かない。掘って作らない
         cell = c; block = b; break;
       }
-      if (!cell) { r.sustainStorage = null; suspendSustainState(bot, r); return true; }
-      if (!takeFromInv(bot, "minecraft:chest", 1)) { r.sustainStorage = null; suspendSustainState(bot, r); return true; }
+      if (!cell) { if (r.sustain) r.sustain = { ...r.sustain, storageFails: (r.sustain.storageFails || 0) + 1 }; /* SUSTAIN-2D-STORAGE-FAIL-EXIT-01: 恒常失敗を数える (保存形で累積) */ r.sustainStorage = null; suspendSustainState(bot, r); return true; }
+      if (!takeFromInv(bot, "minecraft:chest", 1)) { if (r.sustain) r.sustain = { ...r.sustain, storageFails: (r.sustain.storageFails || 0) + 1 }; /* SUSTAIN-2D-STORAGE-FAIL-EXIT-01: 恒常失敗を数える (保存形で累積) */ r.sustainStorage = null; suspendSustainState(bot, r); return true; }
       let placed = false;
       try { block.setType("minecraft:chest"); placed = true; } catch {}
       let vb = null; try { vb = dim.getBlock(cell); } catch {}
       const cont = vb && isContainerBlock(vb.typeId) ? (() => { try { return vb.getComponent("minecraft:inventory")?.container; } catch { return null; } })() : null;
       if (!placed || !cont) { // 検証を通らなければ記録も転送もしない。消費したチェストは戻す (満杯時は足元へ落とし消失させない)
         try { const bc = invOf(bot); let rest = 1; if (bc) rest = addTo(bc, "minecraft:chest", 1); if (rest > 0) bot.dimension.spawnItem(new ItemStack("minecraft:chest", rest), bot.location); } catch {}
-        r.sustainStorage = null; suspendSustainState(bot, r); return true;
+        if (r.sustain) r.sustain = { ...r.sustain, storageFails: (r.sustain.storageFails || 0) + 1 }; /* SUSTAIN-2D-STORAGE-FAIL-EXIT-01: 恒常失敗を数える (保存形で累積) */ r.sustainStorage = null; suspendSustainState(bot, r); return true;
       }
       // 記録と containers 保存は転送より先 (転送後に落ちても行き先が残る)。アダプタ: opts は作り替える
       const rec = containerRecordFor(st, { x: cell.x, y: cell.y, z: cell.z, dim: dim.id });
@@ -2443,8 +2682,8 @@ function tickSustainStorage(bot, owner, r, ctx) {
       r.sustain = { ...st, containers: [...(st.containers || []), { x: cell.x, y: cell.y, z: cell.z, dim: dim.id }] };
       persistSustain(bot, r, true);
       const res = transferFiltered(bot, cont, null);
-      if (res && res.moved > 0) { r.sustainStorage = null; return true; } // 保管できた。満杯が残れば次 tick に decide から再判定する
-      r.sustainStorage = null; suspendSustainState(bot, r); return true; // 記録済みチェストは containers に残し保留へ (消失・投棄なし)
+      if (res && res.moved > 0) { if (r.sustain && r.sustain.storageFails) r.sustain = { ...r.sustain, storageFails: 0 }; /* 成功で数え直し */ r.sustainStorage = null; persistSustain(bot, r, true); return true; } // 保管できた。満杯が残れば次 tick に decide から再判定する
+      if (r.sustain) r.sustain = { ...r.sustain, storageFails: (r.sustain.storageFails || 0) + 1 }; /* SUSTAIN-2D-STORAGE-FAIL-EXIT-01: 恒常失敗を数える (保存形で累積) */ r.sustainStorage = null; suspendSustainState(bot, r); return true; // 記録済みチェストは containers に残し保留へ (消失・投棄なし)
     }
     // stage === "suspend" 等の終端指定
     r.sustainStorage = null; suspendSustainState(bot, r); return true;
@@ -3057,7 +3296,7 @@ function tickTunnel(bot, owner, r, ctx, goal) {
       else if (dsy && dsy.action === "off") spiralOff = true;
       if (!spiralOff) {
         const cur = d2StepAt(r.d2Anchor, r.tunnel.steps), nxt = d2StepAt(r.d2Anchor, r.tunnel.steps + 1);
-        if (cur && nxt && cur.x === bx && cur.y === by && cur.z === bz && Math.abs(nxt.x - bx) + Math.abs(nxt.z - bz) <= 1) { next = { x: nxt.x, y: nxt.y, z: nxt.z }; cells = [next, { x: next.x, y: next.y + 1, z: next.z }]; r.tunnel.d2Spiral = true; }
+        if (cur && nxt && cur.x === bx && cur.y === by && cur.z === bz && Math.abs(nxt.x - bx) + Math.abs(nxt.z - bz) <= 1) { next = { x: nxt.x, y: nxt.y, z: nxt.z }; cells = [next, { x: next.x, y: next.y + 1, z: next.z }]; if (next.y < by) cells.push({ x: next.x, y: next.y + 2, z: next.z }); r.tunnel.d2Spiral = true; } // STAIR-HEADROOM-01: 下りは頭上も
       }
     }
   } catch {}
@@ -3070,7 +3309,8 @@ function tickTunnel(bot, owner, r, ctx, goal) {
     const ny = dy < -1 ? by - 1 : dy > 1 ? by + 1 : by;                                                                      // 階段状に上下
     next = { x: bx + sx, y: ny, z: bz + sz };
     cells = [next, { x: next.x, y: ny + 1, z: next.z }];
-    if (ny > by) cells.push({ x: bx, y: by + 2, z: bz });                                                                     // 上り階段は頭上も
+    if (ny > by) cells.push({ x: bx, y: by + 2, z: bz });
+    if (ny < by) cells.push({ x: next.x, y: ny + 2, z: next.z }); // STAIR-HEADROOM-01 (v0.5.300): 下り階段は移る瞬間の頭上 (前方の今の頭の高さ) も開け、高さ2を保つ                                                                     // 上り階段は頭上も
   }
   }
   for (const c of cells) if (lavaNear(dim, c)) { abandonTunnel(bot, owner, r, "LAVA"); return; }
@@ -3327,7 +3567,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
   const m = createMission(mo, null);
   try { m.baseForbiddenTargets = baseFb579.map((x) => normForbiddenId(x)).filter((x) => typeof x === "string" && x); } catch {} // v0.5.79: base を mission 本体へ保持 (persistMission の JSON に同梱される)
   try { r.requestedTool = mo.tool ?? null; } catch {} // 0-C4 (cyc2020): 道具指定を実行側の参照点として保持する (mission.order.tool と二重に残し、装備選択の読み手が参照できるようにする)
-  r.mission = m; r.missionKills = 0; r.returnLatch = null; // P5-R06 V2: 新しい mission の開始は帰還ラッチを置換する try { if (r.huntHits instanceof Map) r.huntHits.clear(); else r.huntHits = new Map(); } catch {} r.suspendNotified = false; r.f1ProgSnap = null; r.f1NoProgResumes = 0; r.f1ProgAt = 0; r.liquidRelocs = 0; r.liquidEscape = null; r.mFound = false; r.sideTask = null; r.veinCands = []; r.treeCands = []; // 0-D1: 鉱脈候補は mission 単位 (前 mission の残りを持ち越さない) / 0-D3 R1: 木候補も同様 / F1-RESET-01 (v0.5.270, Claude Code版の統合): F1 進捗スナップショットと無進捗カウンタも mission 単位 (前 mission の最良記録 (y最小・歩数最大へラチェット) を引きずると、新しい mission が開始直後から無進捗扱いになり打ち切られる)
+  r.mission = m; r.missionKills = 0; r.returnLatch = null; // P5-R06 V2: 新しい mission の開始は帰還ラッチを置換する try { if (r.huntHits instanceof Map) r.huntHits.clear(); else r.huntHits = new Map(); } catch {} r.suspendNotified = false; try { if (r.mineLeg?.plain) { r.mineLeg = null; r.spiral = null; } } catch {} r.plainDigMission = null; r.plainDigFoldedFor = null; r.f1ProgSnap = null; r.f1NoProgResumes = 0; r.f1ProgAt = 0; r.liquidRelocs = 0; r.liquidEscape = null; r.mFound = false; r.sideTask = null; r.veinCands = []; r.treeCands = []; // 0-D1: 鉱脈候補は mission 単位 (前 mission の残りを持ち越さない) / 0-D3 R1: 木候補も同様 / F1-RESET-01 (v0.5.270, Claude Code版の統合): F1 進捗スナップショットと無進捗カウンタも mission 単位 (前 mission の最良記録 (y最小・歩数最大へラチェット) を引きずると、新しい mission が開始直後から無進捗扱いになり打ち切られる)
   // POLISH-ANIM-ORDERLOOK-01 feeder: 指示受理の辺で一度だけ発火を記録する (表示層のみ・実機確認待ち)
   try { if (announce && owner) { if (!r.orderlookState) r.orderlookState = createOrderLookState(); const oo = noteOrderAccepted(r.orderlookState, { nowMs: Date.now(), dist: dist(bot.location, owner.location), suppressed: false, danger: false, falling: r.selfFalling === true }); r.orderlookState = oo.state; if (oo.fired) r.lastOrderLook = { at: Date.now() }; } } catch {}
   r.withdrawBlocked = new Set(); r.withdrawCooldownUntil = 0; r.withdrawTargetKey = null; // Phase2 WITHDRAW Step B: 試行済み情報は mission 単位で初期化
@@ -3378,6 +3618,7 @@ function finishMission(bot, owner, r) {
       return;
     }
   } catch {}
+  try { if (r.mineLeg?.plain) { r.mineLeg = null; r.spiral = null; } r.plainDigMission = null; r.plainDigFoldedFor = null; } catch {} // PLAIN-DIG-DOWN-01: 単発の潜行 leg を畳む (次の指示は startMission 側でも掃除する)
   persistMission(bot, r, true);
   dps(bot, "cb_order", "");
   if (r.buildPlan && r.buildPlan.stage === "gather") advanceBuildGather(bot, owner, r);
@@ -3573,6 +3814,7 @@ function ensureStation(bot, r, leg) {
   return false;
 }
 // フェーズ4 単位2-b/2-c (統括承認済み定数): 枝坑は間隔3・枝長16・断面1×2。断面1×2 は tickBranchMine 深度到達後の前方掘り (fy, fy+1 の2セル) が既に満たす。間隔3・枝長16 の単一の正は sustain_math.js の BRANCH_INTERVAL/BRANCH_LENGTH (単位2-c2a で import へ移行。降下判定には使わない)。
+const SUSTAIN_PIT_DEFAULT_DEPTH = -58; // SUSTAIN-PIT-01: 指定が無ければ岩盤の手前まで
 const SUSTAIN_BRANCH_DEFAULT_DEPTH = -54, SUSTAIN_BRANCH_LEG_ITEM = "minecraft:diamond_ore";
 // ブランチマイニング：目標深度まで縦穴を掘り、深度では前方を掘り進む。鉱石が見つかれば通常の採取に戻る。
 function tickBranchMine(bot, owner, r, ctx) {
@@ -3645,6 +3887,9 @@ function tickBranchMine(bot, owner, r, ctx) {
       if (b.isLiquid) return "liquid"; // v0.4.56 (外部レビュー指摘4): 液体を「空いている」と扱って降りない/進まない
       if (b.typeId === "minecraft:bedrock") return "blocked";
     } catch { return "unknown"; }
+    // LAVA-SAFETY-01 (v0.5.303): 安全層。溶岩に面したセルは掘らない (掘ると流れ込む/その先へ降りる)。
+    // 液体扱いで返し、螺旋は離れた場所での作り直し→畳み、前方掘りは方向転換、上り螺旋は畳みの既存出口へ流す。
+    try { if (lavaNear(dim, { x, y, z })) { r.lastLavaGuard = { x, y, z, at: Date.now(), via: "branch" }; return "liquid"; } } catch {}
     if (startWork(bot, r, { x, y, z, typeId: b.typeId }, { skipAccess: true })) { r.target = { x: x + 0.5, y, z: z + 0.5 }; tickWork(bot, owner, r, ctx); tickWork(bot, owner, r, ctx); tickWork(bot, owner, r, ctx); } // 掘削ペース×3（縦穴・坑道を実用速度で）。v0.4.76 a06 M3: 坑道セル自体が対象なので遮蔽解決はしない
     // cycle0922 キュー0副次 (a02 P0): tickWork が TOOL_INSUFFICIENT で畳んでも無条件に "digging" を返すと、
     // 呼び出し側が同セルを毎 tick 再試行し 30 秒終了保証の対象外で無限ループになる。鮮度つきで伝播させる。
@@ -3723,6 +3968,48 @@ function tickBranchMine(bot, owner, r, ctx) {
   // 浅い leg では螺旋が残り2段 (k=total-2) の時点で前方掘りへ落ちてしまう。前方掘りは降下手段を持たないため
   // その場で無進捗となり、ミッション保留→F1見切りで長期タスクが死ぬ (実測: 丸石leg が y=targetY+2 で停止)。
   // 螺旋が進行中 (同一キーで保持中) の間は、完了 (k>=total) まで螺旋分岐を維持する。
+  // ORE-ASCEND-01 (v0.5.300): 帯の下限より下にいるときは、螺旋階段の逆 (2×2 を回りながら 1 段ずつ上がる) で leg.depth まで上がる。
+  // 掘るのは「今の段の頭上+1 (跳び上がる空間)」「次の段の頭」「次の段の足元」の 3 セル。どの段の床 (足元-1) も掘らない。
+  try {
+    // 鉱石ごとの「出る高さ帯」の下限。帯の中なら上り下りせず、その高さで出るまで水平に掘り続ける (帯の中ならいずれ必ず出るため)。
+    const ORE_BAND_MIN = [[/diamond|redstone|gold|lapis/, -64], [/iron/, -24], [/copper|emerald/, -16], [/coal|cobble|stone/, 0]];
+    const bandKey = `${leg?.item || ""} ${leg?.via || ""}`;
+    let bandMin = null; for (const [re, y] of ORE_BAND_MIN) if (re.test(bandKey)) { bandMin = y; break; }
+    const fy0 = Math.floor(pos.y);
+    const upKey = `up:${leg.item || ""}@${leg.depth ?? ""}`;
+    const upActive = !!(r.spiral && r.spiral.up && r.spiral.key === upKey);
+    if (Number.isFinite(targetY) && (upActive || (Number.isFinite(bandMin) && fy0 < bandMin && fy0 < targetY - 1))) {
+      const upCell = (st0, k) => { const o = st0.cyc[((k % 4) + 4) % 4]; return { x: st0.x0 + o[0], y: st0.y0 + k, z: st0.z0 + o[1] }; };
+      const anchorUp = () => { const cyc = typeof spiralCycle === "function" ? spiralCycle("cw", 0) : [[0, 0], [1, 0], [1, 1], [0, 1]]; return { up: true, key: upKey, cyc, x0: Math.floor(pos.x) - cyc[0][0], z0: Math.floor(pos.z) - cyc[0][1], y0: fy0, k: 0 }; };
+      let st = upActive ? r.spiral : null;
+      if (!st) st = r.spiral = anchorUp();
+      else { let lk = null; for (let k = 0; k <= Math.max(0, targetY - st.y0) + 2; k++) { const c = upCell(st, k); if (c.x === Math.floor(pos.x) && c.y === fy0 && c.z === Math.floor(pos.z)) { lk = k; break; } } if (lk == null) st = r.spiral = anchorUp(); else st.k = lk; }
+      const total = Math.max(0, targetY - st.y0);
+      if (st.k >= total) { r.spiral = null; r.mineDir = null; /* 到達: この tick は前方 (水平) 掘りへ */ }
+      else {
+        const cur = upCell(st, st.k), nxt = upCell(st, st.k + 1);
+        for (const c of [{ x: cur.x, y: cur.y + 2, z: cur.z }, { x: nxt.x, y: nxt.y + 1, z: nxt.z }, { x: nxt.x, y: nxt.y, z: nxt.z }]) {
+          if (lavaNear(dim, c)) { r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; }
+          const res = digAt(c.x, c.y, c.z);
+          if (res === "tool") { r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; }
+          if (res === "unknown") { holdUnknown(); return; }
+          if (res === "held") { holdHeld(); return; }
+          if (res === "blocked" || res === "liquid") { noteFail(bot, "branchmine:ascend_blocked", new Error(`${c.x},${c.y},${c.z} ${res}`)); r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; }
+          if (res === "digging") { let bb = null; try { bb = dim.getBlock(c); } catch {} if (!bb || bb.typeId !== "minecraft:air") { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } }
+        }
+        let floorOk = false; try { const fb = dim.getBlock({ x: nxt.x, y: nxt.y - 1, z: nxt.z }); floorOk = !!fb && solidOfTypeId(fb.typeId) && !fb.isLiquid; } catch {}
+        if (!floorOk) { noteFail(bot, "branchmine:ascend_no_floor", new Error(`${nxt.x},${nxt.y - 1},${nxt.z}`)); r.spiral = null; r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // 段の床が無い (洞窟) なら上れないので leg を畳む (探索側へ戻す)
+        // 移動は teleport を新設せず歩行 (段差1の上りは地上歩行が登れる)。次 tick の位置照合 (locate) で k が進む。
+        // フェーズ2 の teleport 入口集約 (B分類 tunnel 3件) を増やさないため。
+        const dest = { x: nxt.x + 0.5, y: nxt.y, z: nxt.z + 0.5 };
+        const lastTp = r.tunnelPath && r.tunnelPath[r.tunnelPath.length - 1];
+        if (!r.tunnelPath) r.tunnelPath = [];
+        if (!lastTp || Math.floor(lastTp.x) !== cur.x || Math.floor(lastTp.y) !== cur.y || Math.floor(lastTp.z) !== cur.z) { r.tunnelPath.push({ x: cur.x + 0.5, y: cur.y, z: cur.z + 0.5 }); if (r.tunnelPath.length > 400) r.tunnelPath.shift(); }
+        r.target = dest;
+        return;
+      }
+    }
+  } catch {}
   const spiralInProgress = !!(r.spiral && r.spiral.key === `${leg.item || ""}@${leg.depth ?? ""}`);
   if (pos.y > targetY + 2 || spiralInProgress) {
     // 螺旋階段 (要望バッチB, v0.4.90): 縦穴＋飛行一気降下を廃し、2×2螺旋を1段ずつ掘って降りる (歩いて戻れる形状)。
@@ -3780,7 +4067,11 @@ function tickBranchMine(bot, owner, r, ctx) {
     else { const DIRS4 = [[1, 0], [-1, 0], [0, 1], [0, -1]]; const dd = DIRS4[Math.floor(Math.random() * 4)]; r.mineDir = { x: dd[0], z: dd[1] }; }
   } // 基礎 BM-12 (v0.4.65): 方向は4直交のみ。角度の丸めは約1/3で斜めになり、nav の角抜け禁止 (両直交セルの到達可能性が必須) と矛盾して坑道を通れなかった
   const d = r.mineDir, fx = Math.floor(pos.x) + d.x, fz = Math.floor(pos.z) + d.z, fy = Math.floor(pos.y) - 1;
-  for (const yy of [fy, fy + 1]) {
+  // STAIR-HEADROOM-01 (v0.5.300): 前方掘りが毎歩 1 段下がる (足元-1 と足元の 2 セル) うえ、移る瞬間の頭上 (前方の足元+1) を掘らず
+  // 高さ1の隙間をすり抜けていた。目標深度より上にいる間だけ下り階段にして頭上まで 3 セル開け、深度に着いたら水平 (足元・頭の 2 セル) に掘る。
+  const fyBase = Math.floor(pos.y), descendFwd = Number.isFinite(targetY) && fyBase > targetY;
+  const fwdCells = descendFwd ? [fyBase + 1, fyBase, fyBase - 1] : [fyBase + 1, fyBase];
+  for (const yy of fwdCells) {
     const res = digAt(fx, yy, fz);
     if (res === "tool") { r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // cycle0922: 道具不足で leg を畳み無限再試行を断つ
     if (res === "blocked" || res === "liquid") { // cycle0005 F-1 是正: まず blocked をガードへ記録する (元凶方向の保持・再blocked無効化・累計30秒で leg を畳む出口)。その後に回転し、resteer は元凶方向へは戻さない
@@ -3811,6 +4102,18 @@ function concreteItemOf(item, inv) {
 // findSources の block 源が石系・鉱石系 (stone/deepslate/_ore/ancient_debris) なら潜行対象とする。
 // ただし源の dim が現在次元と異なる場合は立てない (quartz/nether_gold_ore 等でオーバーワールド無限坑道化を防ぐ次元ガード)。
 function mineLegForLeg(leg, bot) {
+  // ORE-DEPTH-BAND-01 / ORE-ASCEND-01 (v0.5.300): 深さ指定のない鉱石・石の潜行先。従来は常に「今の高さ-4」で、深い所にいると石炭・銅まで深層岩帯へ潜っていた。
+  // 出やすい高さの下限より下へは潜らず、下限より下にいるなら下限+8 を目標にして上り螺旋で戻る。表は関数内に置く (抽出ハーネスが本関数単体で評価できるように)。
+  const shallowMineDepth = (bot0, leg0) => {
+    const ORE_FLOOR_Y = [[/coal/, 0], [/copper/, 0], [/emerald/, -16], [/cobble|stone/, 0]];
+    const y = Math.floor(bot0.location.y);
+    let floor = null;
+    const key = `${leg0?.item || ""} ${leg0?.via || ""}`;
+    for (const [re, f] of ORE_FLOOR_Y) if (re.test(key)) { floor = f; break; }
+    if (floor === null) return y - 4;
+    if (y < floor) return floor + 8;
+    return Math.max(y - 4, floor);
+  };
   try {
     const curDim = String(bot?.dimension?.id || "");
     const curShort = curDim.includes("nether") ? "nether" : curDim.includes("the_end") || curDim.endsWith(":end") ? "end" : "overworld";
@@ -3823,13 +4126,13 @@ function mineLegForLeg(leg, bot) {
     const candIds = [];
     try { const e = findSources(target); if (e?.sources) for (const s of e.sources) if (s?.kind === "block") candIds.push(s); } catch {}
     try { const e2 = leg?.item && leg.item !== target ? findSources(leg.item) : null; if (e2?.sources) for (const s of e2.sources) if (s?.kind === "block") candIds.push(s); } catch {}
-    for (const s of candIds) { if (isStoneOre(s.id) && dimOk(s.where?.dim || "overworld")) return { depth: Math.floor(bot.location.y) - 4, item: leg.item }; }
+    for (const s of candIds) { if (isStoneOre(s.id) && dimOk(s.where?.dim || "overworld")) return { depth: shallowMineDepth(bot, leg), item: leg.item }; }
     if (leg?.via && isStoneOre(leg.via)) {
       // via の次元は sourcing 源で確認できる場合だけ許可し、不明な nether 系は立てない
       let viaDim = null; try { const ev = findSources(target); const hit = ev?.sources?.find((s) => s.id === leg.via); viaDim = hit?.where?.dim || null; } catch {}
-      if (dimOk(viaDim)) return { depth: Math.floor(bot.location.y) - 4, item: leg.item };
+      if (dimOk(viaDim)) return { depth: shallowMineDepth(bot, leg), item: leg.item };
     }
-    if (leg?.item === "group:cobble") return { depth: Math.floor(bot.location.y) - 4, item: leg.item };
+    if (leg?.item === "group:cobble") return { depth: shallowMineDepth(bot, leg), item: leg.item };
     return null;
   } catch { return null; }
 }
@@ -3881,6 +4184,7 @@ function tickLongTask(bot, owner, r, ctx) {
   try { if (lt.tool && r.toolAppliedLegIdx !== lt.legIdx) { r.toolAppliedLegIdx = lt.legIdx; applyRequestedTool(bot, owner, r, lt.tool); if (r.toolUseNote) r.toolUseNote = null; } } catch {}
   let fbIds = Array.isArray(lt.forbiddenTargets) ? [...lt.forbiddenTargets] : []; try { if (!Array.isArray(lt.baseForbiddenTargets)) lt.baseForbiddenTargets = deriveBaseForbiddenIds(lt.forbiddenTargets, r.sessionForbids, "gather"); fbIds = recomputeForbiddenIds(lt.baseForbiddenTargets, r.sessionForbids, "gather"); lt.forbiddenTargets = fbIds; } catch {} // v0.5.79: 和集合の単調増加を置換へ (解除が実行中タスクへ反映される) // cycle0117 G6-b: lt スナップショットと現行セッション禁止の和集合 (開始後の禁止も拾う)。断片ハーネス等で純粋核が無い環境ではスナップショットへ fail-safe
   if (lt.phase === "deliver") {
+    if (lt.sustainToolRemake) { r.longtask = null; r.ltLegActive = false; r.mineLeg = null; r.spiral = null; saveLongTask(bot, r); if (r.sustainTool) r.sustainTool.stage = "done"; return true; } // 単位2-e (SUSTAIN-TOOL-REMAKE-01): 再作成したツルハシは納品しない。所持確認と鉱場復帰は tickSustainTool が担う
     // LT-DELIVER-NOEXIT (cycle1322, a01): deliver 相の終了保証。従来は上限が無く、入庫常時失敗/未到達で
     // 毎tick占有し続け cb_longtask 永続化で再起動でも解消しなかった。計数は lt 自体に保持し再起動を跨ぐ。
     // 旧セーブ復元時は遅延初期化する (未初期化の NaN 比較で出口が閉じる同型事故の予防)。
@@ -4474,6 +4778,18 @@ function fillOnce(bot, owner, r) {
 function tryGoapHandover(bot, owner, r, m, step, ho) {
   const leg = ho?.leg; if (!leg || !m || m.status !== "active" || !step || step.type !== "gather_block") return false;
   try { if (Array.isArray(m.order?.constraints?.forbiddenTargets) && m.order.constraints.forbiddenTargets.includes(leg.item)) { r.lastPlanHandover = { ok: false, reason: "forbidden", item: leg.item, at: Date.now() }; return false; } } catch {}
+  if (leg.kind === "place") { // GOAP-STEPS-HANDOVER-02 (v0.5.303) 第2段: 設備の設置は ensureStation (既存の設置 executor) へ渡す
+    const st = leg.item; const before = (() => { try { return countInv(bot)[st] || 0; } catch { return null; } })();
+    let okP = false; try { okP = !!ensureStation(bot, r, { type: st === "minecraft:furnace" ? "smelt" : "craft", station: st === "minecraft:crafting_table" ? "table" : null }); } catch { okP = false; }
+    const after = (() => { try { return countInv(bot)[st] || 0; } catch { return null; } })();
+    const placed = okP && Number.isInteger(before) && Number.isInteger(after) && after < before;
+    try { const rec = { act: "PLACE", ok: okP, reason: okP ? null : "place_failed", item: st, gained: 0, at: Date.now(), via: "goap_handover", placed }; r.lastPlace = rec; commitLastAction(r, rec); } catch {}
+    r.lastPlanHandover = { ok: okP, reason: okP ? null : "place_failed", item: st, firstStep: ho.firstStep ?? null, at: Date.now() };
+    if (!okP) return false;
+    r.planHandoverUsedFor = { at: ho.at ?? null, sig: ho.sig ?? null };
+    if (placed) { try { say(owner, bot, `${nameOfItem(st)}を置きました`, true); } catch {} }
+    return true;
+  }
   const execLeg = { type: leg.kind, item: leg.item, need: leg.need, needs: leg.needs, station: leg.station === "minecraft:crafting_table" ? "table" : null };
   if (leg.station && !ensureStation(bot, r, execLeg)) { r.lastPlanHandover = { ok: false, reason: "station_unavailable", item: leg.item, at: Date.now() }; return false; }
   const res = leg.kind === "craft" ? executeCraftLeg(invOf(bot), execLeg) : executeSmeltLeg(invOf(bot), execLeg);
@@ -4487,6 +4803,7 @@ function tryGoapHandover(bot, owner, r, m, step, ho) {
 function applyDirective(bot, owner, r, ctx, scan, d) {
   const m = r.mission;
   switch (d.action) {
+    case "dig": { r.moveAct = "follow"; break; } // PLAIN-DIG-DOWN-01: 移動・掘削は直後の tickBranchMine が担う
     case "move": {
       let tgt = null; const t = d.target;
       if (t === "owner") tgt = behindOf(owner, 2);
@@ -4526,6 +4843,59 @@ function applyDirective(bot, owner, r, ctx, scan, d) {
   }
 }
 // 固定中のミッション目標がまだ実在するか（ブロックは同種か／エンティティ・アイテムは有効か）
+// TARGET-PREEMPT-NEAR-01 (v0.5.300): 固定目標が遠いとき、ずっと近い同種の対象が見えたら乗り換える (3秒間隔、半分未満かつ8以内のときだけ)。
+function preemptNearTarget(bot, r, scan, step, ft) {
+    try {
+      if (ft && ft.found && ft.kind === "block" && ft.loc && step && step.type === "gather_block" && !r.work && !r.tunnel && Date.now() - (r.preemptAt || 0) > 3000) {
+        r.preemptAt = Date.now();
+        const dOld = dist(bot.location, { x: ft.loc.x + 0.5, y: ft.loc.y + 0.5, z: ft.loc.z + 0.5 });
+        if (dOld > 10) {
+          const alt = findMissionTarget(bot, r, scan, step, false);
+          if (alt && alt.found && alt.kind === "block" && alt.loc && !isBanned(alt.loc, alt.typeId, r.mBanKey, r.mBanUntil, Date.now())) {
+            const dNew = dist(bot.location, { x: alt.loc.x + 0.5, y: alt.loc.y + 0.5, z: alt.loc.z + 0.5 });
+            if (dNew <= 8 && dNew < dOld * 0.5) { noteFail(bot, "mission:target_preempt", new Error(`${ft.loc.x},${ft.loc.y},${ft.loc.z} d=${dOld.toFixed(1)} -> ${alt.loc.x},${alt.loc.y},${alt.loc.z} d=${dNew.toFixed(1)} via=${alt.detail?.via || "scan"}`)); ft = alt; r.mTargetLoc = null; r.mTargetKey = ""; }
+          }
+        }
+      }
+    } catch {}
+  return ft;
+}
+const TREELESS_BIOME_RE = /desert|(?<!wooded_)badlands|mesa|ocean|beach|mushroom|stony_peaks|frozen_peaks|jagged_peaks|ice_spikes|snowy_plains|deep_dark|stony_shore/;
+function biomeIdAt(dim, loc) { try { const bt = dim.getBiome(loc); return String(bt?.id || bt?.name || "").toLowerCase(); } catch { return null; } }
+function tickBiomeEscape(bot, owner, r, m, step, ft) {
+  const isLog = step && (step.type === "gather_block" || step.type === "side_collect") && /(^|:)([a-z_]*_)?log$/.test(String(step.target || ""));
+  if (!isLog || ft?.found || r.work || r.tunnel || !String(bot.dimension?.id || "").includes("overworld")) { if (r.biomeEscape && !isLog) r.biomeEscape = null; return false; }
+  const dim = bot.dimension, pos = bot.location, now = Date.now();
+  const here = biomeIdAt(dim, pos) || r.biomeId || "";
+  const e = r.biomeEscape;
+  if (!TREELESS_BIOME_RE.test(here)) {
+    if (e) { // 抜けた: 通常探索をここから始め直す
+      r.biomeEscape = null;
+      try { for (const k of ["searchStage", "searchWp", "wpObs", "unknownObs", "regionObs", "stallObs"]) if (k in step) step[k] = 0; step.searchCenter = null; } catch {}
+      noteFail(bot, "mission:biome_escape_done", new Error(here));
+    }
+    return false;
+  }
+  if (e && (e.given || now - e.start > 360000 || Math.hypot(pos.x - e.sx, pos.z - e.sz) > 640)) { e.given = true; return false; } // 6分/640ブロック移動しても抜けなければ通常探索へ任せる
+  if (!e || now - (e.planAt || 0) > 8000) {
+    let best = null;
+    for (const dd of [64, 128, 192]) {
+      for (let i = 0; i < 8; i++) {
+        const a = i * Math.PI / 4, x = pos.x + Math.cos(a) * dd, z = pos.z + Math.sin(a) * dd;
+        const id = biomeIdAt(dim, { x, y: pos.y, z }); if (!id || TREELESS_BIOME_RE.test(id)) continue;
+        const pen = e?.dir ? (1 - (Math.cos(a) * e.dir.x + Math.sin(a) * e.dir.z)) * 20 : 0; // 進行方向を急に変えない
+        if (!best || dd + pen < best.score) best = { score: dd + pen, dir: { x: Math.cos(a), z: Math.sin(a) }, id };
+      }
+      if (best) break;
+    }
+    const dir = best?.dir || e?.dir || (() => { const a = Math.random() * Math.PI * 2; return { x: Math.cos(a), z: Math.sin(a) }; })();
+    if (!e) { r.biomeEscape = { start: now, sx: pos.x, sz: pos.z, dir, planAt: now }; noteFail(bot, "mission:biome_escape", new Error(`${here} -> ${best?.id || "unknown"}`)); try { say(owner, bot, "ここは木が生えない土地です。木のある所まで移動します", true); } catch {} }
+    else { e.dir = dir; e.planAt = now; }
+  }
+  const d = r.biomeEscape.dir;
+  r.target = { x: pos.x + d.x * 24, y: pos.y, z: pos.z + d.z * 24 }; r.moveAct = "follow";
+  return true;
+}
 function missionTargetValid(bot, r) {
   if (!r.mTargetLoc) return false;
   try { if (scanBanned(r, r.mTargetLoc, r.mTargetType, Date.now())) return false; } catch {} // LOG-SCAN-BETA-01 (cyc2469): 固定目標も ban を照合し、workBan 中の固定空転を塞ぐ
@@ -4701,6 +5071,7 @@ function tickMission(bot, owner, ctx, scan) {
       }
     }
   }
+  try { if (ft && ft.found && r.mTargetLoc && ft.loc === r.mTargetLoc) ft = preemptNearTarget(bot, r, scan, step, ft); } catch {} // TARGET-PREEMPT-NEAR-01: 固定目標のときだけ (固定区間の外で適用する)
   r.mFound = !!ft.found;
   try { r.mTargetState = { state: ft.found ? "present" : (ft.detail?.state || "absent"), typeId: step?.target || null, at: Date.now() }; } catch {} // Phase2 INSPECT Step 3a (v0.4.11): 対象状態の記録のみ (分岐は変えない、読み手移行は Step 3b)
   // Phase3 GOAP-lite 影評価 (v0.4.12→v0.4.14): gather ステップについて代替調達＋CRAFT/PLACE 計画を 5 秒間引きで計算し r.lastPlan へ記録するだけ (実行・分岐は変えない、Phase 4 の読み手用)。state は goap_state が三状態で構築する (99 番兵は廃止: near は存在=1、chest は中身実測の合算のみ)
@@ -4899,8 +5270,19 @@ function tickMission(bot, owner, ctx, scan) {
       }
     }
   } catch {}
+  // PLAIN-DIG-DOWN-01 (v0.5.300): 長期タスク外の採掘指示にも潜行 leg を用意する (鉱石・石だけ。mineLegForLeg が判定)。畳まれたらこのミッション中は作り直さない
+  let canDigDown = false, digEager = false;
+  try {
+    if (step && step.type === "gather_block" && !r.longtask) {
+      if (!r.mineLeg && r.plainDigFoldedFor !== m.id) { const pl = { item: step.target, via: null, depth: mineDepthFor(step.target), dim: null }; const ml = mineLegForLeg(pl, bot); if (ml) { r.mineLeg = { ...ml, plain: true }; r.plainDigMission = m.id; r.mineDir = null; r.resteerGuard = null; } }
+      else if (r.mineLeg?.plain && r.plainDigMission === m.id) {}
+      if (r.mineLeg?.plain && r.plainDigMission === m.id) { canDigDown = true; digEager = Number.isFinite(r.mineLeg.depth) && bot.location.y > r.mineLeg.depth + 10; }
+      else if (!r.mineLeg && r.plainDigMission === m.id) r.plainDigFoldedFor = m.id; // 潜行が畳まれた (塞がれ・道具不足等) → 以後は従来の探索→保留
+    }
+  } catch {}
   const wCand = buildWithdrawCandidate(bot, r, m, step);
   const obs = {
+    canDigDown, digEager,
     regionSearch, searchExhausted,
     invCounts, kills: r.missionKills || 0, nearestDist, gotoHoriz, gotoDy,
     dangerDist: ctx.danger.safetyNearestDist, pos: posSnap, dim: dimSnap,
@@ -4945,6 +5327,9 @@ function tickMission(bot, owner, ctx, scan) {
   // GOAP-STEPS-HANDOVER-01 第1段: 検証済み計画の第一手を既存 executor で1回だけ実行する
   if (obs.goapHandover) { try { if (tryGoapHandover(bot, owner, r, m, step, obs.goapHandover)) return true; } catch {} }
   let d = null;
+  // BIOME-ESCAPE-01 (v0.5.300): 原木を探しているのに木の生えないバイオーム (砂漠・荒野・海・山頂など) にいて見つからないときは、
+  // 輪の探索で粘らず、近くの「木が生えうるバイオーム」の方角へまっすぐ移動する。バイオームが変わったら通常探索をその場から始め直す。
+  try { if (tickBiomeEscape(bot, owner, r, m, step, ft)) { persistMission(bot, r); return true; } } catch {}
   try { d = advance(m, obs); } catch {}
   // Phase3 READ-1 (v0.4.54): G-1 第1層 採用会計 (転記のみ・再分類なし) + 消費記録。applyDirective より前に確定させる
   try {
@@ -5636,8 +6021,9 @@ system.runInterval(() => {
     }
     // cycle0606 PLAIN-SUSPEND-NOEXIT: 単発 suspended 6理由の期限型出口 (別担い手 tickPlainSuspendExpiry、10分で終了掃除)
     if (!consumed && !r.longtask && r.mission && r.mission.status === "suspended") {
-      const pres = tickPlainSuspendExpiry(bot, r);
+      const pres = tickPlainRetry(bot, r) || tickPlainSuspendExpiry(bot, r); // PERSIST-01: やり直しが先、期限出口は従来どおり
       // waiting は消費しない (保留中も通常行動を妨げない。従来の suspended 単発の振る舞いを維持)
+      if (pres === "resumed") { try { say(p, bot, `もう一度、場所を変えて探してみます (${r.mission.plainRetries}/${PLAIN_RETRY_MAX})`, true); } catch {} }
       if (pres === "expired") { const rsn = r.mission.suspendReason; say(p, bot, `保留が長引いたため、指示を中断しました。${SUSPEND_JP[rsn] || "進めなくなりました"}`, true); noteFail(bot, "mission:plain_suspend_expired", new Error(rsn || "")); r.mission = null; clearPlanRecords(r); clearPendingTool(bot, r); clearPendingGearSet(bot, r); persistMission(bot, r, true); consumed = true; }
     }
     // キュー0副次 R1 (cycle1421): 単発ミッションの toolNeed は昇格接続が消費の入口になる (実装は tickLongTask 内の1か所のまま)
@@ -5648,6 +6034,7 @@ system.runInterval(() => {
     if (!liqEsc && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
     if (!liqEsc && !consumed && tickSustainDescent(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-b: 持続採掘の降下駆動 (mission/longtask 稼働中は decide 側で譲るため、ここでは consumed のみを見る)
     if (!liqEsc && !consumed && r.sustain?.phase === "at_depth" && tickSustainBranch(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-c2b: ブランチ幾何の駆動接続 (形B)。降下が手を離した at_depth でのみ幾何駆動へ渡す
+    if (!liqEsc && !consumed && r.sustain?.kind === "pit" && tickSustainPit(bot, p, r, ctx)) consumed = true; // SUSTAIN-PIT-01 (v0.5.303): 露天掘りの駆動
     if (!consumed && r.buildPlan && r.buildPlan.stage === "gather" && tickGatherNoProgress(bot, p, r)) consumed = true; // GATHER-NOEXIT: suspended でも評価されるよう active ゲートの外・前
     if (r.mission && r.mission.status === "active") {
       const hm = r.mission.order.constraints.hostiles;
@@ -6601,9 +6988,11 @@ function handleChatMessage(p, rawIn) {
     if (onlySustain) {
       // 単位2-c1: sustain 単独の中止は状態を破棄せず suspended へ倒す (E5。鉱場は保持し、再開指示で resume_check から戻れる)。sustain 由来の leg と駆動フラグだけを畳む
       if (r.mineLeg && r.mineLeg.sustain) r.mineLeg = null;
-      r.sustainDescent = null; r.spiral = null; r.sustainGeom = null; r.sustainStorage = null; // 単位2-c2b/2-d: 揮発状態も畳む (鉱場状態は保存形で保持)
+      r.sustainDescent = null; r.spiral = null; r.sustainGeom = null; r.sustainStorage = null; r.sustainReturn = null; r.sustainTool = null; // 単位2-c2b/2-d: 揮発状態も畳む (鉱場状態は保存形で保持)
+      const stopLabel = r.sustain?.kind === "pit" ? "露天掘り" : "ブランチマイニング";
       suspendSustainState(bot, r);
-      system.run(() => { say(p, bot, "分かりました。ブランチマイニングは止めました。鉱場の状態は残してあります", true); try { conv.hear(raw, "sustain_cancel"); } catch {} });
+      r.sustainUserStopped = true; // SUSTAIN-END-01 (v0.5.303): 「やめて」で止めた保留は、60秒冷却の自動再開 (revive) の対象にしない。再開は再指示のみ
+      system.run(() => { say(p, bot, `分かりました。${stopLabel}は止めました。鉱場の状態は残してあります`, true); try { conv.hear(raw, "sustain_cancel"); } catch {} });
     } else if (onlyPending) {
       clearPendingCondition(bot, r);
       system.run(() => { say(p, bot, "分かりました。条件の指示は取り下げました", true); try { conv.hear(raw, "pending_condition_cancel"); } catch {} });
@@ -6652,21 +7041,40 @@ function handleChatMessage(p, rawIn) {
       return;
     }
     if (r.sustain && r.sustain.phase === "suspended") { // 保留中の再指示は新規開始でなく再開とする (鉱場を捨てない E5)。resume_check へ戻し、現状態の読み直しは tickSustainDescent 側の既存経路に委ねる
-      r.sustain = { ...r.sustain, phase: "resume_check" }; r.sustainPlan = resumePlan(r.sustain); persistSustain(bot, r, true);
+      r.sustain = { ...r.sustain, phase: "resume_check" }; r.sustainPlan = resumePlan(r.sustain); r.sustainUserStopped = false; persistSustain(bot, r, true);
       system.run(() => { say(p, bot, "ブランチマイニングを再開します。鉱場の状態を確認してから降ります", true); try { conv.hear(raw, "branch_mining_resume"); } catch {} });
       return;
     }
     let started = null;
-    try { const loc = bot.location, dim = bot.dimension?.id; if (loc && dim) started = startSustainState(bot, r, { kind: "branch", origin: { x: Math.floor(loc.x), y: Math.floor(loc.y), z: Math.floor(loc.z), dim }, dir: null, targetDepth: SUSTAIN_BRANCH_DEFAULT_DEPTH }); } catch { started = null; }
+    try { const loc = bot.location, dim = bot.dimension?.id; if (loc && dim) started = startSustainState(bot, r, { kind: "branch", origin: { x: Math.floor(loc.x), y: Math.floor(loc.y), z: Math.floor(loc.z), dim }, dir: null, targetDepth: SUSTAIN_BRANCH_DEFAULT_DEPTH, goal: parseSustainGoal(bot, raw) }); } catch { started = null; }
     if (!started) { // 開始できなかった場合は受理したように見せず、明示拒否へ倒す (0-C7 最低ライン。hear 種別と文面の接頭辞は従来ゲートと同一に保ち、既存の回帰固定を壊さない)
       system.run(() => { say(p, bot, "ブランチマイニングは、まだできません。開始位置と次元を確認できませんでした。個別の鉱石なら、個数を言えば集めます", true); try { conv.hear(raw, "branch_mining_unsupported"); } catch {} });
       return;
     }
-    system.run(() => { say(p, bot, `ブランチマイニングを開始します。まず目標深度（${SUSTAIN_BRANCH_DEFAULT_DEPTH}）まで降り、枝坑を掘り進めます。満杯になったら保管へ回ります。止める時は「やめて」とどうぞ`, true); try { conv.hear(raw, "branch_mining_start"); } catch {} });
+    system.run(() => { say(p, bot, `ブランチマイニングを開始します。まず目標深度（${SUSTAIN_BRANCH_DEFAULT_DEPTH}）まで降り、枝坑を掘り進めます。満杯になったら保管へ回ります。${started.goal ? `${nameOfItem(started.goal.item)}が${started.goal.count}個集まったら終えます。` : ""}止める時は「やめて」とどうぞ`, true); try { conv.hear(raw, "branch_mining_start"); } catch {} });
     return;
   }
   if (/(露天掘り)/.test(raw) && /(して|をして|やって|開始|頼む|お願い)/.test(raw) && !/(教えて|方法|どう|？|\?)/.test(raw) && !/(しないで|しない|するな)/.test(raw)) {
-    system.run(() => { say(p, bot, "露天掘りは、まだできません。範囲を層ごとに掘り下げる持続採掘が未実装です。個別の鉱石なら、個数を言えば集めます", true); try { conv.hear(raw, "open_pit_unsupported"); } catch {} });
+    // 0-M 単位3 (SUSTAIN-PIT-01, v0.5.303): 露天掘りの開始経路。branch と同じ受理作法 (状態生成の成功で受理、駆動は本体ループの tickSustainPit)。
+    if (r.mission || r.longtask) { system.run(() => { say(p, bot, "今は別の作業中です。終わるか、中止してからどうぞ。露天掘りは開始していません", true); try { conv.hear(raw, "open_pit_busy"); } catch {} }); return; }
+    if (r.sustain && r.sustain.kind !== "pit") { system.run(() => { say(p, bot, "別の持続採掘の状態が残っています。そちらを先にどうぞ。露天掘りは開始していません", true); try { conv.hear(raw, "open_pit_busy"); } catch {} }); return; }
+    if (r.sustain && r.sustain.phase !== "suspended") { system.run(() => { say(p, bot, "露天掘りは、既に動いています。止める時は「やめて」とどうぞ", true); try { conv.hear(raw, "open_pit_already"); } catch {} }); return; }
+    if (r.sustain && r.sustain.phase === "suspended") { r.sustain = { ...r.sustain, phase: "resume_check" }; r.sustainSuspendedAt = null; r.sustainUserStopped = false; persistSustain(bot, r, true); system.run(() => { say(p, bot, "露天掘りを再開します。続きの層から掘ります", true); try { conv.hear(raw, "open_pit_resume"); } catch {} }); return; }
+    let startedPit = null;
+    try {
+      const loc = bot.location, dim = bot.dimension?.id;
+      const sm = raw.match(/(\d+)\s*[x×xX＊*]\s*(\d+)/) || raw.match(/(\d+)\s*マス四方/);
+      let size = sm ? Math.max(parseInt(sm[1], 10), parseInt(sm[2] || sm[1], 10)) : PIT_DEFAULT_SIZE; size = Math.max(4, Math.min(16, size));
+      const oy = loc ? Math.floor(loc.y) - 1 : 0;
+      const dm = raw.match(/深さ\s*(\d+)/), ym = raw.match(/[yYｙ]\s*[=＝]?\s*(-?\d+)\s*まで/);
+      let targetDepth = SUSTAIN_PIT_DEFAULT_DEPTH;
+      if (dm) targetDepth = oy - Math.max(1, parseInt(dm[1], 10)) + 1; else if (ym) targetDepth = parseInt(ym[1], 10);
+      targetDepth = Math.max(SUSTAIN_PIT_DEFAULT_DEPTH, Math.min(oy, targetDepth));
+      if (loc && dim) startedPit = startSustainState(bot, r, { kind: "pit", origin: { x: Math.floor(loc.x), y: oy, z: Math.floor(loc.z), dim }, dir: null, targetDepth, area: size, goal: parseSustainGoal(bot, raw) });
+      if (startedPit) { r.sustain = { ...startedPit, phase: "at_depth" }; persistSustain(bot, r, true); }
+    } catch { startedPit = null; }
+    if (!startedPit) { system.run(() => { say(p, bot, "露天掘りは、まだできません。開始位置と次元を確認できませんでした。個別の鉱石なら、個数を言えば集めます", true); try { conv.hear(raw, "open_pit_unsupported"); } catch {} }); return; }
+    system.run(() => { say(p, bot, `露天掘りを開始します。ここを角に${startedPit.area}×${startedPit.area}マスを、深さy=${startedPit.targetDepth}まで層ごとに掘り下げます。外周に螺旋の段を残すので歩いて出入りできます。${startedPit.goal ? `${nameOfItem(startedPit.goal.item)}が${startedPit.goal.count}個集まったら終えます。` : ""}止める時は「やめて」とどうぞ`, true); try { conv.hear(raw, "open_pit_start"); } catch {} });
     return;
   }
   // ①.44 倉庫 W3-TEACH (cyc2355): 「<素材>はこっちに入れて」で行き先を学習する書き手。

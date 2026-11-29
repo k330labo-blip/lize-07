@@ -17,6 +17,7 @@ const DEPTH_RULES = [
   [/raw_gold|gold_ore/, -18],
   [/raw_iron|iron_ore/, 14],
   [/ancient_debris/, 15],
+  [/raw_copper|copper_ore/, 48], // ORE-DEPTH-BAND-01 (v0.5.300): 銅は y=48 付近が最多
 ];
 export function mineDepthFor(item) {
   if (!item) return null;

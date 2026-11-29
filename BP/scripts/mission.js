@@ -46,7 +46,7 @@ const HOSTILE_MODES = ["ignore", "fight", "avoid"];
 
 // 探索半径の段階（ブロック）。見つからないとき directive の target.radius がこの順に広がる
 // v0.4.66: 見える範囲 (水平 ±32) に合わせて、巡回の輪を 32 ブロック間隔で外へ広げる。
-export const SEARCH_STAGES = [24, 56, 88, 120, 152];
+export const SEARCH_STAGES = [24, 56, 88, 120, 152, 200, 256, 320]; // PERSIST-01 (v0.5.300): 粘り強化。外周を 320 まで広げる
 // v0.4.66: 輪 1 周の巡回点の間隔 (ブロック)。見える幅 64 より短くして取りこぼしを防ぐ
 export const SEARCH_WP_SPACING = 40;
 // v0.4.66: 1 つの巡回点に着けないまま何回観測したら、その点を飛ばすか (約 25 秒)
@@ -56,9 +56,11 @@ const SEARCH_OBS_PER_STAGE = 3;
 // v0.4.64: 「対象の状態が分からない (unknown/pending)」を何回まで保持するか。これを超えたら
 // absent とみなして探索拡大・停止判定へ進む。無期限の保持は「プレイヤーの周りを回り続けて
 // 止まりもしない」固着の原因になった (原木の樹種別走査が TTL と噛み合い pending が解けなかった)。
-export const UNKNOWN_HOLD_OBS = 10;
+export const UNKNOWN_HOLD_OBS = 30; // PERSIST-01: 10→30
 // 進捗ゼロの観測が何回続いたら停滞とみなすか（脳サイクル ≒ 0.5秒想定で約30秒）
 const STALL_LIMIT = 60;
+// PERSIST-01 (v0.5.301): 粘り強化は「探して集める」作業ステップ (採取・狩り) の停滞判定だけに効かせる。帰還・納品・デツアー・不明ステップの出口 (STALL_LIMIT) は従来どおり。
+export const WORK_STALL_LIMIT = 180;
 // cycle0710: foundTarget 免除の累計上限。進捗ゼロのまま見え続ける場合は免除を外し通常計上へ合流する。600観測≒5分。
 export const FOUND_STALL_LIMIT = 600;
 // cycle0731: recovering(critical_hp) の吸収状態への出口。HPが 0.25〜0.5 帯に留まり続けると
@@ -266,7 +268,7 @@ function trackStall(m, s, obs) {
     }
   } catch { /* 距離材料が壊れていれば従来の停滞計上へ落とす */ }
   s.stallObs++;
-  return s.stallObs >= STALL_LIMIT;
+  return s.stallObs >= ((s.type === "gather_block" || s.type === "hunt_entity") ? WORK_STALL_LIMIT : STALL_LIMIT);
 }
 
 // 敵への反応。作業系ステップ中だけ意味を持つ。戻り値が null なら通常処理へ。
@@ -535,8 +537,15 @@ export function advance(mission, observation) {
         }
       } else s.unknownObs = 0;
       // 見つからない → 巡回しながら外へ広げる (v0.4.66: 段の進みは巡回点ベース。探索中は停滞に数えない)
+      // PLAIN-DIG-DOWN-01 (v0.5.300): 鉱石・石の単発指示でも、地表を一定時間探して無ければ自分で潜って掘る (長期タスクと同じブランチマイニング)。
+      // 深い鉱石 (鉄・ダイヤ等で今より十分下) は地表探索を短く切り上げる。潜れない (canDigDown=false) なら従来どおり探索→保留。
+      if (obs?.canDigDown && s.type === "gather_block") {
+        s.digWaitObs = (s.digWaitObs || 0) + 1;
+        if (s.digWaitObs >= (obs.digEager ? 5 : 15)) return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status };
+      }
       const sd = searchDirective(m, s, obs, "search_expand");
       if (sd) return sd;
+      if (obs?.canDigDown && s.type === "gather_block") return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status };
       return suspend(m, "target_not_found"); // 全段の輪を回り終えても無かった
     }
     case "return": {

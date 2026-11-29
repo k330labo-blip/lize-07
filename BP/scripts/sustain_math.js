@@ -17,9 +17,15 @@ export const SUSTAIN_VERSION = 1;
 export const SUSTAIN_DP_KEY = "cb_sustain";
 export const SUSTAIN_KINDS = Object.freeze(["branch", "pit"]);
 export const SUSTAIN_FIELDS = Object.freeze([
-  "v", "kind", "origin", "dir", "targetDepth", "progress", "containers", "phase",
-]);
+  "v", "kind", "origin", "dir", "targetDepth", "progress", "containers", "storageFails", "goal", "area", "phase",
+]); // storageFails: SUSTAIN-2D-STORAGE-FAIL-EXIT-01 (v0.5.302)。保管の恒常失敗回数。旧保存に無ければ 0 (版上げ不要)
 
+export const PIT_DEFAULT_SIZE = 8, PIT_MIN_SIZE = 4, PIT_MAX_SIZE = 16;
+function normGoal(g) {
+  if (!g || typeof g !== "object" || typeof g.item !== "string" || !g.item.includes(":")) return null;
+  if (!Number.isInteger(g.count) || g.count <= 0 || g.count > 10000) return null;
+  return { item: g.item, count: g.count, base: Number.isInteger(g.base) && g.base >= 0 ? g.base : 0 };
+}
 function isNum(n) { return typeof n === "number" && Number.isFinite(n); }
 function validLoc(loc) {
   return !!loc && isNum(loc.x) && isNum(loc.y) && isNum(loc.z)
@@ -44,6 +50,9 @@ export function makeSustainState(input) {
     },
     containers: Array.isArray(input.containers)
       ? input.containers.filter(validLoc).map(normLoc) : [],
+    storageFails: Number.isInteger(input.storageFails) && input.storageFails > 0 ? input.storageFails : 0, // SUSTAIN-2D-STORAGE-FAIL-EXIT-01
+    goal: normGoal(input.goal), // SUSTAIN-END-01 (v0.5.303): 目標 (例: ダイヤ10個)。無ければ null (区画の掘り尽くし・無進捗・中止で終わる)
+    area: Number.isInteger(input.area) && input.area >= PIT_MIN_SIZE && input.area <= PIT_MAX_SIZE ? input.area : (input.kind === "pit" ? PIT_DEFAULT_SIZE : null), // SUSTAIN-PIT-01: 露天掘りの一辺
     phase: "active",
   };
 }
@@ -176,3 +185,68 @@ export function branchCellFor(anchor, dir, mainProg, side, branchProg) {
   return { x: mx + px * branchProg, y: ay, z: mz + pz * branchProg, kind: "branch", side };
 }
 
+
+// --- SUSTAIN-END-01 (v0.5.303): 終了条件の純粋核 (branch / pit 共通) ---
+// 目標到達 (goal) ／ 掘り尽くし (branch: 枝の本数上限、pit: 目標深度の層まで完了) ／ 無進捗 (掘れず増えず) の3つ。
+// 中止は既存の「やめて」経路 (clearSustainState) が担う。どれにも当たらなければ continue。
+export const SUSTAIN_MAX_BRANCHES = 32;          // 主坑道 約96マス・枝32本で区画完了とする
+export const SUSTAIN_IDLE_MS = 300000;           // 5分間 1ブロックも掘れず何も増えなければ打ち切る
+export function decideSustainEnd(f) {
+  const x = f || {};
+  if (x.goal && Number.isInteger(x.goal.count) && Number.isInteger(x.have) && x.have - (x.goal.base || 0) >= x.goal.count)
+    return { action: "end", exit: "goal", reason: "goal_reached" };
+  if (x.kind === "branch" && Number.isInteger(x.branchIndex) && x.branchIndex >= SUSTAIN_MAX_BRANCHES)
+    return { action: "end", exit: "exhausted", reason: "branches_done" };
+  if (x.kind === "pit" && Number.isInteger(x.layer) && Number.isInteger(x.maxLayer) && x.layer > x.maxLayer)
+    return { action: "end", exit: "exhausted", reason: "pit_done" };
+  if (Number.isFinite(x.idleMs) && x.idleMs > SUSTAIN_IDLE_MS)
+    return { action: "end", exit: "idle", reason: "no_progress" };
+  return { action: "continue" };
+}
+
+// --- SUSTAIN-PIT-01 (v0.5.303): 露天掘りの幾何の純粋核 ---
+// 範囲は origin (x,z) を角とする size×size。層 L は y = origin.y - L のブロック面 (L=0 は開始時に立っていた面の1つ下)。
+// 出入り路: 外周を回る螺旋の下り段。外周の添字 p (0..P-1, P=4(size-1)) の列で、層 L の掘削時に
+// L ≡ p (mod P) のブロックを「段の床」として残す。段 i は列 i mod P、足は y=origin.y-i+1 … 段 i→i+1 は隣の列へ1段下がるだけ
+// (落差1)。上の層は全て掘られるため各段の頭上2マスは空いている。外周は時計回り。
+export function pitPerimeterIndex(size, dx, dz) {
+  const n = size - 1;
+  if (!(Number.isInteger(dx) && Number.isInteger(dz)) || dx < 0 || dz < 0 || dx > n || dz > n) return -1;
+  if (dz === 0) return dx;                 // 上辺 (0..n)
+  if (dx === n) return n + dz;             // 右辺 (n+1..2n)
+  if (dz === n) return 3 * n - dx;         // 下辺 (2n+1..3n)
+  if (dx === 0) return 4 * n - dz;         // 左辺 (3n+1..4n-1)
+  return -1;
+}
+export function pitPerimeterCell(size, p) {
+  const n = size - 1, P = 4 * n, q = ((p % P) + P) % P;
+  if (q <= n) return { dx: q, dz: 0 };
+  if (q <= 2 * n) return { dx: n, dz: q - n };
+  if (q <= 3 * n) return { dx: 3 * n - q, dz: n };
+  return { dx: 0, dz: 4 * n - q };
+}
+export function pitKeepsBlock(size, layer, dx, dz) {
+  if (!Number.isInteger(layer) || layer < 0) return false;
+  const p = pitPerimeterIndex(size, dx, dz); if (p < 0) return false;
+  const P = 4 * (size - 1);
+  return (layer % P) === p; // 段 i の床は層 i の列 (i mod P)
+}
+// 層 L で掘るセル列 (蛇行順)。段の床は除く。
+export function pitLayerCells(origin, size, layer) {
+  if (!origin || !Number.isFinite(origin.x) || !Number.isFinite(origin.y) || !Number.isFinite(origin.z)) return [];
+  if (!Number.isInteger(size) || size < PIT_MIN_SIZE || size > PIT_MAX_SIZE || !Number.isInteger(layer) || layer < 0) return [];
+  const out = [], y = Math.floor(origin.y) - layer, ox = Math.floor(origin.x), oz = Math.floor(origin.z);
+  for (let dz = 0; dz < size; dz++) {
+    for (let i = 0; i < size; i++) {
+      const dx = dz % 2 === 0 ? i : size - 1 - i;
+      if (pitKeepsBlock(size, layer, dx, dz)) continue;
+      out.push({ x: ox + dx, y, z: oz + dz });
+    }
+  }
+  return out;
+}
+// 段 i の立ち位置 (足のセル)。帰り道・出入りの検証に使う。
+export function pitStairStand(origin, size, i) {
+  const c = pitPerimeterCell(size, i);
+  return { x: Math.floor(origin.x) + c.dx, y: Math.floor(origin.y) - i + 1, z: Math.floor(origin.z) + c.dz };
+}
