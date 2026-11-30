@@ -1,4 +1,5 @@
 import { scanColumn } from "./nav.js";
+import { planPitStair } from "./pit_escape_math.js";
 
 export const BODY = {
   TAG: "lize_body",
@@ -7,7 +8,23 @@ export const BODY = {
   RETRY_TICKS: 40,
   NO_PROGRESS_TICKS: 80,
   EFFECT_REFRESH_TICKS: 400,
+  // A3 (v0.5.320): 到達不能への再試行を間引く。同じ目標で失敗が続くたびに待ちを倍にし (40→80→…→600 tick)、
+  // 5回続いたら見切る (理由 unreachable)。見切った目標は 600 tick 試さない。目標が変われば数え直す。
+  MAX_BACKOFF_TICKS: 600, GIVEUP_FAILS: 5, GIVEUP_HOLD_TICKS: 600,
+  // A1 (v0.5.320): 止まって 60 tick 経ち、目標が上 (1.5 以上) か四方を塞がれていれば、階段を1段ずつ掘る
+  PIT_STUCK_TICKS: 60,
+  TRACE_MAX: 160,
 };
+// A2/A4 (v0.5.320): 原因特定用の記録。実測 (水辺で往復・崖で主人の手前で停止) の原因は BDS でしか確定できないため、
+// 判断ごとに位置・水中/接地・目標・中継点・経路結果・状態を残し、/scriptevent lize:simmove_trace で出す。
+export function traceSim(r, now, ev) {
+  try {
+    const t = r.simTrace ??= [];
+    t.push({ t: now, ...ev });
+    if (t.length > BODY.TRACE_MAX) t.splice(0, t.length - BODY.TRACE_MAX);
+  } catch {}
+}
+const round = (p) => p ? { x: Math.round(p.x * 100) / 100, y: Math.round(p.y * 100) / 100, z: Math.round(p.z * 100) / 100 } : null;
 const METHODS = ["navigateToLocation", "stopMoving", "teleport", "disconnect", "addTag", "addEffect"];
 const EFFECTS = [
   ["invisibility", 0], ["resistance", 4], ["saturation", 0], ["fire_resistance", 0], ["water_breathing", 0],
@@ -138,12 +155,15 @@ export function createBodyManager(gt, mc, hooks) {
       stop(body);
       body.goalKey = key;
       body.retryAt = now;
+      body.failStreak = 0; body.gaveUpUntil = 0; body.blockedSince = null;
     }
+    if (now < (body.gaveUpUntil || 0)) { r.simMove = { status: "blocked", reason: "unreachable" }; return "blocked"; }
 
     if (body.waypoint) {
       const remaining = distance(pos, body.waypoint);
       if (remaining <= 0.85) {
-        body.waypoint = null;
+        body.waypoint = null; body.failStreak = 0; body.blockedSince = null;
+        traceSim(r, now, { ev: "waypoint_reached", pos: round(pos), wet: !!sim.isInWater });
       } else {
         if (remaining < body.best - 0.2) {
           body.best = remaining;
@@ -151,9 +171,9 @@ export function createBodyManager(gt, mc, hooks) {
         }
         if (now - body.progressAt < BODY.NO_PROGRESS_TICKS) return "moving";
         sim.stopMoving();
+        traceSim(r, now, { ev: "no_progress", pos: round(pos), wp: round(body.waypoint), best: Math.round(body.best * 100) / 100, wet: !!sim.isInWater, ground: sim.isOnGround !== false, goal: round(goal) });
         body.waypoint = null;
-        body.retryAt = now + BODY.RETRY_TICKS;
-        return fail(bot, r, "no_progress", new Error(key), now);
+        return failWithBackoff(bot, r, body, "no_progress", new Error(key), now);
       }
     }
     if (now < body.retryAt) return "blocked";
@@ -166,6 +186,7 @@ export function createBodyManager(gt, mc, hooks) {
       let res;
       try { res = sim.navigateToLocation(dest, 1); }
       catch (err) { stats.errors++; lastError = err; continue; }
+      traceSim(r, now, { ev: "nav", pos: round(pos), dest: round(dest), full: res?.isFullPath === true, pathLen: Array.isArray(res?.path) ? res.path.length : null, wet: !!sim.isInWater, ground: sim.isOnGround !== false, goal: round(goal) });
       if (res?.isFullPath !== true) continue;
       stats.fullPaths++;
       stats.maxFullPathDistance = Math.max(stats.maxFullPathDistance, distance(pos, dest));
@@ -175,8 +196,49 @@ export function createBodyManager(gt, mc, hooks) {
       return "moving";
     }
     sim.stopMoving();
-    body.retryAt = now + BODY.RETRY_TICKS;
-    return fail(bot, r, "no_path", lastError || new Error(key), now);
+    return failWithBackoff(bot, r, body, "no_path", lastError || new Error(key), now);
+  }
+
+  // A3: 同じ目標での連続失敗に応じて待ちを延ばし、上限で見切る (理由つき)
+  function failWithBackoff(bot, r, body, reason, err, now) {
+    body.failStreak = (body.failStreak || 0) + 1;
+    const stats = r.simMoveStats ??= { attempts: 0, fullPaths: 0, maxFullPathDistance: 0, errors: 0 };
+    stats.decisionsFailed = (stats.decisionsFailed || 0) + 1;
+    body.retryAt = now + Math.min(BODY.MAX_BACKOFF_TICKS, BODY.RETRY_TICKS * 2 ** (body.failStreak - 1));
+    if (body.blockedSince == null) body.blockedSince = now;
+    if (body.failStreak >= BODY.GIVEUP_FAILS) {
+      body.gaveUpUntil = now + BODY.GIVEUP_HOLD_TICKS;
+      stats.giveUps = (stats.giveUps || 0) + 1;
+      traceSim(r, now, { ev: "give_up", reason, streak: body.failStreak, goal: body.goalKey });
+      fail(bot, r, "unreachable", new Error(`${body.goalKey} after ${body.failStreak} x ${reason}`), now);
+      r.simMove = { status: "blocked", reason: "unreachable", cause: reason };
+      return "blocked";
+    }
+    return fail(bot, r, reason, err, now);
+  }
+
+  // A1: 穴から出られない時の階段掘り。掘ってよいかは opts.pitDig (canBreakForPath) が決める。1回に1セル。
+  function tryPitEscape(bot, r, body, opts, now) {
+    try {
+      if (typeof opts.pitDig !== "function" || typeof opts.solid !== "function" || !r.target) return false;
+      if (body.blockedSince == null || now - body.blockedSince < BODY.PIT_STUCK_TICKS) return false;
+      const plan = planPitStair(opts.solid, body.sim.location, r.target);
+      if (!plan) return false;
+      for (const c of plan.cells) {
+        const res = opts.pitDig(bot, r, c);
+        if (res === "dug" || res === "digging") {
+          if (res === "dug") {
+            const stats = r.simMoveStats ??= { attempts: 0, fullPaths: 0, maxFullPathDistance: 0, errors: 0 };
+            stats.pitDig = (stats.pitDig || 0) + 1;
+            traceSim(r, now, { ev: "pit_dig", cell: c, step: plan.step });
+            body.retryAt = now; body.failStreak = 0; body.gaveUpUntil = 0;
+          }
+          return true;
+        }
+        if (res === "forbidden") { traceSim(r, now, { ev: "pit_dig_forbidden", cell: c }); return false; }
+      }
+    } catch {}
+    return false;
   }
 
   function tick(bot, r, opts) {
@@ -207,7 +269,8 @@ export function createBodyManager(gt, mc, hooks) {
     body.sync = { ...bot.location };
     opts.doors(bot, r, pos, body.goalKey === cellKey(r.target) ? body.waypoint || r.target : r.target);
     const status = navigate(bot, r, body, r.target, opts, now);
-    if (status !== "blocked") r.simMove = { status };
+    if (status !== "blocked") { r.simMove = { status }; if (status !== "airborne") body.blockedSince = null; }
+    else { if (body.blockedSince == null) body.blockedSince = now; tryPitEscape(bot, r, body, opts, now); }
     return status;
   }
 

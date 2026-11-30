@@ -323,7 +323,12 @@ export function planBootstrap(input) {
       // 作り直しのたびに約 2,700 tick と計画の再増長が起きていた。ツルハシは「掘る総量」で見積もり、予備を最初に作る
       // (材料の丸石・棒もこの計画で一緒にそろうので、壊れたら手持ちに持ち替えるだけ)。予備は最大 +2 本。
       const uses = tn.kind === "pickaxe" ? estimatePickUses(goal.targetItem, goal.amount) : goal.amount;
-      const need = Math.min(PICK_SPARE_MAX + 1, Math.ceil(Math.max(0, uses - availUses) / dur));
+      let need = Math.min(PICK_SPARE_MAX + 1, Math.ceil(Math.max(0, uses - availUses) / dur));
+      // A7 (v0.5.320, ベンチ L4 実測): 開始時に使える道具 (必要等級以上・耐久が注意域より上) を持っているなら、予備を先回りで作らない。
+      // 旧形は鉄ツルハシを支給しても、見積もり (掘る総量) が耐久を超えると石ツルハシの予備のために原木→板→作業台→丸石→棒の
+      // 道具チェーンを計画の先頭へ積んでいた。持ち物の道具を信用し、足りなくなった時の作り直しは道具不足 (toolNeed) の差し込みに任せる。
+      // 道具を何も持たずに始める場合は従来どおり予備を最初に作る (PICK-WEAR-PLAN-01 §B2 は維持)。
+      if (owned > 0 && (frac === null || frac >= DURABILITY_WATCH)) need = 0;
       want = Math.max(1, owned + need);
       if (goal.amount > dur * 0.8) notes.push(`目標${goal.amount}個は${TIER_LABEL[tn.tier]}の${TOOL_KINDS[tn.kind].label}の耐久(${dur})に近い/超えるため、予備を含めて${want}本体制で計画した。道中の掘削ぶんは含まない見積もり`);
     }

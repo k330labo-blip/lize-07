@@ -2243,7 +2243,7 @@ system.runInterval(() => {
           now: system.currentTick,
           probe: probeFor(bot.dimension),
           doors: updateSimDoors,
-          container: invOf(bot),
+          container: invOf(bot), solid: simSolidFor(bot.dimension), pitDig: simPitDig, // A1 (v0.5.320): 穴からの階段掘り
         });
       } catch (err) {
         if (r.simMove?.reason !== "api_error") noteFail(bot, "simmove:api_error", err);
@@ -2253,7 +2253,7 @@ system.runInterval(() => {
       }
       r.flyMode = "ground";
       r.navMode = "sim";
-      r.navPartial = status === "blocked";
+      r.navPartial = status === "blocked"; if (status === "blocked" && r.simMove?.reason === "unreachable") { try { simGiveUpSay(bot, r); } catch {} } // A3 (v0.5.320): 見切りは理由を述べる
       r.stuckSec = r.navPartial ? (r.stuckSec || 0) + 0.1 : 0;
       r.lastPos = { ...bot.location };
       if (status === "arrived" && previous !== "arrived") recordMoveExp(r, { ok: true }, "sim");
@@ -3313,7 +3313,7 @@ function tickLiquidEscape(bot, owner, r) {
     if (now - r.liquidSince.at < 4000) return false;
     r.liquidSince = null;
     // 今の対象・掘進状態を畳む (同じ場所へ戻らないよう対象は短期 ban)
-    try { if (r.mTargetLoc) { r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = now + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = now; } } catch {}
+    try { if (typeof noteLiquidEscape === "function") noteLiquidEscape(bot, r, pos, now); } catch {} try { if (r.mTargetLoc) { try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, r.mTargetLoc, r.mTargetType, now, 600000); } catch {} /* A6 §2 (v0.5.320): 単一枠の 120 秒 ban に加え、複数保持の workBan に 10 分 */ r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = now + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = now; } } catch {}
     r.work = null; r.tunnel = null; r.d2Anchor = null; r.spiral = null; r.mineDir = null;
     const dest = findDryStand(dim, pos, 10);
     noteFail(bot, "liquid:stand_escape", new Error(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} dest=${dest ? "ok" : "none"}`));
@@ -4346,7 +4346,7 @@ function tickLongTask(bot, owner, r, ctx) {
     // (従来は終端が無く、元の leg 再開→再発→再消費の緩いループが残っていた)。
     const toolCapReached = (lt.toolRepairs || 0) >= 3 || lt.legs.length > 60;
     let ins = null;
-    if (!toolCapReached) { try { const sub = planLongTask({ target: pickId, amount: 1, constraints: { forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) } }, countInv(bot), invDurabilityOf(bot)); if (sub && sub.feasible && sub.legs && sub.legs.length) ins = sub.legs; } catch {} }
+    if (!toolCapReached) { try { const sub = planLongTask({ target: pickId, amount: 1, constraints: { forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) } }, (typeof legReservedInv === "function" ? legReservedInv(bot, lt) : countInv(bot)), invDurabilityOf(bot)); if (sub && sub.feasible && sub.legs && sub.legs.length) ins = sub.legs; } catch {} }
     r.toolNeed = null; // 成否どちらでも消費する (同じ不足で毎tick差し込み続けない)
     if (!ins && toolCapReached) {
       if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。ツルハシを用意できませんでした`, true); return abortLongTask(bot, owner, r); // TOOLPREP-CAP-ORPHAN-01 (cyc2431) は TOOLCHAIN-LT-RESIDUE-01 (cyc2444) の共通畳みへ集約
@@ -4355,7 +4355,7 @@ function tickLongTask(bot, owner, r, ctx) {
       lt.toolPrepFails = 0; r.toolPrepFailTotal = 0; // 成功で streak を解消する
       lt.toolRepairs = (lt.toolRepairs || 0) + 1;
       r.toolPrepTotal = Math.max(r.toolPrepTotal || 0, lt.toolRepairs); // キュー0副次 R1 (cycle1421): 昇格を跨いでも通算上限が効くよう鏡写しする (追加のみ)
-      if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); }
+      try { if (typeof noteLegPeak === "function") noteLegPeak(bot, lt); } catch {} if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); }
       r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
       lt.legs.splice(lt.legIdx, 0, ...ins);
       saveLongTask(bot, r);
@@ -4401,7 +4401,7 @@ function tickLongTask(bot, owner, r, ctx) {
   while (lt.legIdx < lt.legs.length && guard++ < 40) {
     const leg = lt.legs[lt.legIdx];
     if (leg.type === "gather" || leg.type === "hunt") {
-      const remain = (leg.need || 1) - countOfGroup(countInv(bot), leg.item);
+      const remain = (leg.need || 1) - countOfGroup(countInv(bot), leg.item); try { if (typeof checkLegPeak === "function") checkLegPeak(bot, leg); } catch {}
       if (remain <= 0) { lt.legIdx++; continue; }
       // 丸石は地表に露出していないことが多いので、少し潜って掘る。鉱石は素材ごとの目標深度へ。
       r.mineLeg = mineLegForLeg(leg, bot); r.mineDir = null; r.resteerGuard = null; // RESTEER-GUARD-SAMEKEY-CARRY-01 (cyc2634): 新しい leg では前 leg の resteer ガードを持ち越さない
@@ -5018,7 +5018,7 @@ function tickBiomeEscape(bot, owner, r, m, step, ft) {
     if (e && now - (e.start || now) >= 10000) { // S304-001 B (v0.5.305): 開始10秒以内の判定の揺れでは解除しない (解除→再開のたびに発話していた) // 抜けた: 通常探索をここから始め直す
       r.biomeEscape = null;
       try { for (const k of ["searchStage", "searchWp", "wpObs", "unknownObs", "regionObs", "stallObs"]) if (k in step) step[k] = 0; step.searchCenter = null; } catch {}
-      noteFail(bot, "mission:biome_escape_done", new Error(here));
+      noteFail(bot, "mission:biome_escape_done", new Error(here)); r.biomeEscapeOffUntil = Math.max(r.biomeEscapeOffUntil || 0, now + 60000); // A6 §2 (v0.5.320): 抜けた直後 1 分は再開しない (境界での出入りの繰り返し)
     }
     return false;
   }
@@ -5035,7 +5035,7 @@ function tickBiomeEscape(bot, owner, r, m, step, ft) {
       if (best) break;
     }
     const dir = best?.dir || e?.dir || (() => { const a = Math.random() * Math.PI * 2; return { x: Math.cos(a), z: Math.sin(a) }; })();
-    if (!e) { r.biomeEscape = { start: now, sx: pos.x, sz: pos.z, dir, planAt: now }; noteFail(bot, "mission:biome_escape", new Error(`${here} -> ${best?.id || "unknown"}`)); try { if (!r.biomeEscapeSayAt || now - r.biomeEscapeSayAt > 120000) { r.biomeEscapeSayAt = now; say(owner, bot, "ここは木が生えない土地です。木のある所まで移動します", true); } } catch {} }
+    if (!e && typeof biomeEscapeCapped === "function" && biomeEscapeCapped(bot, r, now)) return false; if (!e) { r.biomeEscape = { start: now, sx: pos.x, sz: pos.z, dir, planAt: now }; noteFail(bot, "mission:biome_escape", new Error(`${here} -> ${best?.id || "unknown"}`)); try { if (!r.biomeEscapeSayAt || now - r.biomeEscapeSayAt > 120000) { r.biomeEscapeSayAt = now; say(owner, bot, "ここは木が生えない土地です。木のある所まで移動します", true); } } catch {} }
     else { e.dir = dir; e.planAt = now; }
   }
   const d = r.biomeEscape.dir;
@@ -5207,7 +5207,7 @@ function tickMission(bot, owner, ctx, scan) {
     if (curHave !== r.mLastHave) { r.mLastHave = curHave; r.mTargetSince = Date.now(); }
     else if (r.mTargetLoc && r.mTargetSince && Date.now() - r.mTargetSince > 45000 && !(r.tunnel && r.tunnel.key === r.mTargetKey && Date.now() - r.tunnel.lastStepAt < 15000)) { /* v0.4.66: 掘り進めている間は見切らない */ r.mBanKey = (((r.mTargetKind === "entity") || (r.mTargetKind === "item") || (r.mTargetKind === "fill_medium" && r.mTargetEntity)) && r.mTargetEntity?.id) ? (entityBanKey(r.mTargetEntity.id) || banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey) : (banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey); r.mBanUntil = Date.now() + 60000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = Date.now(); } // queue0-A bug2 (cycle1728): trunk-unit ban (was found-cell key, looped on same trunk) // HUNT-BAN-CELL-01 (cyc2385): 実体対象は ID 単位で ban (セルキーでは移動で即すり抜けた)
     // 目標の固定: 一度狙った対象は、消える/壊れるまで変えない（毎tickの最寄り再選択による上下動・迷走を断つ）
-    if (r.mTargetLoc && missionTargetValid(bot, r)) ft = { found: true, kind: r.mTargetKind, loc: r.mTargetLoc, typeId: r.mTargetType, entity: r.mTargetEntity, fillItem: r.mTargetFillItem || undefined, mediumKind: r.mTargetMediumKind || undefined, stand: r.mTargetFillStand || undefined };
+    try { if (typeof targetLockCheck === "function") targetLockCheck(bot, r, curHave); } catch {} /* A5 S316-001 (v0.5.320): 対象ロックの見切り */ if (r.mTargetLoc && missionTargetValid(bot, r)) ft = { found: true, kind: r.mTargetKind, loc: r.mTargetLoc, typeId: r.mTargetType, entity: r.mTargetEntity, fillItem: r.mTargetFillItem || undefined, mediumKind: r.mTargetMediumKind || undefined, stand: r.mTargetFillStand || undefined };
     else {
       ft = findMissionTarget(bot, r, scan, step, ctx.x?.obs ? ctx.x.obs.scan !== "ok" : ctx.x?.scanOk === false);
       if (ft.found && ft.loc && (isBanned(ft.loc, ft.typeId, r.mBanKey, r.mBanUntil, Date.now()) || isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), ft.entity?.id))) { // queue0-A bug2 (cycle1728) // HUNT-BAN-CELL-01 (cyc2385): 実体は ID で照合
@@ -5386,7 +5386,7 @@ function tickMission(bot, owner, ctx, scan) {
     const st = String(step.target).split(":").pop();
     if (st === "log" || st.endsWith("_log")) {
       invCounts = { ...invCounts, [step.target]: countLogsForTarget(invCounts, step.target, LOG_BLOCK_IDS) };
-    }
+    } else if (st === "cobblestone" && r.mission?.order?.legsOnly) { invCounts = { ...invCounts, [step.target]: countOfGroup(invCounts, "group:cobble") }; } // A10 (v0.5.320): 長期タスクの丸石 leg は完了判定 (group:cobble) と同じ数え方で進捗を測る (深層岩の丸石も数える)
   }
   // v0.4.66: 指示の実行中は、いる区画 (4×4 チャンク) を調査する。見つからなければ未調査の区画へ探しに行く
   let regionSearch = false, searchExhausted = false;
@@ -6191,7 +6191,7 @@ system.runInterval(() => {
     }
     if (liqEsc && r.liquidEscape?.dest) { r.excavationMove = null; r.target = { ...r.liquidEscape.dest }; consumed = true; } // LIQUID-STAND-ESCAPE-01: 退避中は退避先へ固定
     if (!consumed && r.buildPlan && r.buildPlan.stage === "build") consumed = tickBuild(bot, p, r, ctx);
-    try { if (typeof tickAffect === "function") tickAffect(bot, p, r, ctx, scan); } catch {} /* AFFECT-01: 内部状態の更新と感情由来の発話 (行動は変えない) */ if (!consumed && !liqEsc && !(move && (move.p || 0) >= 500) && typeof tickInitiative === "function") { try { if (tickInitiative(bot, p, r, ctx, scan, mode)) consumed = true; } catch {} } if (!consumed) { /* INITIATIVE-01 (v0.5.314): 指示が無い間の自発行動 */
+    try { if (typeof tickAffect === "function") tickAffect(bot, p, r, ctx, scan); } catch {} /* AFFECT-01: 内部状態の更新と感情由来の発話 (行動は変えない) */ if (!consumed && !liqEsc && (!(move && (move.p || 0) >= 500) || (typeof homeCareOverride === "function" && homeCareOverride(bot, r, ctx, move))) && typeof tickInitiative === "function") { try { if (tickInitiative(bot, p, r, ctx, scan, mode)) consumed = true; } catch {} } if (!consumed) { /* INITIATIVE-01 (v0.5.314): 指示が無い間の自発行動 */
       const effRaw = move || { act: mode === "stay" ? "stay_anchor" : "follow", id: "default" };
       const eff0 = mode === "stay" && effRaw.act === "idle_hover" ? { ...effRaw, act: "stay_anchor", id: "stay_anchor_override" } : effRaw; // stay時は気分アイドルよりアンカー維持を優先
       // ヒステリシス（非ミッション分岐のみ）: 前回行動を最低2サイクル保持し閾値振動を断つ。生命危機への切替は即時
@@ -7393,7 +7393,7 @@ function handleChatMessage(p, rawIn) {
       r.lastTopic = winner.category; r.lastTopicAt = Date.now();
       return;
     }
-    if (winner.category === "rei_home_register" && typeof chatHomeRegister === "function") { const hr = chatHomeRegister(p, bot, r, raw); if (hr === false) { winner.text = "帰る場所を登録できませんでした。チェストのそばで、もう一度言ってください"; } } // S304-017 (v0.5.312): 会話の「拠点、登録完了」は発話だけで cb_home を書いていなかった
+    if ((winner.category === "rei_go_home" || (winner.category === "rei_home_register" && /(戻|帰)/.test(raw) && !HOME_REGISTER_RE.test(raw))) && typeof chatReturnHome === "function") { chatReturnHome(p, bot, r); return; } /* A10 (v0.5.320): 会話経路の帰還は、作業中なら断りを、拠点未登録なら理由を返す (無言の吸収・「登録完了」の誤応答をしない) */ if (winner.category === "rei_home_register" && typeof chatHomeRegister === "function") { const hr = chatHomeRegister(p, bot, r, raw); if (hr === false) { winner.text = "帰る場所を登録できませんでした。チェストのそばで、もう一度言ってください"; } } // S304-017 (v0.5.312): 会話の「拠点、登録完了」は発話だけで cb_home を書いていなかった
     if (winner.text) say(p, bot, winner.text, true);
     applyChatAct(p, bot, r, winner.act);
     try { conv.hear(raw, winner.category); conv.noteBot(winner.category, winner.category); } catch {}
@@ -7927,11 +7927,11 @@ function findChestSpot(bot, r, center) {
 }
 function tickWarehouseAfterCraft(bot, p, r) {
   const w = r.whAfterCraft; if (!w) return false;
-  if (r.longtask || (r.mission && r.mission.status === "active")) return false;
+  if (r.longtask || r.mission || r.pendingAfterTool) { if (!w.deferred) w.activeAt = Date.now(); if (Date.now() - w.at > 900000 && !w.deferred) { r.whAfterCraft = null; say(p, bot, "チェストを用意できませんでした (15分たっても作れませんでした)。整理は今ある箱の分だけです", true); try { noteFail(bot, "warehouse:chest_craft_failed", new Error(`need=${w.need} timeout_15min`)); } catch {} return true; } return false; } // A8 S313-001 (v0.5.320): 製作中 (長期タスク・ミッション・道具待ち) は見張り窓を進めない。上限は 15 分
   if (w.deferred) { w.deferred = false; startWarehouseChestCraft(p, bot, r, w.need, w.center); return true; }
   const cont = invOf(bot); const have = countInv(bot)["minecraft:chest"] || 0;
   if (!have) {
-    if (Date.now() - w.at > 60000) { r.whAfterCraft = null; say(p, bot, "チェストを用意できませんでした。整理は今ある箱の分だけです", true); try { noteFail(bot, "warehouse:chest_craft_failed", new Error(`need=${w.need}`)); } catch {} }
+    if (w.activeAt || Date.now() - w.at > 60000) { /* A8: 製作が終わった (または始まらないまま 60 秒) のにチェストが無い = 製作の失敗に連動して出す */ r.whAfterCraft = null; say(p, bot, "チェストを用意できませんでした。整理は今ある箱の分だけです", true); try { noteFail(bot, "warehouse:chest_craft_failed", new Error(`need=${w.need}`)); } catch {} }
     return false;
   }
   let placed = 0;
@@ -8180,4 +8180,93 @@ function affectGaze(bot, gz) {
   const r = rt(bot); const k = r.affect ? affectGazeHintOf(r.affect, Date.now()) : null;
   if (!k || (gz && (gz.gaze === "danger" || gz.gaze === "danger_then_owner"))) return gz;
   return { ...(gz || {}), gaze: k };
+}
+// ---- v0.5.320 前半 A1/A3/A2/A4: 身体移動の救済と計測 ----
+function simSolidFor(dim) { return (x, y, z) => { try { const b = dim.getBlock({ x, y, z }); return !!b && !b.isLiquid && solidOfTypeId(b.typeId); } catch { return true; } }; }
+// 穴からの階段掘り: 自然のブロックだけ (人工物・コンテナ・構造物・溶岩隣接・ツルハシ不足は canBreakForPath が拒否)。
+// 追従中でも、身体が穴に閉じ込められた時に限り掘る (旧移動の「追従中は主人の周りを掘らない」は通常経路の方針として維持)。
+function simPitDig(bot, r, c) {
+  let b = null; try { b = bot.dimension.getBlock(c); } catch {}
+  if (!b || b.isLiquid || !solidOfTypeId(b.typeId)) return "clear";
+  if (!canBreakForPath(bot, c, b)) return "forbidden";
+  const key = `pit:${c.x},${c.y},${c.z}`;
+  if (!r.clearDig || r.clearDig.key !== key) r.clearDig = { key, left: PATH_DIG_TICKS(b.typeId) };
+  if (--r.clearDig.left > 0) return "digging";
+  r.clearDig = null;
+  return breakForPath(bot, r, c, { via: "pit_escape" }) ? "dug" : "forbidden";
+}
+function simGiveUpSay(bot, r) {
+  const key = `${r.body?.goalKey || ""}`; if (r.simGiveUpSaid === key) return; r.simGiveUpSaid = key;
+  const owner = getPlayer(dp(bot, "cb_owner", "")); if (!owner) return;
+  say(owner, bot, "そこへは歩いて行けません。何度か経路を探しましたが見つからないので、いったん諦めます");
+}
+system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => {
+  if (id !== "lize:simmove_trace") return;
+  for (const [botId, r] of bots) console.warn("[LIZE SIMMOVE TRACE] " + JSON.stringify({ nonce: message, botId, tick: system.currentTick, move: r.simMove ?? null, stats: r.simMoveStats ?? null, trace: r.simTrace ?? [] }));
+});
+// A5 S316-001 (v0.5.320): 見えている対象を捉えたまま「所持が増えず・位置もほぼ変わらない」状態が 90 秒続いたら、
+// その対象を workBan (複数キー保持) へ 10 分入れて手放す。既存の 45 秒見切りは「掘り進めている間は見切らない」例外があり、
+// 実測 (ex_dia39_xl / v0.5.316) では坑道の打刻が続いたまま deepslate_diamond_ore に約 13,000 tick 固着した。
+// ここは例外を持たない上限。MINE-RELOCATE-01 (無収量の掘り直し) とは別経路で、ロック解消 → 別対象 → それでも無収量なら掘り直し、の順になる。
+const TARGET_LOCK_MS = 90000, TARGET_LOCK_RADIUS = 4, TARGET_LOCK_BAN_MS = 600000;
+function targetLockCheck(bot, r, have) {
+  if (!r.mTargetLoc) { r.mLock = null; return false; }
+  const key = r.mTargetKey || `${r.mTargetLoc.x},${r.mTargetLoc.y},${r.mTargetLoc.z}`;
+  const now = Date.now(), pos = bot.location, L = r.mLock;
+  if (!L || L.key !== key || L.have !== have) { r.mLock = { key, have, since: now, pos: { x: pos.x, y: pos.y, z: pos.z } }; return false; }
+  if (Math.hypot(pos.x - L.pos.x, pos.y - L.pos.y, pos.z - L.pos.z) > TARGET_LOCK_RADIUS) { r.mLock = { key, have, since: now, pos: { x: pos.x, y: pos.y, z: pos.z } }; return false; }
+  if (now - L.since < TARGET_LOCK_MS) return false;
+  try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, r.mTargetLoc, r.mTargetType, now, TARGET_LOCK_BAN_MS); } catch {}
+  try { noteFail(bot, "work:target_lock_ban", new Error(`${r.mTargetType || "?"}@${key} ${Math.round((now - L.since) / 1000)}s have=${have}`)); } catch {}
+  const bl = r.mTargetLoc; r.mTargetLoc = null; r.mTargetSince = now; r.mLock = null; r.mLockBans = (r.mLockBans || 0) + 1;
+  try { const wl = r.work && (r.work.loc || r.work); if (wl && bl && Math.floor(wl.x) === Math.floor(bl.x) && Math.floor(wl.y) === Math.floor(bl.y) && Math.floor(wl.z) === Math.floor(bl.z)) r.work = null; } catch {}
+  return true;
+}
+// A6 §1 (v0.5.320): 再計画で leg の進捗が失われる件。leg の残り個数はもともと「目標−現在の所持」で組み直しているので、
+// 進捗が消えるのは所持品そのものが減った時に限られる。ツルハシ破損で差し込む道具計画が、集めた途中の素材 (例: 鉄の原石を
+// 製錬して鉄ツルハシ) を材料として数えないよう、差し込み計画にはその leg の所持分を除いた持ち物を渡す。
+// あわせて、中断時点の所持 (peak) を leg に記録し、再開時に減っていたら longtask:leg_progress_lost を残す (原因の切り分け用)。
+function legReservedInv(bot, lt) {
+  const inv = { ...countInv(bot) };
+  try { const leg = lt.legs[lt.legIdx]; if (leg && (leg.type === "gather" || leg.type === "hunt") && typeof leg.item === "string" && !leg.item.startsWith("group:") && inv[leg.item]) inv[leg.item] = Math.max(0, inv[leg.item] - Math.min(inv[leg.item], leg.need || 1)); } catch {}
+  return inv;
+}
+function noteLegPeak(bot, lt) { const leg = lt.legs[lt.legIdx]; if (!leg || !(leg.type === "gather" || leg.type === "hunt")) return; leg.peakHeld = Math.max(leg.peakHeld || 0, countOfGroup(countInv(bot), leg.item)); leg.interrupts = (leg.interrupts || 0) + 1; }
+function checkLegPeak(bot, leg) {
+  if (!leg || leg.peakHeld == null) return;
+  const held = countOfGroup(countInv(bot), leg.item);
+  if (held < leg.peakHeld) { try { noteFail(bot, "longtask:leg_progress_lost", new Error(`${leg.item} held=${held} peak=${leg.peakHeld} interrupts=${leg.interrupts || 0}`)); } catch {} }
+  leg.peakHeld = null;
+}
+// A6 §2 (v0.5.320): 環境脱出のループ (実測 313 ironset: 原木 leg で liquid:stand_escape 43回・biome_escape 41回、18,640 tick)。
+// 脱出は短い割り込みのはずなので、10 分の累計に上限を置く。biome_escape は 10 分で 4 回目を始めず、10 分間は通常探索に任せる。
+// liquid:stand_escape は対象を複数保持の ban (10 分) に入れて同じ場所へ戻らないようにし、10 分で 6 回を超えたら記録して知らせる。
+function biomeEscapeCapped(bot, r, now) {
+  const a = (r.biomeEscStarts || []).filter((t) => now - t < 600000);
+  if (a.length >= 3) { r.biomeEscStarts = a; r.biomeEscapeOffUntil = now + 600000; try { noteFail(bot, "mission:biome_escape_cap", new Error(`${a.length} in 10min`)); } catch {} return true; }
+  a.push(now); r.biomeEscStarts = a; return false;
+}
+function noteLiquidEscape(bot, r, pos, now) {
+  const a = (r.liquidEscLog || []).filter((e) => now - e.at < 600000); a.push({ at: now, x: Math.floor(pos.x), z: Math.floor(pos.z) }); r.liquidEscLog = a;
+  if (a.length > 6 && !(r.liquidCapNoted > now - 600000)) { r.liquidCapNoted = now; try { noteFail(bot, "liquid:escape_cap", new Error(`${a.length} in 10min`)); } catch {} }
+}
+// A9 S315-001 (v0.5.320): チャットで拠点登録すると act=patrol_home で作業モードになり、優先度 500 以上の移動意見が続く間は
+// INITIATIVE/CARE が評価されなかった (「ついてきて」で追随に戻るまで拠点のかまど世話が届かない)。
+// 拠点の近く (16 ブロック以内) で、見えている危険が無く、移動意見が戦闘・逃走・生命維持でなければ、世話の評価を通す。
+function homeCareOverride(bot, r, ctx, move) {
+  try {
+    if (!move || LIFE_CRITICAL_ACTS.has(move.act) || ["guard", "zap", "flee", "eat", "rescue"].includes(move.act)) return false;
+    if ((ctx?.danger?.visualCount || 0) > 0) return false;
+    const h = homeOf(bot); return !!h && h.dim === bot.dimension.id && dist(bot.location, { x: h.x, y: h.y, z: h.z }) <= 16;
+  } catch { return false; }
+}
+// A10 (v0.5.320, 項目20/61/45): 会話経路 (chat_rei) で受けた帰還の指示。注文解析の return_home と同じ規則で、
+// 作業中なら断り、拠点が無ければ理由を言い、受けられるならラッチで帰還を保持する。
+function chatReturnHome(p, bot, r) {
+  if ((r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) || r.longtask || r.buildPlan) { say(p, bot, "今の指示の途中なので、まだ帰れません。先に帰るなら「やめて」と言ってから、もう一度どうぞ", true); try { noteFail(bot, "return:refused_busy", new Error("chat")); } catch {} return; }
+  const ep = homeEntryPoint(bot, homeOf(bot));
+  if (!ep) { say(p, bot, "帰る場所が、まだ登録されていません。拠点を登録してから頼んでください", true); return; }
+  applyChatAct(p, bot, r, "return_home");
+  try { r.returnLatch = { ep: { x: ep.x, y: ep.y, z: ep.z }, dim: bot.dimension.id, at: Date.now() }; } catch {}
+  say(p, bot, "分かりました。拠点へ戻ります", true);
 }
