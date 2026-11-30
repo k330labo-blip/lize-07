@@ -157,7 +157,7 @@ import { shouldReplayGaze, GAZE_REPLAY_INTERVAL_TICKS } from "./gaze_cadence_mat
 import { mergeCaps, capForTarget, serializeCaps, restoreCaps } from "./cap_guard_math.js"; // 0-C2 読み手 (cycle1337): セッション上限を mission へ届ける // cyc2020: caps の DP 永続化 (cb_caps)
 import { createWarehouseRegistry, serializeWarehouseRegistry, deserializeWarehouseRegistry, addCandidates, warehouseKeyOf, registerBox, removeCandidate, teachItemDest, markNeedsRecheck, confirmBox, canonicalKeyOf } from "./warehouse_registry.js"; // cyc2367 WH-RECHECK-01 // 倉庫 W1: 台帳の DP 永続化 (cb_warehouse)
 import { WAREHOUSE_CATEGORIES, categoryLabelOf } from "./warehouse_categories.js"; // 倉庫 W1 (cyc1908): 仕分け先カテゴリ語彙の単一の正。UI 登録で category を渡し、仕分け核の category 一致を実運用で発火させる
-import { planSortMoves } from "./warehouse_sort.js"; // 倉庫 W2 (cyc1939): 仕分け計画核を実機経路へ接続
+import { planAutoWarehouse, dedupeLargeChests, autoCategoryOf } from "./warehouse_auto.js"; import { planSortMoves } from "./warehouse_sort.js"; // 倉庫 W2 (cyc1939): 仕分け計画核を実機経路へ接続
 import { verifyMove } from "./warehouse_exec.js"; // 倉庫 W2 (cyc1939): 移動直前のスロット再確認
 import { itemSnapshotOf, boxSnapshotOf, buildSortInput, summarizeSort } from "./warehouse_adapter.js"; // 倉庫 W2 (cyc1939): 実コンテナ⇔boxes 形式の変換
 import { createStairLookState, noteStairLook, stairLookPitch } from "./stairlook_math.js"; // POLISH-ANIM-STAIRSLOOK-01 (cycle1455): 表示層のみ・実機確認待ち
@@ -3690,7 +3690,7 @@ function refreshWarehouseCandidates(bot, r) {
 }
 function startLongTask(bot, owner, r, mo, plan, announce = true) {
   const ltName = (plan.target.name && !String(plan.target.name).includes(":")) ? plan.target.name : (mo.name || lname(plan.target.item)); // v0.4.67(外部): ID のまま表示しない
-  r.longtask = { target: plan.target.item, name: ltName, amount: plan.target.count, legs: plan.legs, fallbackLegs: Array.isArray(plan.fallbackLegs) ? plan.fallbackLegs : null, legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], startedAt: Date.now(), baseForbiddenTargets: Array.isArray(mo.baseForbiddenTargets) ? mo.baseForbiddenTargets : null, tool: mo.tool ?? null, placement: mo.placement ?? null, window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null }; // 0-C4 (cyc2020): 長期タスクでも道具指定・設置位置を保持する (従来は脱落していた) / WINDOW-END-LONGTASK-SCOPE-01 (cyc2426): window 写しも保持する (saveLongTask の JSON 永続化に同梱され DP 往復でも落ちない)
+  r.longtask = { target: plan.target.item, name: ltName, amount: plan.target.count, legs: plan.legs, fallbackLegs: Array.isArray(plan.fallbackLegs) ? plan.fallbackLegs : null, legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", keepResult: !!mo.keepResult, setParts: Array.isArray(mo.setParts) ? mo.setParts : null, hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], startedAt: Date.now(), baseForbiddenTargets: Array.isArray(mo.baseForbiddenTargets) ? mo.baseForbiddenTargets : null, tool: mo.tool ?? null, placement: mo.placement ?? null, window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null }; // 0-C4 (cyc2020): 長期タスクでも道具指定・設置位置を保持する (従来は脱落していた) / WINDOW-END-LONGTASK-SCOPE-01 (cyc2426): window 写しも保持する (saveLongTask の JSON 永続化に同梱され DP 往復でも落ちない)
   r.mission = null; clearPlanRecords(r); r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
   try { if (mo.tool) { applyRequestedTool(bot, owner, r, mo.tool); r.toolAppliedLegIdx = 0; } } catch {} // R-C4-1: 長期タスクでも指定道具を装備へ接続する (調達は plan の工程に任せ、ここでは装備のみ) / RG-6 (cyc2377): 開始時適用済みの印を立て、初回 tick での二重適用を防ぐ
   persistMission(bot, r, true); saveLongTask(bot, r);
@@ -4371,7 +4371,7 @@ function tickLongTask(bot, owner, r, ctx) {
     }
     lt.legIdx++;
   }
-  if (lt.legIdx >= lt.legs.length) { lt.phase = "deliver"; lt.deliverSince = Date.now(); lt.deliverFails = 0; saveLongTask(bot, r); say(owner, bot, `${lt.name}が揃いました。お届けします`, true); return true; }
+  if (lt.legIdx >= lt.legs.length && lt.keepResult) { completeLongTask(bot, owner, r, true, "", `${lt.name}を${lt.amount}個、用意できました`); return true; } if (lt.legIdx >= lt.legs.length) { lt.phase = "deliver"; lt.deliverSince = Date.now(); lt.deliverFails = 0; saveLongTask(bot, r); say(owner, bot, `${lt.name}が揃いました。お届けします`, true); return true; } /* WH-AUTO-01 (v0.5.313): 自分で使う物 (整理用のチェスト) は渡さず手元に残す */
   return false;
 }
 // TOOLCHAIN-LT-RESIDUE-01 (cyc2444): tickLongTask の直接中断8経路と allowOnly の同型中断1件の共通畳み。
@@ -6077,7 +6077,7 @@ system.runInterval(() => {
     // キュー0副次 R1 (cycle1421): 単発ミッションの toolNeed は昇格接続が消費の入口になる (実装は tickLongTask 内の1か所のまま)
     if (!consumed && !r.longtask && r.toolNeed && tickToolPrepPromote(bot, p, r)) consumed = true;
     tickConditionWindow(bot, p, r, ctx); // R-C2-4 (cyc2380): window 終了監視は mission 稼働中にも評価する (保留側ガードの外)
-    if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
+    if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; if (!consumed && r.whAfterCraft && typeof tickWarehouseAfterCraft === "function" && tickWarehouseAfterCraft(bot, p, r)) consumed = true; // WH-AUTO-01: チェストを作り終えたら置いて整理し直す // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
     let liqEsc = false; try { liqEsc = tickLiquidEscape(bot, p, r); } catch {} // LIQUID-STAND-ESCAPE-01
     if (!liqEsc && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
     if (!liqEsc && !consumed && tickSustainDescent(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-b: 持続採掘の降下駆動 (mission/longtask 稼働中は decide 側で譲るため、ここでは consumed のみを見る)
@@ -6976,7 +6976,7 @@ function startOrderFromParser(p, bot, r, o) { if (o && o.target && o.target.enti
         for (let gi = 0; gi < o.gearSet.length; gi++) { const gid = o.gearSet[gi]; let ok = false; try { const pl = planLongTask({ target: "minecraft:" + gid, amount: Math.max(1, Math.floor(gearCounts?.[gi] ?? 1)) * gearSetsN }, countInv(bot), invDurabilityOf(bot)); ok = !!(pl && pl.feasible); } catch {} if (!ok) { allOk = false; break; } }
         if (!allOk) { if (Array.isArray(o.gearPartNames) && o.gearPartNames.length) say(p, bot, `${o.gearMaterial || ""}の${o.gearPartNames.join("と")}は、今の調達経路では作りきれません`, true); else say(p, bot, `${o.gearMaterial || ""}の一式は、今の調達経路では作りきれません。部位ごとに頼んでください`, true); return; }
         if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return false; }
-        r.pendingGearSet = gearSeq.slice(1).map((gid) => "minecraft:" + gid);
+        if (typeof gearPrefetch === "function" && gearPrefetch(p, bot, r, o, gearSeq)) return; r.pendingGearSet = gearSeq.slice(1).map((gid) => "minecraft:" + gid); /* GEAR-PREFETCH-01 (v0.5.313, 項目39 §A): 一式の素材をまとめて先にそろえ、4部位を1つの計画にする */
         savePendingGearSet(bot, r); // 0-F R-2 (cyc2379): 設定と同時に DP へ保存する
         mo0.amount = 1; mo0.target = "minecraft:" + gearSeq[0]; if (gearSeq.length > 1) { try { say(p, bot, gearQueueLine(o, gearSeq), true); } catch {} } // S304-002 (v0.5.305): 部位キュー全体を受付時に明示 (先頭部位の「1個」だけを言っていた)
         startMission(bot, p, r, mo0);
@@ -7154,10 +7154,10 @@ function handleChatMessage(p, rawIn) {
       let key = null;
       try { const vb = p.getBlockFromViewDirection({ maxDistance: 10 }); if (vb && isContainerBlock(vb.block.typeId)) key = warehouseKeyOf(p.dimension.id, vb.block.location.x, vb.block.location.y, vb.block.location.z); } catch {}
       if (!key) { system.run(() => { say(p, bot, "どのチェストか分かりませんでした。整理したいチェストを見ながら、もう一度どうぞ", true); try { conv.hear(raw, "warehouse_sort_no_target"); } catch {} }); return; }
-      system.run(() => { runWarehouseSort(p, bot, r, key); try { conv.hear(raw, "warehouse_sort_single"); } catch {} });
+      system.run(() => { try { autoSetupWarehouse(p, bot, r); } catch {} runWarehouseSort(p, bot, r, key); try { conv.hear(raw, "warehouse_sort_single"); } catch {} }); // WH-AUTO-01: 未登録でも自動登録してから
       return;
     }
-    system.run(() => { runWarehouseSort(p, bot, r); try { conv.hear(raw, "warehouse_sort"); } catch {} });
+    system.run(() => { runAutoWarehouse(p, bot, r); try { conv.hear(raw, "warehouse_sort"); } catch {} }); // WH-AUTO-01 (v0.5.313): 拠点の箱を自動で見つけ、行き先も自動で決めてから整理
     return;
   }
   // ①.5 Phase5 clarify 再開フック: 保持中の聞き返しへの回答を、提案収集より前に解釈する（深さ1）
@@ -7741,4 +7741,124 @@ function nearerVisibleLog(bot, r, ids, tp) {
   const k = `${best.loc.x},${best.loc.y},${best.loc.z}`;
   if (r.nearLogNoted !== k) { r.nearLogNoted = k; try { noteFail(bot, "mission:target_select_near", new Error(`${best.typeId} d=${best.d.toFixed(1)} < known ${dTp.toFixed(1)}`)); } catch {} }
   return { found: true, kind: "block", loc: best.loc, typeId: best.typeId, detail: { state: "present", via: "near_scan" } };
+}
+// ===== WH-AUTO-01 (v0.5.313): チェストの自動整理 =====
+// 「チェスト整理して」(表記ゆれは chat_gate.normalizeWarehouseWords) で、拠点 (未登録なら主人の周り) の箱を自分で見つけ、
+// 中身から行き先 (鉱石・金属/木材/食料/建材/雑貨) を決めて台帳へ自動登録し、既存の整理エンジン (runWarehouseSort) で仕分ける。
+// 手動で登録・除外した箱は上書きしない。箱が足りなければチェストを作るタスクを入れ、作り終えたら箱の隣に置いて整理し直す。
+const WH_AUTO_R = 12, WH_AUTO_DY_MIN = -4, WH_AUTO_DY_MAX = 6;
+function whAutoCenter(p, bot) {
+  const h = homeOf(bot);
+  if (h && h.dim === bot.dimension.id) return { x: Math.floor(h.x), y: Math.floor(h.y), z: Math.floor(h.z), home: true };
+  const l = p?.location || bot.location; return { x: Math.floor(l.x), y: Math.floor(l.y), z: Math.floor(l.z), home: false };
+}
+function scanHomeContainers(bot, c) {
+  const out = []; const dim = bot.dimension;
+  for (let dx = -WH_AUTO_R; dx <= WH_AUTO_R; dx++) for (let dz = -WH_AUTO_R; dz <= WH_AUTO_R; dz++) for (let dy = WH_AUTO_DY_MIN; dy <= WH_AUTO_DY_MAX; dy++) {
+    let b = null; try { b = dim.getBlock({ x: c.x + dx, y: c.y + dy, z: c.z + dz }); } catch {}
+    if (!b || !/(^|:)(chest|barrel|trapped_chest)$/.test(b.typeId || "")) continue;
+    let size = 0; try { size = b.getComponent("minecraft:inventory")?.container?.size || 0; } catch {}
+    if (!size) continue;
+    out.push({ key: warehouseKeyOf(dim.id, b.location.x, b.location.y, b.location.z), x: b.location.x, y: b.location.y, z: b.location.z, typeId: b.typeId, size });
+  }
+  return dedupeLargeChests(out);
+}
+function autoSetupWarehouse(p, bot, r) {
+  const c = whAutoCenter(p, bot);
+  const cells = scanHomeContainers(bot, c);
+  let reg = r.warehouse || createWarehouseRegistry();
+  const boxes = [];
+  for (const cell of cells) {
+    const ex = (reg.boxes || []).find((b) => b && b.key === cell.key);
+    const locked = !!(ex && !ex.auto); // 手動の登録・除外は尊重する
+    const slots = []; try { const cont = bot.dimension.getBlock({ x: cell.x, y: cell.y, z: cell.z })?.getComponent("minecraft:inventory")?.container; if (cont) for (let i = 0; i < cont.size; i++) { const it = cont.getItem(i); slots.push(it ? { typeId: it.typeId, amount: it.amount } : null); } } catch {}
+    boxes.push({ key: cell.key, capacity: cell.size, slots, locked, cell });
+  }
+  const plan = planAutoWarehouse(boxes);
+  for (const b of boxes) {
+    const cat = plan.assign[b.key]; if (!cat) continue;
+    const res = registerBox(reg, { key: b.key, dim: bot.dimension.id, role: "dest", category: cat, pairKey: b.cell.pairKey || null });
+    if (res.ok) { reg = res.reg; reg.boxes = reg.boxes.map((x) => (x.key === b.key ? { ...x, auto: true } : x)); }
+  }
+  r.warehouse = reg; try { saveWarehouse(bot, r); } catch {}
+  try { noteFail(bot, "warehouse:auto_setup", new Error(`boxes=${boxes.length} assigned=${Object.keys(plan.assign).length} shortage=${plan.shortage} home=${c.home}`)); } catch {}
+  return { center: c, boxes, plan };
+}
+function runAutoWarehouse(p, bot, r, opts = {}) {
+  try {
+    const st = autoSetupWarehouse(p, bot, r);
+    if (!st.boxes.length) { say(p, bot, st.center.home ? "拠点の近くにチェストが見つかりませんでした。チェストを置いてから、もう一度どうぞ" : "近くにチェストが見つかりませんでした。拠点を登録するか、チェストのそばで言ってください", true); return; }
+    const used = st.plan.categories.map((k) => categoryLabelOf(k) || k);
+    say(p, bot, `${st.center.home ? "拠点" : "この辺り"}のチェストを${st.boxes.length}個見つけました。${used.length ? used.join("・") + "に分けて" : ""}整理します`, true);
+    runWarehouseSort(p, bot, r);
+    if (st.plan.shortage > 0) { if (opts.noCraft) say(p, bot, `まだ箱が${st.plan.shortage}個足りません。入りきらない分は元の箱に残しています`, true); else startWarehouseChestCraft(p, bot, r, st.plan.shortage, st.center); }
+  } catch { try { say(p, bot, "整理の準備で問題が起きました。何も動かしていません", true); } catch {} }
+}
+function startWarehouseChestCraft(p, bot, r, n, center) {
+  const have = countInv(bot)["minecraft:chest"] || 0;
+  r.whAfterCraft = { need: n, ownerId: p?.id ?? null, center, at: Date.now() };
+  try { noteFail(bot, "warehouse:chest_shortage", new Error(`need=${n} have=${have}`)); } catch {}
+  if (have >= n) { say(p, bot, `箱が${n}個足りません。手持ちのチェストを置いて、整理し直します`, true); return; }
+  if (r.longtask || (r.mission && r.mission.status === "active")) { say(p, bot, `箱が${n}個足りません。今の作業が終わったらチェストを作ります`, true); r.whAfterCraft.deferred = true; return; }
+  say(p, bot, `箱が${n}個足りません。チェストを${n - have}個作って置いてから、整理し直します`, true);
+  startMission(bot, p, r, { kind: "gather", give: false, target: "minecraft:chest", amount: n - have, keepResult: true, constraints: { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: [], returnTo: "owner", name: "チェスト" });
+}
+// 置き場所: 既に登録した箱の隣 (同じ高さ・床が固体・上が空気)。チェスト同士が横に並ぶと大きいチェストに合体するため、
+// 横に他のチェストが無いセル (1マス空ける) を選ぶ。
+function findChestSpot(bot, r, center) {
+  const dim = bot.dimension; const keys = (r.warehouse?.boxes || []).filter((b) => b && b.auto).map((b) => b.key.split("|")[1].split(",").map(Number));
+  const anchors = keys.length ? keys : [[center.x, center.y, center.z]];
+  const isAir = (x, y, z) => { try { return dim.getBlock({ x, y, z })?.typeId === "minecraft:air"; } catch { return false; } };
+  const isChest = (x, y, z) => { try { return /chest$/.test(dim.getBlock({ x, y, z })?.typeId || ""); } catch { return false; } };
+  const solid = (x, y, z) => { try { const b = dim.getBlock({ x, y, z }); return !!b && b.typeId !== "minecraft:air" && !b.isLiquid; } catch { return false; } };
+  for (const [ax, ay, az] of anchors) for (const [dx, dz] of [[2, 0], [-2, 0], [0, 2], [0, -2], [2, 2], [-2, 2], [2, -2], [-2, -2], [3, 0], [-3, 0], [0, 3], [0, -3]]) {
+    const x = ax + dx, y = ay, z = az + dz;
+    if (!isAir(x, y, z) || !isAir(x, y + 1, z) || !solid(x, y - 1, z)) continue;
+    if ([[1, 0], [-1, 0], [0, 1], [0, -1]].some(([ex, ez]) => isChest(x + ex, y, z + ez))) continue;
+    return { x, y, z };
+  }
+  return null;
+}
+function tickWarehouseAfterCraft(bot, p, r) {
+  const w = r.whAfterCraft; if (!w) return false;
+  if (r.longtask || (r.mission && r.mission.status === "active")) return false;
+  if (w.deferred) { w.deferred = false; startWarehouseChestCraft(p, bot, r, w.need, w.center); return true; }
+  const cont = invOf(bot); const have = countInv(bot)["minecraft:chest"] || 0;
+  if (!have) {
+    if (Date.now() - w.at > 60000) { r.whAfterCraft = null; say(p, bot, "チェストを用意できませんでした。整理は今ある箱の分だけです", true); try { noteFail(bot, "warehouse:chest_craft_failed", new Error(`need=${w.need}`)); } catch {} }
+    return false;
+  }
+  let placed = 0;
+  for (let i = 0; i < Math.min(have, w.need); i++) {
+    const spot = findChestSpot(bot, r, w.center); if (!spot) break;
+    try { bot.dimension.getBlock(spot).setType("minecraft:chest"); } catch { break; }
+    try { consumeFrom(cont, "minecraft:chest", 1); } catch {}
+    placed++;
+  }
+  r.whAfterCraft = null;
+  try { noteFail(bot, "warehouse:chest_placed", new Error(`placed=${placed} need=${w.need}`)); } catch {}
+  if (!placed) { say(p, bot, "チェストを置ける場所が見つかりませんでした。チェストは手元に持っています", true); return true; }
+  say(p, bot, `チェストを${placed}個置きました。整理し直します`, true);
+  runAutoWarehouse(p, bot, r, { noCraft: true });
+  return true;
+}
+// GEAR-PREFETCH-01 (v0.5.313, 項目39 §A): 「〜の防具一式」の受付と計画。従来は先頭部位 (ヘルメット1個) の計画だけが立ち、
+// 素材 (鉄インゴット) を部位ごとに 5→8→7→4 と4回に分けて採りに行っていた (潜行・精錬の往復が4回)。
+// 一式の素材の合計 (鉄なら24個) を1つの長期タスクで先にそろえ (手元に残す)、そろったら4部位を順にクラフトする。
+const GEAR_MAT = { iron: "minecraft:iron_ingot", diamond: "minecraft:diamond", golden: "minecraft:gold_ingot", leather: "minecraft:leather" };
+const GEAR_PER = { helmet: 5, chestplate: 8, leggings: 7, boots: 4 };
+function gearMaterialTotal(gearSeq) {
+  let mat = null, total = 0;
+  for (const gid of gearSeq) { const m = /^(iron|diamond|golden|leather)_(helmet|chestplate|leggings|boots)$/.exec(String(gid).replace(/^minecraft:/, "")); if (!m) return null; if (mat && mat !== GEAR_MAT[m[1]]) return null; mat = GEAR_MAT[m[1]]; total += GEAR_PER[m[2]]; }
+  return mat ? { mat, total } : null;
+}
+function gearPrefetch(p, bot, r, o, gearSeq) {
+  const mt = gearMaterialTotal(gearSeq); if (!mt || gearSeq.length < 2) return false;
+  const have = countInv(bot)[mt.mat] || 0;
+  if (have >= mt.total) return false; // 素材はもうある: 従来どおり部位を順に作る
+  r.pendingGearSet = gearSeq.map((gid) => "minecraft:" + gid); savePendingGearSet(bot, r);
+  try { say(p, bot, `${gearQueueLine(o, gearSeq)}。先に${nameOfItem(mt.mat)}を${mt.total}個まとめてそろえます`, true); } catch {}
+  try { noteFail(bot, "gear:set_plan", new Error(`${gearSeq.join(",")} mat=${mt.mat}x${mt.total} have=${have}`)); } catch {}
+  startMission(bot, p, r, { kind: "gather", give: false, target: mt.mat, amount: mt.total, keepResult: true, setParts: gearSeq.map((g) => "minecraft:" + g), constraints: { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: [], returnTo: "owner", name: nameOfItem(mt.mat) });
+  return true;
 }

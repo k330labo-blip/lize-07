@@ -167,7 +167,7 @@ export function deserializeWarehouseRegistry(json) {
     const out = createWarehouseRegistry();
     for (const b of Array.isArray(parsed.boxes) ? parsed.boxes : []) {
       if (!b || typeof b.key !== "string" || !WAREHOUSE_ROLES.includes(b.role)) continue;
-      out.boxes.push({ key: b.key, dim: typeof b.dim === "string" ? b.dim : b.key.split("|")[0], role: b.role, category: typeof b.category === "string" ? b.category : null, pairKey: typeof b.pairKey === "string" && b.pairKey ? b.pairKey : null, verifiedAt: typeof b.verifiedAt === "number" && Number.isFinite(b.verifiedAt) ? b.verifiedAt : 0, needsRecheck: !!b.needsRecheck });
+      out.boxes.push({ key: b.key, dim: typeof b.dim === "string" ? b.dim : b.key.split("|")[0], role: b.role, category: typeof b.category === "string" ? b.category : null, pairKey: typeof b.pairKey === "string" && b.pairKey ? b.pairKey : null, verifiedAt: typeof b.verifiedAt === "number" && Number.isFinite(b.verifiedAt) ? b.verifiedAt : 0, needsRecheck: !!b.needsRecheck , ...(b.auto === true ? { auto: true } : {}) }); // WH-AUTO-01 (v0.5.313): 自動登録の印を往復させる (無いと再読込後に手動扱いで固定される)
     }
     for (const c of Array.isArray(parsed.candidates) ? parsed.candidates : []) {
       if (c && typeof c.key === "string" && c.key && !out.boxes.some((b) => b.key === c.key)) out.candidates.push({ key: c.key, dim: typeof c.dim === "string" ? c.dim : c.key.split("|")[0] });

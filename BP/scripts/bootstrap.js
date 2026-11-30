@@ -116,6 +116,15 @@ export const ACTIVITY_MAIN_TOOL = { chop: "axe", mine: "pickaxe", dig: "shovel",
 // 精錬の燃料価値: 個別燃料は recipes.js の FUEL_TABLE を単一の正として参照する。
 // グループ燃料（板材/原木）は FUEL_TABLE の1.5を切り捨て側に倒し1として数える（従来の保守的見積もりを維持）
 import { FUEL_TABLE } from "./recipes.js";
+// PICK-WEAR-PLAN-01 (v0.5.313): ツルハシの消費見積もり (1個あたりに掘るブロック数の目安＋潜行の螺旋)。
+export const PICK_SPARE_MAX = 2;
+export function estimatePickUses(targetItem, amount) {
+  const t = String(targetItem || ""); const n = Math.max(0, Number(amount) || 0);
+  const per = /ancient_debris|netherite/.test(t) ? 60 : /diamond|emerald/.test(t) ? 40 : /gold/.test(t) ? 30 : /iron|copper/.test(t) ? 16 : /lapis/.test(t) ? 6 : /redstone/.test(t) ? 5 : /coal/.test(t) ? 6 : /cobble|stone|deepslate/.test(t) ? 1.2 : 1;
+  const deep = /ancient_debris|netherite|diamond|emerald|gold|iron|redstone|lapis/.test(t) ? 80 : 0;
+  return Math.ceil(n * per + (n > 0 ? deep : 0));
+}
+export const WOOD_FUEL_MAX = 64; // FUEL-WOOD-01 (v0.5.313)
 export const FUEL_VALUES = {
   "minecraft:coal": FUEL_TABLE["minecraft:coal"] ?? 8, "minecraft:charcoal": FUEL_TABLE["minecraft:charcoal"] ?? 8,
   "group:planks": 1, "group:logs": 1, "minecraft:stick": 0,
@@ -309,7 +318,12 @@ export function planBootstrap(input) {
     if (tn.kind === mainKind && typeof goal.amount === "number" && goal.amount > 0) {
       const dur = (owned > ownedExact ? (TIER_DURABILITY[bestTier] ?? EXTRA_TOOL_DURABILITY[bestTier]) : TIER_DURABILITY[tn.tier]) || TIER_DURABILITY[tn.tier]; // queue0-B: durability of the best owned higher tool
       const availUses = owned > 0 ? (frac !== null ? frac : 1) * dur + Math.max(0, owned - 1) * dur : 0;
-      const need = Math.ceil(Math.max(0, goal.amount - availUses) / dur);
+      // PICK-WEAR-PLAN-01 (v0.5.313, 項目39 §B2): TOOL-WEAR-01 以降は掘ったブロックすべてで耐久が減る。鉱石は1個を得るまでに
+      // 石を何十個も掘る (潜行の螺旋・横坑) ため、目標個数=消費とみなす旧見積もりでは石ツルハシが途中で壊れ、
+      // 作り直しのたびに約 2,700 tick と計画の再増長が起きていた。ツルハシは「掘る総量」で見積もり、予備を最初に作る
+      // (材料の丸石・棒もこの計画で一緒にそろうので、壊れたら手持ちに持ち替えるだけ)。予備は最大 +2 本。
+      const uses = tn.kind === "pickaxe" ? estimatePickUses(goal.targetItem, goal.amount) : goal.amount;
+      const need = Math.min(PICK_SPARE_MAX + 1, Math.ceil(Math.max(0, uses - availUses) / dur));
       want = Math.max(1, owned + need);
       if (goal.amount > dur * 0.8) notes.push(`目標${goal.amount}個は${TIER_LABEL[tn.tier]}の${TOOL_KINDS[tn.kind].label}の耐久(${dur})に近い/超えるため、予備を含めて${want}本体制で計画した。道中の掘削ぶんは含まない見積もり`);
     }
@@ -397,6 +411,16 @@ export function planBootstrap(input) {
     };
     burn("minecraft:coal", FUEL_VALUES["minecraft:coal"]); burn("minecraft:charcoal", FUEL_VALUES["minecraft:charcoal"]);
     burn("group:planks", FUEL_VALUES["group:planks"]); burn("group:logs", FUEL_VALUES["group:logs"]);
+    // FUEL-WOOD-01 (v0.5.313, 項目39 §B1): 石炭 leg は石炭1〜2個のために毎回ほぼ 10,000 tick (地表探索→潜行→鉱石探し) を
+    // 使っていた。精錬が 64 個以下なら、直前の工程で木を切っている所から板材を燃料に回す (原木 n 本 = 板材 4n 枚 = 4n 個精錬)。
+    // 原木は地表で見えていて、潜行も鉱石探しも要らない。大量精錬だけ石炭を新規調達する。
+    if (need > 0 && need <= WOOD_FUEL_MAX) {
+      const planks = Math.ceil(need / FUEL_VALUES["group:planks"]);
+      ensurePlanks(planks + Math.max(0, V.count("group:planks") - V.count("group:planks"))); // 板材を (他の用途の残りに加えて) 燃料ぶん確保
+      V.consume("group:planks", planks);
+      need = 0;
+      notes.push("燃料は板材にした (石炭を探しに行かない)");
+    }
     if (need > 0) {
       const coals = Math.ceil(need / FUEL_VALUES["minecraft:coal"]);
       pushStep({ type: "gather", item: "minecraft:coal", count: coals, from: "minecraft:coal_ore", note: "精錬の燃料。石炭1個で8個精錬できる" });

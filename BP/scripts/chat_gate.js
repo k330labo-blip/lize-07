@@ -242,9 +242,22 @@ export function gateFactory(text) {
 // 否定・熟慮・条件・質問形が runWarehouseSort へ漏れていた (cyc2313 A02 実測 W6系10件+X系9件)。
 // 共有述語へ寄せ、倉庫固有の否定2形 (整理/仕分け+するな・対象語+やめて) を追加する。
 const WAREHOUSE_RE = /(倉庫|チェスト).*(整理|仕分け)/;
+// WH-AUTO-01 (v0.5.313): 表記ゆれの正規化。箱の呼び方 (ちぇすと/箱/ボックス/収納/倉庫/そうこ/ストレージ/樽…) は「チェスト」へ、
+// 整理の言い方 (片付け/片づけ/かたづけ/整頓/せいり/分類/ソート/並べ替え/整え/きれいに…) は「整理し」へそろえてから判定する。
+export function normalizeWarehouseWords(text) {
+  try {
+    let t = String(text ?? "");
+    t = t.replace(/(ちぇすと|チェスト|ﾁｪｽﾄ|ラージチェスト|大きいチェスト|箱|はこ|ハコ|ボックス|ぼっくす|収納|しゅうのう|倉庫|そうこ|ソウコ|ストレージ|すとれーじ|保管庫|物置|ものおき|樽|たる|タル|バレル)/g, "チェスト");
+    t = t.replace(/(整理整頓|せいりせいとん)/g, "整理");
+    t = t.replace(/(片付け|片づけ|かたづけ|カタヅケ|整頓し|せいとんし|せいりし|セイリし|整え|ととのえ|きれいにし|綺麗にし|キレイにし|奇麗にし|分類し|ぶんるいし|ソートし|そーとし|並べ替え|並び替え|ならべかえ|まとめ直し|整頓|せいとん|せいり|セイリ|分類|ぶんるい|ソート)/g, (m) => (/し$|え$/.test(m) ? "整理し" : "整理"));
+    t = t.replace(/(しわけ|シワケ)/g, "仕分け");
+    t = t.replace(/整理しし/g, "整理し");
+    return t;
+  } catch { return String(text ?? ""); }
+}
 export function gateWarehouseSort(text) {
   try {
-    const t = s(text);
+    const t = normalizeWarehouseWords(s(text));
     if (!WAREHOUSE_RE.test(t)) return { fire: false, kind: "none" };
     const nc2 = classifyNonCommand(t); if (nc2 && !(nc2 === "meta_request" && postClauseExplainHead(t, WAREHOUSE_HEAD_RE, WAREHOUSE_RE))) return { fire: false, kind: nonCommandKind(nc2) };
     if (isHypothetical(t)) return { fire: false, kind: "hypothetical" };

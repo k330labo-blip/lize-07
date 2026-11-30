@@ -264,10 +264,16 @@ export function decompose(itemOrName, count, opts = {}) {
   for (const rec of ctx.crafts.values()) if (rec.kind === "smelt") smeltOps += rec.crafts;
   let fuel = null;
   if (smeltOps > 0) {
-    const fuelItem = opts.fuelItem || "minecraft:coal";
+    // FUEL-WOOD-01 (v0.5.313, 項目39 §B1): 石炭を持っていない少量の精錬 (64 回以下) は板材を燃料にする。
+    // 石炭1〜2個のための石炭 leg (地表探索→潜行→鉱石探し) が毎回ほぼ 10,000 tick かかっていた。板材は直前の原木 leg と
+    // 同じ木から作れ、潜行も鉱石探しも要らない。石炭を持っている・大量精錬・明示指定は従来どおり石炭。
+    const haveCoal = (ctx.inventory["minecraft:coal"] || 0) + (ctx.inventory["minecraft:charcoal"] || 0);
+    const woodFuel = !opts.fuelItem && haveCoal * 8 < smeltOps && smeltOps <= 64;
+    const fuelItem = opts.fuelItem || (woodFuel ? "minecraft:oak_planks" : "minecraft:coal");
     const fuelCount = Math.ceil(smeltOps / smeltPerFuel(fuelItem));
-    fuel = { item: fuelItem, count: fuelCount, forOps: smeltOps };
-    ctx.leaves.set(fuelItem, (ctx.leaves.get(fuelItem) || 0) + fuelCount);
+    fuel = { item: fuelItem, count: fuelCount, forOps: smeltOps, ...(woodFuel ? { wood: true } : {}) };
+    if (woodFuel) expand(fuelItem, fuelCount); // 原木→板材の工程と原木の採取 (在庫の板材・原木を先に使う) へ展開
+    else ctx.leaves.set(fuelItem, (ctx.leaves.get(fuelItem) || 0) + fuelCount);
     warnings.push(`精錬 ${smeltOps} 回分の燃料として ${fuelItem} が ${fuelCount} 個別途必要です`);
   }
 
