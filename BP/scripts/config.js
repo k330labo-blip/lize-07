@@ -71,13 +71,9 @@ export const LT_DELIVER_FAIL_LIMIT = 60; // LT-DELIVER-NOEXIT (cycle1322): 長�
 export const LT_DELIVER_TIMEOUT_MS = 300000; // LT-DELIVER-NOEXIT (cycle1322): deliver 相全体の滞留上限 (未到達含む最終出口)
 export const BUILD_NO_PROGRESS_TIMEOUT_MS = 300000; // BUILD-HOLD-NOEXIT (cycle1343, 案A): 建築 build 相で idx/placed が5分間進まなければ終端 (保留中も数える)
 // 版数の単一の正（v0.4.1〜）。manifest説明・main.jsヘッダもこれに合わせる
-export const VERSION = "0.5.318";
+export const VERSION = "0.5.319";
 // Phase3 S1b 解禁フラグ (v0.4.21 導入、v0.4.54 READ-1 で解禁): true の間は採用tick合成の読み手 (READ-1) が有効。
 // 充足記録 (v0.4.48) と正式裁定 (v0.4.54) を経て、本版で読み手化と一体に切り替えた。
 export const GOAP_ADOPT_S1B = true;
 // 開発デバッグ: 失敗を [LIZE DEBUG] ログと本人の文脈（lastFail）に残す
 export const LIZE_DEBUG = true;
-
-// v0.4.71 統合: 模擬プレイヤーの体 (body_sim.js)。ベータAPI (server-gametest) が必要なため
-// 現行構成では false。true にするには main.js の gametest import と manifest 依存の追加が必要。
-export const BODY_SIM_ENABLE = false;

@@ -1,155 +1,257 @@
-// body_sim.js — リゼ (LIZE-07) の「体」: SimulatedPlayer (模擬プレイヤー) で歩かせる。v0.4.70
-//
-// これまでのリゼは、独自エンティティをスクリプトから瞬間移動の連続で動かしていたため、物理・当たり判定・
-// 経路探索を自前で作り直す必要があり、埋まる・段差で滑る・葉の上で詰まる等の不具合が続いた。
-// ここでは、本物のプレイヤーと同じ物理で動く模擬プレイヤー (@minecraft/server-gametest、ベータ API) を
-// 透明な「体」にして、経路探索 (navigateToLocation) で歩かせる。リゼのモデル (見た目) は毎回その位置に重ねる。
-//
-// 役割分担:
-//   - 脳 (main.js): これまで通り r.target (行き先) を決める。掘る・置く・会話も従来の処理。
-//   - 体 (ここ): r.target へ歩く。経路が無い場所 (水や崖越え・地下) では従来の飛行/トンネル処理に任せ、
-//     体はリゼの位置へ追従する。
-//   - 同期: どちらが最後に動いたかで向きを決める。脳がリゼを瞬間移動させた (トンネル・呼び寄せ等) なら体を
-//     そこへ移し、そうでなければリゼを体の位置へ重ねる。
-//
-// 必要条件: ワールドで「ベータ API」が有効、manifest に @minecraft/server-gametest (1.0.0-beta)。
+import { scanColumn } from "./nav.js";
 
 export const BODY = {
   TAG: "lize_body",
   NAME: "LIZE-07",
-  NAV_REISSUE_MS: 2500,      // 同じ行き先でも、この間隔で経路を引き直す (地形の変化・押し出し対策)
-  ARRIVE_H: 1.2,             // 水平距離がこれ以内なら到着 (歩くのを止める)
-  ARRIVE_V: 2.0,
-  NO_PROGRESS_MS: 4000,      // この間、行き先へ近づけなければ従来の移動 (飛行) に切り替える
-  FALLBACK_MS: 6000,         // 従来の移動に任せる時間
-  LOGIC_MOVE_EPS: 0.6,       // 脳がリゼを動かしたとみなす距離
-  EFFECT_REFRESH_MS: 20000,  // 透明・無敵などの効果を掛け直す間隔
-  RESPAWN_RETRY_MS: 5000,
-  FAR_LEGACY: 24,            // 行き先がこれより遠い (水平) 間は従来の飛行で速く移動し、近くでは体で歩く
+  SEGMENT_LENGTH: 8,
+  RETRY_TICKS: 40,
+  NO_PROGRESS_TICKS: 80,
+  EFFECT_REFRESH_TICKS: 400,
 };
-
+const METHODS = ["navigateToLocation", "stopMoving", "teleport", "disconnect", "addTag", "addEffect"];
 const EFFECTS = [
   ["invisibility", 0], ["resistance", 4], ["saturation", 0], ["fire_resistance", 0], ["water_breathing", 0],
 ];
 
-// gt: @minecraft/server-gametest の名前空間、mc: @minecraft/server の名前空間
-export function createBodyManager(gt, mc, hooks = {}) {
-  const log = hooks.noteFail || (() => {});
-  const available = !!(gt && typeof gt.spawnSimulatedPlayer === "function");
+const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+const valid = (sim) => {
+  try { return !!sim && (typeof sim.isValid === "function" ? sim.isValid() : sim.isValid !== false); }
+  catch { return false; }
+};
+const cellKey = (p) => p ? [p.x, p.y, p.z].map(Math.floor).join(",") : "";
 
-  function valid(sim) { try { return !!sim && sim.isValid !== false && (typeof sim.isValid !== "function" || sim.isValid()); } catch { return false; } }
-  const d2 = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
-  const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
-
-  function applyEffects(sim) {
-    for (const [id, amp] of EFFECTS) { try { sim.addEffect(id, 20 * 60 * 10, { amplifier: amp, showParticles: false }); } catch {} }
+function effects(sim) {
+  for (const [id, amplifier] of EFFECTS) {
+    sim.addEffect(id, 20 * 60 * 10, { amplifier, showParticles: false });
   }
+}
 
-  function spawn(bot, r) {
-    if (!available) return null;
-    const now = Date.now();
-    if (r.bodySpawnFailAt && now - r.bodySpawnFailAt < BODY.RESPAWN_RETRY_MS) return null;
-    try {
-      const gm = (mc.GameMode && (mc.GameMode.Survival ?? mc.GameMode.survival)) ?? "Survival";
-      const loc = bot.location;
-      const sim = gt.spawnSimulatedPlayer({ dimension: bot.dimension, x: loc.x, y: loc.y, z: loc.z }, BODY.NAME, gm);
-      try { sim.addTag(BODY.TAG); } catch {}
-      try { sim.nameTag = ""; } catch {}
-      applyEffects(sim);
-      r.body = { sim, effectsAt: now, navKey: "", navAt: 0, fallbackUntil: 0, bestD: Infinity, bestAt: now, sync: { ...loc }, dim: bot.dimension.id };
-      return r.body;
-    } catch (err) { r.bodySpawnFailAt = now; log(bot, "body:spawn_failed", err); return null; }
+function* waypoints(from, goal, probe) {
+  const dx = goal.x - from.x, dz = goal.z - from.z;
+  const horizontal = Math.hypot(dx, dz);
+  const seen = new Set();
+  if (distance(from, goal) <= BODY.SEGMENT_LENGTH) yield goal;
+  if (horizontal < 0.5) return;
+  const ux = dx / horizontal, uz = dz / horizontal;
+  for (const scale of [1, 0.75, 0.5, 0.25]) {
+    const advance = Math.min(BODY.SEGMENT_LENGTH - 1, horizontal) * scale;
+    for (const side of [0, 2, -2]) {
+      const x = Math.floor(from.x + ux * advance - uz * side);
+      const z = Math.floor(from.z + uz * advance + ux * side);
+      const key = x + "," + z;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const node = scanColumn(probe, x, z, from.y);
+      if (!node || node.submerged) continue;
+      const dest = { x: x + 0.5, y: node.floorY, z: z + 0.5 };
+      if (distance(from, dest) > BODY.SEGMENT_LENGTH || distance(from, dest) < 1.2) continue;
+      if (distance(goal, dest) < distance(goal, from) - 0.25) yield dest;
+    }
+  }
+}
+
+export function createBodyManager(gt, mc, hooks) {
+  const available = typeof gt?.spawnSimulatedPlayer === "function";
+  const owned = new Set();
+  let serial = 0;
+
+  function dispose(sim) {
+    try { sim?.stopMoving(); } catch {}
+    try { sim?.disconnect(); } catch {}
   }
 
   function release(r) {
-    const b = r.body; r.body = null;
-    if (!b) return;
-    try { b.sim.stopMoving(); } catch {}
-    try { b.sim.disconnect(); } catch {}
+    const body = r.body;
+    r.body = null;
+    if (!body) return;
+    owned.delete(body.simId);
+    dispose(body.sim);
   }
 
-  // 体が拾ったアイテムはリゼの持ち物へ移す (入りきらない分は体の足元へ落とす)
-  function moveLoot(bot, b, botContainer) {
-    let sc = null; try { sc = b.sim.getComponent("minecraft:inventory")?.container; } catch {}
-    if (!sc || !botContainer) return;
-    for (let i = 0; i < sc.size; i++) {
-      let it = null; try { it = sc.getItem(i); } catch {}
-      if (!it) continue;
-      let rest = null; try { rest = botContainer.addItem(it); } catch { continue; }
-      try { sc.setItem(i, undefined); } catch {}
-      if (rest) { try { bot.dimension.spawnItem(rest, bot.location); } catch {} }
+  function cleanup() {
+    for (const player of mc.world.getAllPlayers()) {
+      if (isBody(player) && !owned.has(player.id)) dispose(player);
     }
   }
 
-  // 移動ループ (2tick ごと) から呼ぶ。戻り値: "body" = 体で動かした (従来の移動は飛ばす)、"legacy" = 従来の移動に任せる
-  function tick(bot, r, opts = {}) {
-    if (!available) return "legacy";
-    let b = r.body;
-    if (b && !valid(b.sim)) { r.body = null; b = null; }
-    if (!b) b = spawn(bot, r);
-    if (!b) return "legacy";
-    const sim = b.sim, now = Date.now();
-    if (now - b.effectsAt > BODY.EFFECT_REFRESH_MS) { applyEffects(sim); b.effectsAt = now; }
-    try { if (opts.container) moveLoot(bot, b, opts.container); } catch {}
+  function fail(bot, r, reason, err, now) {
+    if (r.simMove?.reason !== reason || now >= (r.simLogAt ?? 0)) {
+      hooks.noteFail(bot, "simmove:" + reason, err);
+      r.simLogAt = now + 200;
+    }
+    r.simMove = { status: "blocked", reason };
+    return "blocked";
+  }
 
-    // 1) 同期の向き: 脳がリゼを瞬間移動させた (次元の移動を含む) なら、体をそこへ移す
-    const lz = bot.location;
-    const sameDim = (() => { try { return sim.dimension.id === bot.dimension.id; } catch { return false; } })();
-    if (!sameDim || d3(lz, b.sync) > BODY.LOGIC_MOVE_EPS) {
-      try { sim.teleport({ x: lz.x, y: lz.y, z: lz.z }, { dimension: bot.dimension }); } catch (err) { log(bot, "body:teleport_failed", err); }
-      try { sim.stopMoving(); } catch {}
-      b.navKey = ""; b.sync = { ...lz };
-      return "body";
+  function ensureBody(bot, r, now) {
+    if (r.body && (!valid(r.body.sim) || r.body.sim.dimension.id !== bot.dimension.id)) {
+      release(r);
+    }
+    if (r.body) return r.body;
+    if (!available || now < (r.simSpawnRetryAt ?? 0)) return null;
+    let sim;
+    try {
+      sim = gt.spawnSimulatedPlayer({ ...bot.location, dimension: bot.dimension }, BODY.NAME + "-" + (++serial).toString(36), mc.GameMode.Survival);
+      const missing = METHODS.filter((method) => typeof sim?.[method] !== "function");
+      if (missing.length) throw new Error("missing=" + missing.join(","));
+      sim.addTag(BODY.TAG);
+      sim.nameTag = "";
+      effects(sim);
+      owned.add(sim.id);
+      r.body = { sim, simId: sim.id, effectsAt: now, sync: { ...bot.location } };
+      return r.body;
+    } catch (err) {
+      dispose(sim);
+      r.simSpawnRetryAt = now + 100;
+      fail(bot, r, "body_unavailable", err, now);
+      return null;
+    }
+  }
+
+  function moveLoot(bot, sim, dest) {
+    const source = sim.getComponent("minecraft:inventory")?.container;
+    if (!source || !dest) return;
+    for (let i = 0; i < source.size; i++) {
+      const item = source.getItem(i);
+      if (!item) continue;
+      const rest = dest.addItem(item);
+      source.setItem(i, rest);
+    }
+  }
+
+  function stop(body) {
+    if (!body.goalKey && !body.waypoint) return;
+    body.sim.stopMoving();
+    body.goalKey = "";
+    body.waypoint = null;
+  }
+
+  function navigate(bot, r, body, goal, opts, now) {
+    const sim = body.sim, pos = sim.location;
+    if (!goal || (Math.hypot(pos.x - goal.x, pos.z - goal.z) <= 0.95 && Math.abs(pos.y - goal.y) <= 1.1)) {
+      stop(body);
+      return goal ? "arrived" : "idle";
     }
 
-    // 2) 従来の移動に任せている間: 体はリゼの位置へ追従するだけ
-    if (now < b.fallbackUntil) { b.followLegacy = true; return "legacy"; }
-    b.followLegacy = false;
+    const key = cellKey(goal);
+    if (body.goalKey !== key) {
+      stop(body);
+      body.goalKey = key;
+      body.retryAt = now;
+    }
 
-    // 3) 行き先へ歩かせる
-    const t = r.target;
-    if (t) {
-      const sp = sim.location;
-      const dh = d2(sp, t), dv = Math.abs(sp.y - t.y);
-      // 遠い行き先へは飛行のほうが速い (歩きは約 4.3 ブロック/秒)。埋まり・段差・葉の問題は目的地の近くで起きるので、近くだけ体で歩く
-      if (dh > BODY.FAR_LEGACY && !opts.walkFar) { if (b.navKey) { try { sim.stopMoving(); } catch {} b.navKey = ""; } b.followLegacy = true; return "legacy"; }
-      if (dh <= BODY.ARRIVE_H && dv <= BODY.ARRIVE_V) { if (b.navKey) { try { sim.stopMoving(); } catch {} b.navKey = ""; } }
-      else {
-        const key = `${Math.floor(t.x)},${Math.floor(t.y)},${Math.floor(t.z)}`;
-        if (key !== b.navKey || now - b.navAt > BODY.NAV_REISSUE_MS) {
-          let full = true;
-          try { const res = sim.navigateToLocation({ x: t.x, y: t.y, z: t.z }, opts.speed ?? 1); full = res ? res.isFullPath !== false : true; } catch (err) { full = false; log(bot, "body:navigate_failed", err); }
-          if (key !== b.navKey) { b.bestD = Infinity; b.bestAt = now; }
-          b.navKey = key; b.navAt = now; b.fullPath = full;
+    if (body.waypoint) {
+      const remaining = distance(pos, body.waypoint);
+      if (remaining <= 0.85) {
+        body.waypoint = null;
+      } else {
+        if (remaining < body.best - 0.2) {
+          body.best = remaining;
+          body.progressAt = now;
         }
-        // 近づけていなければ、従来の移動 (飛行・トンネル) に任せる
-        const dd = Math.hypot(dh, dv);
-        if (dd < b.bestD - 0.5) { b.bestD = dd; b.bestAt = now; }
-        if ((b.fullPath === false && now - b.navAt > 800) || now - b.bestAt > BODY.NO_PROGRESS_MS) {
-          b.fallbackUntil = now + BODY.FALLBACK_MS; b.bestD = Infinity; b.bestAt = now + BODY.FALLBACK_MS; b.navKey = "";
-          try { sim.stopMoving(); } catch {}
-          return "legacy";
-        }
+        if (now - body.progressAt < BODY.NO_PROGRESS_TICKS) return "moving";
+        sim.stopMoving();
+        body.waypoint = null;
+        body.retryAt = now + BODY.RETRY_TICKS;
+        return fail(bot, r, "no_progress", new Error(key), now);
       }
     }
+    if (now < body.retryAt) return "blocked";
+    if (sim.isOnGround === false && !sim.isInWater) return "airborne";
 
-    // 4) 見た目 (リゼのモデル) を体の位置へ重ねる
-    const sp = sim.location;
-    let yaw = 0; try { yaw = sim.getRotation().y; } catch {}
-    try { bot.teleport({ x: sp.x, y: sp.y, z: sp.z }, { rotation: { x: 0, y: yaw } }); } catch {}
-    b.sync = { x: sp.x, y: sp.y, z: sp.z };
-    return "body";
+    let lastError;
+    for (const dest of waypoints(pos, goal, opts.probe)) {
+      const stats = r.simMoveStats ??= { attempts: 0, fullPaths: 0, maxFullPathDistance: 0, errors: 0 };
+      stats.attempts++;
+      let res;
+      try { res = sim.navigateToLocation(dest, 1); }
+      catch (err) { stats.errors++; lastError = err; continue; }
+      if (res?.isFullPath !== true) continue;
+      stats.fullPaths++;
+      stats.maxFullPathDistance = Math.max(stats.maxFullPathDistance, distance(pos, dest));
+      body.waypoint = dest;
+      body.best = distance(pos, dest);
+      body.progressAt = now;
+      return "moving";
+    }
+    sim.stopMoving();
+    body.retryAt = now + BODY.RETRY_TICKS;
+    return fail(bot, r, "no_path", lastError || new Error(key), now);
   }
 
-  // 従来の移動でリゼが動いた後に呼ぶ: 体をリゼの位置へ移す
-  function followBot(bot, r) {
-    const b = r.body; if (!b || !valid(b.sim)) return;
-    const lz = bot.location;
-    if (d3(lz, b.sim.location) > 0.3) { try { b.sim.teleport({ x: lz.x, y: lz.y, z: lz.z }, { dimension: bot.dimension }); } catch {} }
-    b.sync = { ...lz };
+  function tick(bot, r, opts) {
+    const now = opts.now;
+    if (!available) return fail(bot, r, "api_unavailable", new Error("Beta APIs required"), now);
+    let body = ensureBody(bot, r, now);
+    if (!body) return "blocked";
+    try { moveLoot(bot, body.sim, opts.container); } catch (err) { hooks.noteFail(bot, "simmove:loot", err); }
+
+    // 呼び寄せ・救出・次元移動の後は新しい場所で体を作り直す。
+    if (distance(bot.location, body.sync) > 0.6) {
+      release(r);
+      body = ensureBody(bot, r, now);
+      if (!body) return "blocked";
+    }
+    const sim = body.sim;
+    if (now - body.effectsAt >= BODY.EFFECT_REFRESH_TICKS) {
+      effects(sim);
+      body.effectsAt = now;
+    }
+
+    const pos = sim.location;
+    if (distance(bot.location, pos) > 0.015) {
+      bot.teleport(pos);
+      const yaw = sim.getRotation().y;
+      if (Number.isFinite(yaw)) { r.moveYaw = yaw; r.moveAt = Date.now(); }
+    }
+    body.sync = { ...bot.location };
+    opts.doors(bot, r, pos, body.goalKey === cellKey(r.target) ? body.waypoint || r.target : r.target);
+    const status = navigate(bot, r, body, r.target, opts, now);
+    if (status !== "blocked") r.simMove = { status };
+    return status;
   }
 
-  const isBody = (e) => { try { return !!e && typeof e.hasTag === "function" && e.hasTag(BODY.TAG); } catch { return false; } };
+  function followExcavation(bot, r, reason) {
+    const body = r.body;
+    if (!body || !valid(body.sim) || body.sim.dimension.id !== bot.dimension.id) return;
+    stop(body);
+    const pos = bot.location;
+    if (distance(pos, body.sim.location) > 0.05) {
+      body.sim.teleport(pos, { dimension: bot.dimension });
+      const stats = r.bodyDigTp ??= { total: 0, byReason: {} };
+      stats.total++;
+      stats.byReason[reason] = (stats.byReason[reason] || 0) + 1;
+    }
+    body.sync = { ...pos };
+  }
 
-  return { available, tick, followBot, release, isBody };
+  function measureRange(body, dx, dz) {
+    const sim = body?.sim;
+    if (!valid(sim) || body.goalKey || sim.isOnGround === false) {
+      return { error: "An idle, grounded body is required" };
+    }
+    const origin = sim.location;
+    const samples = [];
+    for (let blocks = 1; blocks <= 48; blocks++) {
+      const goal = { x: origin.x + dx * blocks, y: origin.y, z: origin.z + dz * blocks };
+      try {
+        const full = sim.navigateToLocation(goal, 1)?.isFullPath === true;
+        samples.push({ blocks, full });
+      } catch (err) {
+        samples.push({ blocks, full: false, error: String(err) });
+      } finally {
+        sim.stopMoving();
+      }
+    }
+    return { maxFullPathDistance: samples.reduce((max, sample) => sample.full ? sample.blocks : max, 0), samples };
+  }
+
+  function isBody(entity) {
+    try { return entity?.hasTag(BODY.TAG) === true; }
+    catch { return false; }
+  }
+
+  return {
+    available, tick, followExcavation, cleanup, isBody, release, measureRange,
+  };
 }

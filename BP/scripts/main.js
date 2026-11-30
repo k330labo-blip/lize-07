@@ -4,10 +4,10 @@
 // 永続化: エンティティDP（持ち主/モード/拠点/好感度/累計/注文/ミッション）とワールドDP（死亡地点/回収時の所持品）
 import { world, system, ItemStack, EquipmentSlot } from "@minecraft/server";
 import * as mcServer from "@minecraft/server";
-const mcGametest = null; // v0.4.71 統合: ベータAPI (server-gametest) は使わない構成。体 (body_sim) は null で無効化され従来移動になる。有効化するには import と manifest 依存の追加が必要 (引き継ぎ資料参照)
-import { createBodyManager } from "./body_sim.js"; // v0.4.58: カスタムコマンド系の列挙型は存在しない環境で import 自体が落ちないよう名前空間経由で参照する
+import * as mcGametest from "@minecraft/server-gametest";
+import { BODY, createBodyManager } from "./body_sim.js";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
-import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFood, isJunk, isWeaponish, RANGED_IDS, BOSS_IDS, ACT_LINE_CATEGORY, ACT_LABEL, FLY_ENABLE, WALK_DEFAULT, DELIVER_RANGE, LT_DELIVER_FAIL_LIMIT, LT_DELIVER_TIMEOUT_MS, BUILD_NO_PROGRESS_TIMEOUT_MS, VERSION, LIZE_DEBUG, GOAP_ADOPT_S1B, BODY_SIM_ENABLE, ACTUATOR_MODE } from "./config.js";
+import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFood, isJunk, isWeaponish, RANGED_IDS, BOSS_IDS, ACT_LINE_CATEGORY, ACT_LABEL, FLY_ENABLE, WALK_DEFAULT, DELIVER_RANGE, LT_DELIVER_FAIL_LIMIT, LT_DELIVER_TIMEOUT_MS, BUILD_NO_PROGRESS_TIMEOUT_MS, VERSION, LIZE_DEBUG, GOAP_ADOPT_S1B, ACTUATOR_MODE } from "./config.js";
 import { decide, decideGaze } from "./brain.js";
 import { ALL_LINES, CHAT_ALL, CHAT_LORE, LORE_DEEP_MIN_BOND, FOLLOWUPS, RULE_COUNT } from "./brain/all.js";
 import { OF_FOODS, OF_CONTAINERS } from "./brain/compat_orbital.js";
@@ -1836,6 +1836,37 @@ function setDoor(dim, cell, open) {
     b.setPermutation(b.permutation.withState("open_bit", open));
   } catch {}
 }
+function updateSimDoors(bot, r, pos, goal) {
+  const dim = bot.dimension;
+  const opened = r.simDoors ??= new Map();
+  for (const [key, door] of opened) {
+    if (door.dim.id === dim.id && Math.hypot(pos.x - door.cell.x - 0.5, pos.z - door.cell.z - 0.5) < 2.4 && Math.abs(pos.y - door.cell.y) < 3) continue;
+    try {
+      const block = door.dim.getBlock(door.cell);
+      if (block?.typeId === door.typeId) setDoor(door.dim, door.cell, false);
+    } catch {}
+    opened.delete(key);
+  }
+  if (!goal) return;
+  const dx = goal.x - pos.x, dz = goal.z - pos.z;
+  const length = Math.hypot(dx, dz);
+  if (length <= 0.95) return;
+  // 進行方向の手前だけを調べ、木製のドア・ゲートを通過できるようにする。
+  for (const step of [0.75, 1.5]) {
+    if (step > length) break;
+    const x = Math.floor(pos.x + dx * step / length);
+    const z = Math.floor(pos.z + dz * step / length);
+    for (const y of [Math.floor(pos.y), Math.floor(pos.y) + 1]) {
+      try {
+        const cell = { x, y, z };
+        const block = dim.getBlock(cell);
+        if (!block || !classifyTypeId(block.typeId).doorOpenable || block.permutation.getState("open_bit") !== false) continue;
+        block.setPermutation(block.permutation.withState("open_bit", true));
+        opened.set(dim.id + ":" + [x, y, z].join(","), { dim, cell, typeId: block.typeId });
+      } catch {}
+    }
+  }
+}
 function applyDoors(bot, res, r) {
   for (const d of res.openDoors || []) setDoor(bot.dimension, d, true);
   for (const d of res.closeDoors || []) setDoor(bot.dimension, d, false);
@@ -1850,6 +1881,10 @@ function applyDoors(bot, res, r) {
 function moveStepTeleport(bot, r, dest, yaw, kind) {
   try { bot.teleport(dest); } catch { return false; }
   if (typeof yaw === "number") { r.moveYaw = yaw; r.moveAt = Date.now(); }
+  if (r.excavationMove || r.tunnelExiting) {
+    noteTunnelTp(r, r.excavationMove || "tunnel_return");
+    return true;
+  }
   if (!r.moveStepTp) r.moveStepTp = { total: 0, byKind: {}, lastAt: 0 };
   r.moveStepTp.total += 1;
   r.moveStepTp.byKind[kind] = (r.moveStepTp.byKind[kind] || 0) + 1;
@@ -1903,7 +1938,7 @@ function rescueTeleport(entity, r, dest, reason, opts = {}) {
 // に置くため、例外時は数えない (段1a の「発行成功」と定義を揃える)。
 // tunnelTp は shadow カウンタ (記録のみ・判定に使わない)。未知ラベルは発行を止めず
 // tunnelTpBad へ記録する (ラベル付けの段で挙動を変えない。段1b の fail-closed とは違う)。
-const TUNNEL_TP_REASONS = new Set(["tunnel_return", "tunnel_advance", "branch_advance"]);
+const TUNNEL_TP_REASONS = new Set(["tunnel_return", "tunnel_advance", "branch_advance", "pit_return", "surface_exit"]);
 function noteTunnelTp(r, reason) {
   try {
     if (!r) return;
@@ -2149,7 +2184,38 @@ function clearPathAhead(bot, r, blocked) {
 }
 // v0.4.70: 体 (模擬プレイヤー) の管理
 const bodies = createBodyManager(mcGametest, mcServer, { noteFail: (bot, where, err) => noteFail(bot, where, err) });
-if (BODY_SIM_ENABLE && !bodies.available) console.warn("[LIZE] simulated player body unavailable (Beta APIs off?) - using legacy movement");
+if (!bodies.available) console.warn("[LIZE] SIMMOVE unavailable. Surface movement stopped. Enable Beta APIs.");
+system.run(() => bodies.cleanup());
+system.runInterval(() => bodies.cleanup(), 100);
+
+system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => {
+  if (id === "lize:simmove_range") {
+    const direction = new Map([["+x", [1, 0]], ["-x", [-1, 0]], ["+z", [0, 1]], ["-z", [0, -1]]]).get(message.trim());
+    const active = [...bots.values()].filter((r) => r.body);
+    let result = { error: "Specify +x, -x, +z or -z with exactly one live body" };
+    if (direction && active.length === 1) {
+      try { result = bodies.measureRange(active[0].body, ...direction); }
+      catch (err) { result = { error: String(err) }; }
+    }
+    console.warn("[LIZE SIMMOVE RANGE] " + JSON.stringify({ direction: message, segmentLength: BODY.SEGMENT_LENGTH, ...result }));
+    return;
+  }
+  if (id !== "lize:simmove_stats") return;
+  const results = [];
+  for (const [botId, r] of bots) {
+    results.push({
+      botId,
+      move: r.simMove ?? null,
+      navigation: r.simMoveStats ?? null,
+      bodyTeleportSurface: 0,
+      bodyTeleportExcavation: r.bodyDigTp ?? { total: 0, byReason: {} },
+      legacyMoveTeleport: r.moveStepTp?.total ?? 0,
+      modelTeleportExcavation: r.tunnelTp ?? null,
+      modelTeleportRescue: r.rescueTp ?? null,
+    });
+  }
+  console.warn("[LIZE SIMMOVE] " + JSON.stringify({ nonce: message, tick: system.currentTick, available: bodies.available, segmentLength: BODY.SEGMENT_LENGTH, results }));
+});
 // ---------- メインループ ----------
 system.runInterval(() => {
   tick++;
@@ -2157,11 +2223,6 @@ system.runInterval(() => {
   for (const [id, r] of bots) {
     let bot = null; try { bot = world.getEntity(id); } catch {}
     if (!bot) { try { if (r.wmem && r.wmem.dirty) r.wmem.save(); } catch {} try { bodies.release(r); } catch {} bots.delete(id); continue; } // v0.4.56 (外部レビュー指摘5): 消去前に未保存の世界記憶を書く
-    // v0.4.70: 体 (模擬プレイヤー) で歩ける間は体に任せる。任せられない間 (水・崖越え・地下など) は従来の移動の後、体を追従させる
-    let bodyMode = "legacy";
-    if (BODY_SIM_ENABLE && bodies.available) { try { bodyMode = bodies.tick(bot, r, { container: invOf(bot) }); } catch (err) { noteFail(bot, "body:tick", err); } }
-    if (bodyMode === "body") { r.flyMode = "body"; r.stuckSec = 0; continue; }
-    try { selfRescue(bot, r); } catch {} // v0.4.68: 埋まっていたら脱出 (窒息防止)。移動ループ (2tick) ごとに見る
     // 作り込み POLISH-SND-SWIM-01 (cycle0731): 入水/出水の遷移でのみ水音を鳴らす (sfxSplash 実配線、表示層のみ・実機確認待ち)
     try { const inW = !!bot.isInWater; if (r._wasInWater !== undefined && inW !== r._wasInWater) { try { sfxSplash(bot.dimension, bot.location); } catch {} } r._wasInWater = inW; } catch {}
     // 作り込み POLISH-SND-STEP-01 (v0.4.89): 移動中の足音を足元素材で鳴らす (sfxStep 実配線、350ms間引き、表示層のみ)
@@ -2173,7 +2234,38 @@ system.runInterval(() => {
     try { const insideRes = bot.isInWater ? "water" : ((r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFreezing) ? "powder_snow" : null); if (!r.residueState) r.residueState = createResidueState(); const rtRes = residueTick(r.residueState, insideRes, Date.now()); r.residueState = rtRes.state; if (rtRes.emit) { r.lastResidue = { medium: rtRes.medium, particle: rtRes.particleId, at: Date.now() }; if (rtRes.particleId) { try { emitResidueParticle(bot.dimension, bot.location, rtRes.medium); } catch {} } } } catch {}
     try { if (!r.breathColdState) r.breathColdState = { lastFiredAtMs: null, nextDueAtMs: null, coldSinceMs: null, fireCount: 0, wasEligible: false }; const bx = r.lastCtx?.x; const firedB = noteBreathCold(r.breathColdState, { cold: bx?.biome === "snow", inPowderSnow: bx?.selfFreezing === true, inWater: !!bot.isInWater, dimension: (() => { try { return bot.dimension.id; } catch { return null; } })(), danger: !!((r.lastCtx?.danger?.safetyCount ?? 0) > 0), falling: r.selfFalling === true, nowMs: Date.now() }); if (firedB) r.lastBreathCold = { at: Date.now(), count: r.breathColdState.fireCount }; } catch {} // POLISH-FX-BREATHCOLD-01 (cycle1343): 寒冷地で約4秒周期に発火を記録のみ (粒子ID未照合のため spawnParticle は呼ばない、ENVRESIDUE と同方式・実機確認待ち)
     try { const fallingNow = !!(r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFalling); if (fallingNow) { if (typeof r.selfFallPeakY === "number") r._landPeakY = r.selfFallPeakY; } else if (r._landFalling) { const peak = (typeof r._landPeakY === "number") ? r._landPeakY : bot.location.y; if (peak - bot.location.y >= 2) { const below2 = bot.dimension.getBlock({ x: Math.floor(bot.location.x), y: Math.floor(bot.location.y - 0.5), z: Math.floor(bot.location.z) }); if (below2 && solidOfTypeId(below2.typeId)) { try { sfxLand(bot.dimension, bot.location, below2.typeId); } catch {} } } r._landPeakY = null; } r._landFalling = fallingNow; } catch {}
-    if (!r.target) { try { noteMove(bot, r, "idle"); } catch {} if (r.body) bodies.followBot(bot, r); continue; }
+    const excavation = r.excavationMove || (r.tunnelExiting ? "tunnel_return" : null);
+    if (!excavation) {
+      const previous = r.simMove?.status;
+      let status = "blocked";
+      try {
+        status = bodies.tick(bot, r, {
+          now: system.currentTick,
+          probe: probeFor(bot.dimension),
+          doors: updateSimDoors,
+          container: invOf(bot),
+        });
+      } catch (err) {
+        if (r.simMove?.reason !== "api_error") noteFail(bot, "simmove:api_error", err);
+        bodies.release(r);
+        r.simSpawnRetryAt = system.currentTick + 100;
+        r.simMove = { status: "blocked", reason: "api_error" };
+      }
+      r.flyMode = "ground";
+      r.navMode = "sim";
+      r.navPartial = status === "blocked";
+      r.stuckSec = r.navPartial ? (r.stuckSec || 0) + 0.1 : 0;
+      r.lastPos = { ...bot.location };
+      if (status === "arrived" && previous !== "arrived") recordMoveExp(r, { ok: true }, "sim");
+      if (status === "blocked" && previous !== "blocked") recordMoveExp(r, { ok: false, reason: r.simMove?.reason || "NO_PATH" }, "sim");
+      noteMove(bot, r, status === "arrived" || status === "idle" ? "idle" : "sim");
+      continue;
+    }
+
+    updateSimDoors(bot, r, bot.location, null);
+    try { bodies.followExcavation(bot, r, excavation); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); }
+    try { selfRescue(bot, r); } catch {}
+    if (!r.target) { noteMove(bot, r, "idle"); continue; }
     const pos0 = bot.location;
     // --- 飛行を先に試す ---
     let fres = null;
@@ -2187,8 +2279,8 @@ system.runInterval(() => {
       r.lastPos = { ...pos0 };
       r.flyMode = "fly";
       movementWatchdog(bot, r, pos0);
+      try { bodies.followExcavation(bot, r, excavation); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); }
       try { noteMove(bot, r, "fly"); } catch {}
-      if (r.body) bodies.followBot(bot, r); // v0.4.70
       continue;
     }
     if (r.flyMode === "fly") { try { navClearGoal(navOf(bot, r)); } catch {} } // fly→ground 切替時は nav の古い目標を捨てる
@@ -2211,8 +2303,8 @@ system.runInterval(() => {
     if (res) applyDoors(bot, res, r);
     try { clearPathAhead(bot, r, r.stuckSec >= 1); } catch {} // v0.4.68: 地上移動でも塞がれていたら掘って進む
     movementWatchdog(bot, r, pos0);
+    try { bodies.followExcavation(bot, r, excavation); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); }
     try { noteMove(bot, r, r.navMode === "path" ? "nav" : "direct"); } catch {}
-    if (r.body) bodies.followBot(bot, r); // v0.4.70
   }
 }, 2);
 
@@ -2541,6 +2633,7 @@ function tickSustainReturn(bot, owner, r, ctx) {
       return false; // 到達した tick は幾何へ渡す
     }
     if (now - ret.startedAt > 120000) { r.sustainReturn = null; r.target = null; suspendSustainState(bot, r); return true; } // 無到達で粘らない
+    r.excavationMove = "pit_return";
     r.target = { x: ret.cell.x + 0.5, y: ret.cell.y, z: ret.cell.z + 0.5 };
     return true;
   } catch { return true; } // 例外時も掘削へ落とさない (安全側)
@@ -3275,13 +3368,17 @@ function exitTunnelIfNeeded(bot, r) {
         } catch {}
         break;
       }
-      step = g.dest; r.tunnelExitHold = null; try { bot.teleport(step); noteTunnelTp(r, "tunnel_return"); } catch {}
+      step = g.dest; r.tunnelExitHold = null; try { bot.teleport(step); noteTunnelTp(r, "tunnel_return"); try { bodies.followExcavation(bot, r, "tunnel_return"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {}
     }
     if (!r.tunnelPath.length) r.tunnelExiting = false;
-    if (step) r.target = { ...step };
+    if (step) {
+      r.excavationMove = "tunnel_return";
+      r.target = { ...step };
+    }
   } catch {}
 }
 function tickTunnel(bot, owner, r, ctx, goal) {
+  r.excavationMove = "tunnel_advance";
   const dim = bot.dimension, pos = bot.location;
   const key = `${goal.x},${goal.y},${goal.z}`;
   if (!r.tunnel || r.tunnel.key !== key) r.tunnel = { key, lastStepAt: Date.now(), steps: 0 };
@@ -3354,7 +3451,7 @@ function tickTunnel(bot, owner, r, ctx, goal) {
   if (!tg.dest) { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // hold: steps を進めず現在位置に留まる
   if (!r.tunnelPath) r.tunnelPath = [];
   r.tunnelPath.push({ x: pos.x, y: pos.y, z: pos.z }); if (r.tunnelPath.length > 400) r.tunnelPath.shift(); // 帰り道
-  try { bot.teleport(tg.dest); noteTunnelTp(r, "tunnel_advance"); } catch {}
+  try { bot.teleport(tg.dest); noteTunnelTp(r, "tunnel_advance"); try { bodies.followExcavation(bot, r, "tunnel_advance"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {}
   r.target = tg.dest; r.tunnel.steps++; r.tunnel.lastStepAt = Date.now(); r.mTargetSince = Date.now();
 }
 // PICKUP-MISSION-BAN-CELL-01 (cyc2455): ドロップ選出は走査順でなく最寄り＋見切り中実体を除外する
@@ -3895,6 +3992,7 @@ function tickBranchMine(bot, owner, r, ctx) {
   const targetY = Number.isFinite(leg.depth) ? leg.depth + ((r.mineDepthShift && r.mineDepthShift.key === `${leg.item || ""}`) ? r.mineDepthShift.dy : 0) : leg.depth; // MINE-RELOCATE-01 (v0.5.316): 場所替えで深さも少しずらす
   // LIQUID-STAND-ESCAPE-01: 液体の上/中から潜り始めない。乾いた立ち位置へ移ってから起点を作る
   try { if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = findDryStand(dim, pos, 10); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {} { const ng = (typeof mineLegNoGain === "function") ? mineLegNoGain(bot, r, leg) : false; if (ng === "relocate") { try { relocateMineLeg(bot, owner, r, leg); } catch {} return; } if (ng === true) { try { say(owner, bot, `${({ "group:cobble": "丸石", "group:logs": "原木", "group:planks": "板材" })[leg.item] || nameOfItem(leg.item) || "目当ての鉱石"}を探して45分、場所も変えながら掘り続けましたが、見つかりませんでした。作業を中止します`, true); } catch {} r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; try { if (r.longtask) abortLongTask(bot, null, r); else cancelMission(bot, owner, r, true); } catch {} return; } } if (r.mineRelocTo) { const rl = r.mineRelocTo; if (Math.hypot(pos.x - rl.x, pos.z - rl.z) > 1.5 && Math.abs(pos.y - rl.y) < 6 && Date.now() - (r.mineRelocAt || (r.mineRelocAt = Date.now())) < 20000) { r.target = rl; return; } r.mineRelocTo = null; r.mineRelocAt = 0; } // KEEP-AT-IT-01 (v0.5.308): 掘り直しの場所へ移ってから再開 (20秒で着かなければその場で再開)
+  r.excavationMove = "branch_advance";
   const digAt = (x, y, z) => {
     let b = null; try { b = dim.getBlock({ x, y, z }); } catch {}
     // INSPECT P0 (v0.4.19): 未読セル (!b / 読み取り例外) は空洞ではない。"unknown" として区別し、降下・前進・掘削の根拠にしない
@@ -4065,7 +4163,7 @@ function tickBranchMine(bot, owner, r, ctx) {
       if (!tg.dest) { holdGateHeld(step); return; } // hold: k を進めない。SPIRAL-GATEHOLD-NOEXIT (cycle1421): 累計30秒で leg を畳む
       if (!r.tunnelPath) r.tunnelPath = [];
       r.tunnelPath.push({ x: pos.x, y: pos.y, z: pos.z }); if (r.tunnelPath.length > 400) r.tunnelPath.shift();
-      try { bot.teleport(tg.dest); noteTunnelTp(r, "branch_advance"); } catch {}
+      try { bot.teleport(tg.dest); noteTunnelTp(r, "branch_advance"); try { bodies.followExcavation(bot, r, "branch_advance"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {}
       r.target = tg.dest; st.k++;
       return;
     }
@@ -4860,7 +4958,7 @@ function applyDirective(bot, owner, r, ctx, scan, d) {
       else if (t && t.type === "search") { if (t.wp) { tgt = { x: t.wp.x, y: bot.location.y, z: t.wp.z }; } else { const c = t.center || bot.location; const ang = ((r.mission?.obsCount || 0) % 8) * (Math.PI / 4); const rad = Math.min(t.radius || 8, 24); tgt = { x: c.x + Math.cos(ang) * rad, y: c.y, z: c.z + Math.sin(ang) * rad }; } } // v0.4.64: 巡回点 wp があればそこへ直行する (旧来の毎秒45°回転は円運動の原因だったため wp 無しの後方互換としてのみ残す)
       else if (t && typeof t === "object" && typeof t.x === "number") tgt = { x: t.x, y: t.y, z: t.z };
       else tgt = behindOf(owner, 2);
-      if (t && t.type === "search") { try { const sx = surfaceExitTarget(bot, owner, r); if (sx) tgt = sx; } catch {} } r.target = tgt; r.moveAct = "follow"; // S304-014 (v0.5.306): 地下 (縦坑の底・洞窟) で地表の素材を探す時は、まず地上へ出る
+      if (t && t.type === "search") { try { const sx = surfaceExitTarget(bot, owner, r); if (sx) { tgt = sx; r.excavationMove = "surface_exit"; } } catch {} } r.target = tgt; r.moveAct = "follow"; // S304-014 (v0.5.306): 地下 (縦坑の底・洞窟) で地表の素材を探す時は、まず地上へ出る
       break;
     }
     case "work": {
@@ -6044,6 +6142,7 @@ system.runInterval(() => {
     const bot = findBotEntity(p.id); if (!bot) continue;
     if ((tick + idx++ * 3) % 2 !== 0) continue;
     const r = rt(bot);
+    r.excavationMove = null;
     const { ctx, scan } = buildContext(bot, p);
     r.lastCtx = ctx;
     // TAKEBAN-RELEASE-MISSIONGATED-01 (cyc2391 A13 確定, cyc2406 統合): 早期解除は従来 tickMission の active ゲート内にしか無く、ミッション外で付いた ban は在庫が空いても最大60秒残った。本体ループの常時経路 (buildContext 直後・在庫は同一 ctx) へ移設し、ミッション有無に無関係に評価する。条件 (inv 読めて満杯でない) は従来どおり。
@@ -6090,7 +6189,7 @@ system.runInterval(() => {
       const interrupt = move && (move.p || 0) >= 900 && LIFE_CRITICAL_ACTS.has(move.act) && !suppressed;
       if (!interrupt && !liqEsc) consumed = tickMission(bot, p, ctx, scan);
     }
-    if (liqEsc && r.liquidEscape?.dest) { r.target = { ...r.liquidEscape.dest }; consumed = true; } // LIQUID-STAND-ESCAPE-01: 退避中は退避先へ固定
+    if (liqEsc && r.liquidEscape?.dest) { r.excavationMove = null; r.target = { ...r.liquidEscape.dest }; consumed = true; } // LIQUID-STAND-ESCAPE-01: 退避中は退避先へ固定
     if (!consumed && r.buildPlan && r.buildPlan.stage === "build") consumed = tickBuild(bot, p, r, ctx);
     try { if (typeof tickAffect === "function") tickAffect(bot, p, r, ctx, scan); } catch {} /* AFFECT-01: 内部状態の更新と感情由来の発話 (行動は変えない) */ if (!consumed && !liqEsc && !(move && (move.p || 0) >= 500) && typeof tickInitiative === "function") { try { if (tickInitiative(bot, p, r, ctx, scan, mode)) consumed = true; } catch {} } if (!consumed) { /* INITIATIVE-01 (v0.5.314): 指示が無い間の自発行動 */
       const effRaw = move || { act: mode === "stay" ? "stay_anchor" : "follow", id: "default" };
@@ -6197,8 +6296,10 @@ system.runInterval(() => {
       setTag(bot, r, statusTagOf(bot, r, null));
     }
     exitTunnelIfNeeded(bot, r);
-    syncFlyGoal(bot, r);
-    syncNavGoal(bot, r);
+    if (r.excavationMove || r.tunnelExiting) {
+      syncNavGoal(bot, r);
+      syncFlyGoal(bot, r);
+    }
     applyGaze(bot, p, ctx, scan);
     try { r.gazeArgs = { owner: p, ctx, scan, at: Date.now() }; } catch {} // 0-E1: 視線レイヤー (2tick) が再適用するための最新引数の保持 (走査は増やさない)
     if (ctx.x?.firstToday && ctx.danger.safetyCount === 0) { if (sayFromCategory(p, bot, world.getTimeOfDay() < 12000 ? "greet_morning" : "greet_night")) r.greetedDay = world.getDay(); }
