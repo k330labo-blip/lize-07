@@ -2234,7 +2234,7 @@ system.runInterval(() => {
     try { const insideRes = bot.isInWater ? "water" : ((r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFreezing) ? "powder_snow" : null); if (!r.residueState) r.residueState = createResidueState(); const rtRes = residueTick(r.residueState, insideRes, Date.now()); r.residueState = rtRes.state; if (rtRes.emit) { r.lastResidue = { medium: rtRes.medium, particle: rtRes.particleId, at: Date.now() }; if (rtRes.particleId) { try { emitResidueParticle(bot.dimension, bot.location, rtRes.medium); } catch {} } } } catch {}
     try { if (!r.breathColdState) r.breathColdState = { lastFiredAtMs: null, nextDueAtMs: null, coldSinceMs: null, fireCount: 0, wasEligible: false }; const bx = r.lastCtx?.x; const firedB = noteBreathCold(r.breathColdState, { cold: bx?.biome === "snow", inPowderSnow: bx?.selfFreezing === true, inWater: !!bot.isInWater, dimension: (() => { try { return bot.dimension.id; } catch { return null; } })(), danger: !!((r.lastCtx?.danger?.safetyCount ?? 0) > 0), falling: r.selfFalling === true, nowMs: Date.now() }); if (firedB) r.lastBreathCold = { at: Date.now(), count: r.breathColdState.fireCount }; } catch {} // POLISH-FX-BREATHCOLD-01 (cycle1343): 寒冷地で約4秒周期に発火を記録のみ (粒子ID未照合のため spawnParticle は呼ばない、ENVRESIDUE と同方式・実機確認待ち)
     try { const fallingNow = !!(r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFalling); if (fallingNow) { if (typeof r.selfFallPeakY === "number") r._landPeakY = r.selfFallPeakY; } else if (r._landFalling) { const peak = (typeof r._landPeakY === "number") ? r._landPeakY : bot.location.y; if (peak - bot.location.y >= 2) { const below2 = bot.dimension.getBlock({ x: Math.floor(bot.location.x), y: Math.floor(bot.location.y - 0.5), z: Math.floor(bot.location.z) }); if (below2 && solidOfTypeId(below2.typeId)) { try { sfxLand(bot.dimension, bot.location, below2.typeId); } catch {} } } r._landPeakY = null; } r._landFalling = fallingNow; } catch {}
-    const excavation = r.excavationMove || (r.tunnelExiting ? "tunnel_return" : null); if (r.bodyBreak) { try { bodies.superviseBreak(bot, r, { now: system.currentTick, container: invOf(bot), typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null }); } catch {} } /* v0.5.322: 破壊の完了・時間切れ・置き去りを移動の経路に依らず毎回判定 */ if (r.excWalk && typeof tickExcWalk === "function") { let consumedW = false; try { consumedW = tickExcWalk(bot, r); } catch {} if (consumedW) continue; }
+    const excavation = r.excavationMove || (r.tunnelExiting ? "tunnel_return" : null); if (r.bodyBreak) { try { bodies.superviseBreak(bot, r, { now: system.currentTick, container: invOf(bot), typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, wanted: (l) => (typeof bodyBreakWanted === "function") && bodyBreakWanted(r, l) }); } catch {} } /* v0.5.322: 破壊の完了・時間切れ・置き去りを移動の経路に依らず毎回判定 */ if (r.excWalk && typeof tickExcWalk === "function") { let consumedW = false; try { consumedW = tickExcWalk(bot, r); } catch {} if (consumedW) continue; }
     if (!excavation || (typeof excavationByBody === "function" && excavationByBody(r))) { // B1 (v0.5.320 後半): 掘削・坑道中の移動も身体が歩く
       const previous = r.simMove?.status;
       let status = "blocked";
@@ -2861,7 +2861,7 @@ function tickEndgoalShadow(bot, r, ctxOrNull) {
     persistEndgoal(bot, r);
   } catch {}
 }
-function countInv(e) { const out = Object.create(null); const cont = invOf(e); if (cont) for (let i = 0; i < cont.size; i++) { const it = cont.getItem(i); if (it) out[it.typeId] = (out[it.typeId] || 0) + it.amount; } return out; }
+function countInv(e) { const out = Object.create(null); const cont = invOf(e); if (cont) for (let i = 0; i < cont.size; i++) { const it = cont.getItem(i); if (it) out[it.typeId] = (out[it.typeId] || 0) + it.amount; } try { const ln = (typeof bodies !== "undefined" && bodies.lentOf) ? bodies.lentOf(e) : null; if (ln) out[ln.typeId] = (out[ln.typeId] || 0) + ln.amount; } catch {} return out; } // v0.5.324 §1: 身体へ貸し出し中の道具も数える
 function invDurabilityOf(e) { const cont = invOf(e); return cont ? collectInvDurability(cont) : {}; } // cycle2311: planBootstrap の invDurability 入力の供給者
 function hasItem(bot, typeId) { return (countInv(bot)[typeId] || 0) > 0; }
 function returnPoint(bot, owner, m) {
@@ -8317,7 +8317,7 @@ function excavationMoveTo(bot, r, dest, reason) {
 }
 function tickExcWalk(bot, r) {
   const w = r.excWalk; if (!w) return false;
-  try { bodies.superviseBreak(bot, r, { now: system.currentTick, container: invOf(bot), typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null }); } catch {} // v0.5.322: 歩行中も破壊の後始末を判定
+  try { bodies.superviseBreak(bot, r, { now: system.currentTick, container: invOf(bot), typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, wanted: (l) => (typeof bodyBreakWanted === "function") && bodyBreakWanted(r, l) }); } catch {} // v0.5.322: 歩行中も破壊の後始末を判定
   const res = bodies.walkTo(bot, r, w.dest, { now: system.currentTick });
   try { bodies.drainLoot(bot, r, invOf(bot)); } catch {}
   if (res.status === "walking") return true;
@@ -8529,4 +8529,13 @@ function tickAdvisorAction(bot, owner, r, ctx, scan) {
     return next(/hopper$/.test(st.dev.typeId) ? diagnoseHopper(slots) : diagnoseFurnace(st.dev.typeId, slots));
   }
   return next(null);
+}
+// v0.5.324 §1: 作業がまだこのセルの破壊を待っているか (置き去り判定の正)。
+//   掘削作業 (r.work) が同じセル、または経路の掘削が直近 (2秒以内) に同じセルで「身体が壊している」で待った。
+function bodyBreakWanted(r, l) {
+  if (!r || !l) return false;
+  const same = (a) => !!a && a.x === l.x && a.y === l.y && a.z === l.z;
+  if (r.work && same(r.work.loc)) return true;
+  const h = r.lastDigHold; if (h && h.why === "body_breaking" && same(h.loc) && Date.now() - (h.at || 0) <= 2000) return true;
+  return false;
 }

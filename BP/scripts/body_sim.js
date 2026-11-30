@@ -93,6 +93,7 @@ export function createBodyManager(gt, mc, hooks) {
     r.body = null;
     if (!body) return;
     owned.delete(body.simId);
+    if (body.custody) { try { LENT.delete(body.custody.botId); } catch {} } // v0.5.324: 道具は dispose がその場へ落とす (リゼが拾い直す)
     dispose(body.sim);
   }
 
@@ -324,6 +325,10 @@ export function createBodyManager(gt, mc, hooks) {
   // ---- B1: 身体の実動作 ----
   // 道具の貸し出し: リゼの持ち物の正はリゼ側。作業の間だけ道具の実物を身体の手 (スロット0) へ移し、終わったら戻す
   // (耐久は実物が減るので、壊れたら戻らない = 本当に壊れた)。複製はしない (移動のみ)。
+  // v0.5.324 §1: 貸し出し台帳 (bot.id → 身体の手にある道具)。countInv が読む。
+  //   旧形は貸し出しの間ツルハシがリゼの持ち物から消え、次の問い合わせで等級判定が「ツルハシ不足」になり作業を捨てていた。
+  const LENT = new Map();
+  function lentOf(bot) { try { return LENT.get(bot?.id) || null; } catch { return null; } }
   function simInv(sim) { try { return sim.getComponent("minecraft:inventory")?.container || null; } catch { return null; } }
   function lend(bot, body, container, slot) {
     if (slot == null || !container) return false;
@@ -333,12 +338,12 @@ export function createBodyManager(gt, mc, hooks) {
     if (cur) { const rest = container.addItem(cur); sc.setItem(0, rest || undefined); if (rest) return false; }
     sc.setItem(0, it); container.setItem(slot, undefined);
     try { body.sim.selectedSlotIndex = 0; } catch {}
-    body.custody = { slot, typeId: it.typeId };
+    body.custody = { slot, typeId: it.typeId, amount: it.amount || 1, botId: bot.id }; LENT.set(bot.id, { typeId: it.typeId, amount: it.amount || 1 }); // v0.5.324 §1: 貸し出し中もリゼの持ち物として数える
     return true;
   }
   function unlend(bot, body, container) {
     const c = body.custody; if (!c) return { broke: false };
-    body.custody = null;
+    body.custody = null; LENT.delete(bot.id);
     const sc = simInv(body.sim); const it = sc?.getItem(0);
     if (!it || it.typeId !== c.typeId) return { broke: true, typeId: c.typeId }; // 壊れた後にスロット0へ拾った物が入っても道具とは数えない (拾った物は moveLoot が移す)
     if (container) {
@@ -381,6 +386,7 @@ export function createBodyManager(gt, mc, hooks) {
     let cur = null; try { cur = (opts.typeIdAt || st.typeIdAt)?.(st.loc) ?? null; } catch {}
     if (cur !== null && cur !== st.orig) return finishBreak(bot, r, body, opts.container || st.container, "done", null, now);
     if (now - st.at > BODY.BREAK_TIMEOUT_TICKS) return finishBreak(bot, r, body, opts.container || st.container, "failed", "timeout", now);
+    let wanted = false; try { wanted = opts.wanted?.(st.loc) === true; } catch {} if (wanted) st.polledAt = now; // v0.5.324 §1: 置き去りは「問い合わせが無い」ではなく「作業がもうこのセルを求めていない」で判定
     if (now - st.polledAt > BODY.BREAK_ABANDON_TICKS) return finishBreak(bot, r, body, opts.container || st.container, "failed", "abandoned", now);
     return { status: "pending" };
   }
@@ -460,6 +466,6 @@ export function createBodyManager(gt, mc, hooks) {
   }
 
   return {
-    available, tick, followExcavation, cleanup, isBody, release, measureRange, breakAt, attackAt, walkTo, drainLoot, superviseBreak,
+    available, tick, followExcavation, cleanup, isBody, release, measureRange, breakAt, attackAt, walkTo, drainLoot, superviseBreak, lentOf,
   };
 }
