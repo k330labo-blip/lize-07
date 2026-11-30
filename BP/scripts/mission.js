@@ -166,7 +166,7 @@ export function createMission(order, sourcing = null) {
       area: area ?? null, // R08: 座標注文の座標を保持する (完了発話・永続化・復元で参照)
       name: o.name ?? null, // 0-C4 (cyc2020): 表示名も保持する
       gearSet: Array.isArray(o.gearSet) ? [...o.gearSet] : null, // 0-F2 (cyc2020): 防具一式の部位列も保持する
-      give: !!o.give, // O5-KURE-GIVE-01 (cyc2517): 受け渡し要求の印。納品を要求個数へ限定する (doDeliver が読む)
+      ...(o.dialogPolicy ? { dialogPolicy: o.dialogPolicy } : {}), give: !!o.give, // O5-KURE-GIVE-01 (cyc2517): 受け渡し要求の印。納品を要求個数へ限定する (doDeliver が読む)
       dual: o.dual ?? null, // Phase5 R02 U4 (cyc2594裁定): 言語由来 Goal の影同伴。保持のみで読み手なし (従来は生成時に脱落していた。tool/placement と同じ是正作法)
     },
     steps,

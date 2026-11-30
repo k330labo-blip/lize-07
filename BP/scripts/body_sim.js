@@ -165,8 +165,8 @@ export function createBodyManager(gt, mc, hooks) {
     const key = cellKey(goal);
     // v0.5.325 §5 (A3 の残件): 見切りは時間で解かない。見切った目標 (2.5 以内) を、見切った場所 (2 以内) から追い続ける間は保持する。
     //   旧形は 600 tick で解け、追従の再発行で同じ見切りを繰り返していた (2,200 tick で3回)。主人が動く・身体が動けば数え直す。
-    body.goalPos = { x: goal.x, y: goal.y, z: goal.z };
-    const gu = body.gaveUp; const held = !!gu && distance(goal, gu.goal) <= 2.5 && distance(pos, gu.pos) <= 2;
+    body.goalPos = { x: goal.x, y: goal.y, z: goal.z }; body.holdGiveUp = opts.holdGiveUp === true; // v0.5.326 §2: 保持は主人への追従だけ (作業の立ち位置は従来どおり 600 tick で解く。木の周りで一度見切ると隣の木まで塞いでいた)
+    const gu = body.holdGiveUp ? body.gaveUp : null; const held = !!gu && distance(goal, gu.goal) <= 2.5 && distance(pos, gu.pos) <= 2; if (!body.holdGiveUp) body.gaveUp = null;
     if (gu && !held) { body.gaveUp = null; traceSim(r, now, { ev: "give_up_released", goal: key, moved: round(pos) }); }
     if (body.goalKey !== key) {
       stop(body);
@@ -182,7 +182,7 @@ export function createBodyManager(gt, mc, hooks) {
       if (remaining <= 0.85) {
         body.waypoint = null; body.failStreak = 0; body.blockedSince = null;
         traceSim(r, now, { ev: "waypoint_reached", pos: round(pos), wet: !!sim.isInWater, straight: !!body.straight });
-        body.straight = false;
+        body.straight = false; body.swimTried = false;
       } else {
         if (remaining < body.best - 0.2) {
           body.best = remaining;
@@ -190,6 +190,12 @@ export function createBodyManager(gt, mc, hooks) {
         }
         // v0.5.325 §4 (A2/A4): 水の中では経路歩行が沈んだまま進まない。中継点へ向かっている間は泳ぎ上がる (jump は水中で浮上)
         if (sim.isInWater && typeof sim.jump === "function") { try { sim.jump(); } catch {} }
+        // v0.5.326 §5 (崖): 経路歩行は1段の段差で詰まることがある。止まって 10 tick、前のセルが1段の段差 (足元の高さが固体で、その上2つが空き) なら跳ぶ
+        if (now - body.progressAt >= 10 && sim.isOnGround !== false && typeof sim.jump === "function" && typeof opts.solid === "function") {
+          try { const w = body.waypoint, dx = w.x - pos.x, dz = w.z - pos.z, h = Math.hypot(dx, dz) || 1; const fx = Math.floor(pos.x + dx / h * 0.9), fz = Math.floor(pos.z + dz / h * 0.9), fy = Math.floor(pos.y);
+            if (opts.solid(fx, fy, fz) && !opts.solid(fx, fy + 1, fz) && !opts.solid(fx, fy + 2, fz) && !opts.solid(Math.floor(pos.x), fy + 2, Math.floor(pos.z))) { if (!body.straight && typeof sim.moveToLocation === "function") { try { sim.moveToLocation(w); } catch {} body.straight = true; } sim.jump(); const st = r.simMoveStats ??= { attempts: 0, fullPaths: 0, maxFullPathDistance: 0, errors: 0 }; st.stepJump = (st.stepJump || 0) + 1; if (!body.stepJumpNoted || now - body.stepJumpNoted > 40) { body.stepJumpNoted = now; traceSim(r, now, { ev: "step_jump", pos: round(pos), cell: { x: fx, y: fy, z: fz } }); } }
+          } catch {}
+        }
         if (now - body.progressAt < BODY.NO_PROGRESS_TICKS) return "moving";
         // v0.5.325 §4: 完全経路が返っているのに手前で止まった (水・崖の縁)。見切る前に1回だけ中継点へ直線で進み直す
         if (!body.straight && typeof sim.moveToLocation === "function") {
@@ -224,6 +230,12 @@ export function createBodyManager(gt, mc, hooks) {
       body.progressAt = now;
       return "moving";
     }
+    // v0.5.326 §5 (水): 水の中からは経路計算が成立しない (325 実測: 全候補 full=false)。中継点の候補へ泳いで直進する (浮上は waypoint 側で jump)
+    if (sim.isInWater && typeof sim.moveToLocation === "function" && !body.swimTried) {
+      const cands = [...waypoints(pos, goal, opts.probe)]; const dest = cands[0] || (distance(pos, goal) <= BODY.SEGMENT_LENGTH * 1.5 ? goal : null);
+      if (dest) { body.swimTried = true; body.waypoint = dest; body.straight = true; body.best = distance(pos, dest); body.progressAt = now; try { sim.stopMoving(); sim.moveToLocation(dest); } catch {} const st = r.simMoveStats ??= { attempts: 0, fullPaths: 0, maxFullPathDistance: 0, errors: 0 }; st.swim = (st.swim || 0) + 1; traceSim(r, now, { ev: "swim", pos: round(pos), dest: round(dest) }); return "moving"; }
+    }
+    body.swimTried = false;
     sim.stopMoving();
     return failWithBackoff(bot, r, body, "no_path", lastError || new Error(key), now);
   }
@@ -236,7 +248,7 @@ export function createBodyManager(gt, mc, hooks) {
     body.retryAt = now + Math.min(BODY.MAX_BACKOFF_TICKS, BODY.RETRY_TICKS * 2 ** (body.failStreak - 1));
     if (body.blockedSince == null) body.blockedSince = now;
     if (body.failStreak >= BODY.GIVEUP_FAILS) {
-      body.gaveUpUntil = now + BODY.GIVEUP_HOLD_TICKS; try { if (body.goalPos) body.gaveUp = { goal: { ...body.goalPos }, pos: { ...body.sim.location } }; } catch {}
+      body.gaveUpUntil = now + BODY.GIVEUP_HOLD_TICKS; try { if (body.goalPos && body.holdGiveUp) body.gaveUp = { goal: { ...body.goalPos }, pos: { ...body.sim.location } }; } catch {}
       stats.giveUps = (stats.giveUps || 0) + 1;
       traceSim(r, now, { ev: "give_up", reason, streak: body.failStreak, goal: body.goalKey });
       fail(bot, r, "unreachable", new Error(`${body.goalKey} after ${body.failStreak} x ${reason}`), now);

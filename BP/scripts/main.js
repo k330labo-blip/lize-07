@@ -2018,7 +2018,7 @@ function tunnelGateDest(bot, r, dest) {
     if (gate.action === "dig" && gate.cells) {
       let dug = true;
       for (const c of gate.cells) if (!breakForPath(bot, r, c, { via: "tunnel" })) { dug = false; break; }
-      if (!dug) { r.lastTunnelGate = { action: "hold", why: "dig_failed", at: Date.now() }; return { dest: null, action: "hold" }; }
+      if (!dug) { const lh = r.lastDigHold; if (lh && lh.why === "body_breaking" && Date.now() - (lh.at || 0) <= 2000 && gate.cells.some((c) => lh.loc && lh.loc.x === c.x && lh.loc.y === c.y && lh.loc.z === c.z)) { r.lastTunnelGate = { action: "digging", why: "body_breaking", at: Date.now() }; return { dest: null, action: "digging" }; } /* v0.5.326 §1: 身体が壊している最中は「壊せなかった」(hold) ではなく掘削中。旧形はこれを待機として数え、30 秒で leg を畳んでいた */ r.lastTunnelGate = { action: "hold", why: "dig_failed", at: Date.now() }; return { dest: null, action: "hold" }; }
       r.lastTunnelGate = { action: "go", why: "dug", at: Date.now() };
       return { dest: gate.dest, action: "go" };
     }
@@ -2243,7 +2243,7 @@ system.runInterval(() => {
           now: system.currentTick,
           probe: probeFor(bot.dimension),
           doors: updateSimDoors,
-          container: invOf(bot), solid: simSolidFor(bot.dimension), pitDig: simPitDig, typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, // A1 (v0.5.320): 穴からの階段掘り / v0.5.322: 破壊の監督用
+          container: invOf(bot), solid: simSolidFor(bot.dimension), pitDig: simPitDig, typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, holdGiveUp: !excavation && !r.work && !r.mission && !r.longtask && !r.mineLeg && !r.advisorRun && !r.returnLatch, // v0.5.326 §2: 見切りの保持は主人への追従の間だけ / A1 (v0.5.320): 穴からの階段掘り / v0.5.322: 破壊の監督用
         });
       } catch (err) {
         if (r.simMove?.reason !== "api_error") noteFail(bot, "simmove:api_error", err);
@@ -2258,11 +2258,11 @@ system.runInterval(() => {
       r.lastPos = { ...bot.location };
       if (status === "arrived" && previous !== "arrived") recordMoveExp(r, { ok: true }, "sim");
       if (status === "blocked" && previous !== "blocked") recordMoveExp(r, { ok: false, reason: r.simMove?.reason || "NO_PATH" }, "sim");
-      noteMove(bot, r, status === "arrived" || status === "idle" ? "idle" : "sim");
+      observeDialogMovement(bot, r, status); noteMove(bot, r, status === "arrived" || status === "idle" ? "idle" : "sim");
       continue;
     }
 
-    updateSimDoors(bot, r, bot.location, null);
+    r.dialogMoveBlocked = null; updateSimDoors(bot, r, bot.location, null);
     try { bodies.followExcavation(bot, r, excavation); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); }
     try { selfRescue(bot, r); } catch {}
     if (!r.target) { noteMove(bot, r, "idle"); continue; }
@@ -3355,7 +3355,7 @@ function exitTunnelIfNeeded(bot, r) {
     for (let i = 0; i < 4 && r.tunnelPath.length; i++) {
       const cand = r.tunnelPath.pop();
       const g = tunnelGateDest(bot, r, cand); // queue3 step3: 帰路も tunnel ゲート経由 (再充填セルへ無検査で入らない)
-      if (!g.dest) { // hold: step not consumed (returned to path). cycle0033 F4: cumulative hold clock (branchmine holdHeld shape); over 30s discard path and delegate to normal movement
+      if (!g.dest && g.action === "digging") { r.tunnelPath.push(cand); r.target = { x: p.x, y: p.y, z: p.z }; break; } /* v0.5.326 §1: 掘削中は exit_hold の時計を進めない */ if (!g.dest) { // hold: step not consumed (returned to path). cycle0033 F4: cumulative hold clock (branchmine holdHeld shape); over 30s discard path and delegate to normal movement
         r.tunnelPath.push(cand);
         try {
           const now = Date.now(), key = `${cand.x},${cand.y},${cand.z}`;
@@ -3681,7 +3681,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
   const m = createMission(mo, null);
   try { m.baseForbiddenTargets = baseFb579.map((x) => normForbiddenId(x)).filter((x) => typeof x === "string" && x); } catch {} // v0.5.79: base を mission 本体へ保持 (persistMission の JSON に同梱される)
   try { r.requestedTool = mo.tool ?? null; } catch {} // 0-C4 (cyc2020): 道具指定を実行側の参照点として保持する (mission.order.tool と二重に残し、装備選択の読み手が参照できるようにする)
-  r.mission = m; r.missionKills = 0; r.returnLatch = null; // P5-R06 V2: 新しい mission の開始は帰還ラッチを置換する try { if (r.huntHits instanceof Map) r.huntHits.clear(); else r.huntHits = new Map(); } catch {} r.suspendNotified = false; try { if (r.mineLeg?.plain) { r.mineLeg = null; r.spiral = null; } } catch {} r.plainDigMission = null; r.plainDigFoldedFor = null; r.f1ProgSnap = null; r.f1NoProgResumes = 0; r.f1ProgAt = 0; r.liquidRelocs = 0; r.liquidEscape = null; r.mFound = false; r.sideTask = null; r.veinCands = []; r.treeCands = []; // 0-D1: 鉱脈候補は mission 単位 (前 mission の残りを持ち越さない) / 0-D3 R1: 木候補も同様 / F1-RESET-01 (v0.5.270, Claude Code版の統合): F1 進捗スナップショットと無進捗カウンタも mission 単位 (前 mission の最良記録 (y最小・歩数最大へラチェット) を引きずると、新しい mission が開始直後から無進捗扱いになり打ち切られる)
+  r.dialogDraft = null; r.dialogRetreat = null; r.mission = m; r.missionKills = 0; r.returnLatch = null; // P5-R06 V2: 新しい mission の開始は帰還ラッチを置換する try { if (r.huntHits instanceof Map) r.huntHits.clear(); else r.huntHits = new Map(); } catch {} r.suspendNotified = false; try { if (r.mineLeg?.plain) { r.mineLeg = null; r.spiral = null; } } catch {} r.plainDigMission = null; r.plainDigFoldedFor = null; r.f1ProgSnap = null; r.f1NoProgResumes = 0; r.f1ProgAt = 0; r.liquidRelocs = 0; r.liquidEscape = null; r.mFound = false; r.sideTask = null; r.veinCands = []; r.treeCands = []; // 0-D1: 鉱脈候補は mission 単位 (前 mission の残りを持ち越さない) / 0-D3 R1: 木候補も同様 / F1-RESET-01 (v0.5.270, Claude Code版の統合): F1 進捗スナップショットと無進捗カウンタも mission 単位 (前 mission の最良記録 (y最小・歩数最大へラチェット) を引きずると、新しい mission が開始直後から無進捗扱いになり打ち切られる)
   // POLISH-ANIM-ORDERLOOK-01 feeder: 指示受理の辺で一度だけ発火を記録する (表示層のみ・実機確認待ち)
   try { if (announce && owner) { if (!r.orderlookState) r.orderlookState = createOrderLookState(); const oo = noteOrderAccepted(r.orderlookState, { nowMs: Date.now(), dist: dist(bot.location, owner.location), suppressed: false, danger: false, falling: r.selfFalling === true }); r.orderlookState = oo.state; if (oo.fired) r.lastOrderLook = { at: Date.now() }; } } catch {}
   r.withdrawBlocked = new Set(); r.withdrawCooldownUntil = 0; r.withdrawTargetKey = null; // Phase2 WITHDRAW Step B: 試行済み情報は mission 単位で初期化
@@ -3788,14 +3788,14 @@ function refreshWarehouseCandidates(bot, r) {
 function startLongTask(bot, owner, r, mo, plan, announce = true) {
   const ltName = (plan.target.name && !String(plan.target.name).includes(":")) ? plan.target.name : (mo.name || lname(plan.target.item)); // v0.4.67(外部): ID のまま表示しない
   r.longtask = { target: plan.target.item, name: ltName, amount: plan.target.count, legs: plan.legs, fallbackLegs: Array.isArray(plan.fallbackLegs) ? plan.fallbackLegs : null, legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", initiative: !!mo.initiative, keepResult: !!mo.keepResult, setParts: Array.isArray(mo.setParts) ? mo.setParts : null, hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], startedAt: Date.now(), baseForbiddenTargets: Array.isArray(mo.baseForbiddenTargets) ? mo.baseForbiddenTargets : null, tool: mo.tool ?? null, placement: mo.placement ?? null, window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null }; // 0-C4 (cyc2020): 長期タスクでも道具指定・設置位置を保持する (従来は脱落していた) / WINDOW-END-LONGTASK-SCOPE-01 (cyc2426): window 写しも保持する (saveLongTask の JSON 永続化に同梱され DP 往復でも落ちない)
-  r.mission = null; clearPlanRecords(r); r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
+  r.dialogDraft = null; r.dialogRetreat = null; r.longtask.dialogPolicy = mo.dialogPolicy ?? null; r.mission = null; clearPlanRecords(r); r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
   try { if (mo.tool) { applyRequestedTool(bot, owner, r, mo.tool); r.toolAppliedLegIdx = 0; } } catch {} // R-C4-1: 長期タスクでも指定道具を装備へ接続する (調達は plan の工程に任せ、ここでは装備のみ) / RG-6 (cyc2377): 開始時適用済みの印を立て、初回 tick での二重適用を防ぐ
   persistMission(bot, r, true); saveLongTask(bot, r);
   dps(bot, "cb_order", JSON.stringify(stampPersistVersion({ ...mo, longtask: true, startedAt: Date.now() }))); // PERSIST 2a: v:1 付与
   if (announce) { const tn = r.toolUseNote || ""; r.toolUseNote = null; const cn = r.amountCapNote || null; r.amountCapNote = null; say(owner, bot, `承知しました。${ltName}を${plan.target.count}個ですね。手段は私が組み立てます。全${plan.legs.length}工程、まず「${legLabel(plan.legs[0], lname)}」から始めます。遠くへ行くかもしれませんが、呼び戻せば戻ります${tn ? `。${tn}` : ""}${mo.shearHonest ? `。${SHEAR_DISCLOSURE_NOTE}` : ""}${cn ? `。上限は10,000個です。${ltName}は10,000個で受けます` : ""}`, true); } // SHEAR-HONEST-01 (0-N5, cyc2452): 長期タスク経路でも方式を明示する / O5-CAP-NOTICE-01: 長期タスク経路でも丸めを明示する
 }
 function completeLongTask(bot, owner, r, ok = true, note = "", msg = null) {
-  const lt = r.longtask; if (typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, lt && !lt.initiative, ok, "longtask", note); // v0.5.325 §2: 製作の終わりを見張りへ明示的に渡す
+  const lt = r.longtask; rememberDialogCompletion(bot, r, activeTask(r), ok); if (typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, lt && !lt.initiative, ok, "longtask", note); // v0.5.325 §2: 製作の終わりを見張りへ明示的に渡す
   const prevWin = lt?.window || null; // WINDOW-END-CHAINPHASE-SCOPE-01 (cyc2432): longtask を畳む前に window を捕捉し、次部位へ継承する
   if (msg) say(owner, bot, msg, true);
   else if (ok) say(owner, bot, `長期タスク、完了しました。${lt.name}を${lt.amount}個、${lt.returnTo === "home" ? "拠点へ入庫しました" : "お渡ししました"}${note}`, true);
@@ -4160,7 +4160,7 @@ function tickBranchMine(bot, owner, r, ctx) {
       const step = spiralStepCell(st, st.k + 1);
       const dest = { x: step.x + 0.5, y: step.y, z: step.z + 0.5 };
       const tg = tunnelGateDest(bot, r, dest);
-      if (!tg.dest) { holdGateHeld(step); return; } // hold: k を進めない。SPIRAL-GATEHOLD-NOEXIT (cycle1421): 累計30秒で leg を畳む
+      if (!tg.dest && tg.action === "digging") { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } /* v0.5.326 §1: 身体が掘っている間は gate_hold にしない */ if (!tg.dest) { holdGateHeld(step); return; } // hold: k を進めない。SPIRAL-GATEHOLD-NOEXIT (cycle1421): 累計30秒で leg を畳む
       if (!r.tunnelPath) r.tunnelPath = [];
       r.tunnelPath.push({ x: pos.x, y: pos.y, z: pos.z }); if (r.tunnelPath.length > 400) r.tunnelPath.shift();
       if (typeof excavationMoveTo === "function") excavationMoveTo(bot, r, tg.dest, "branch_advance"); /* B1: 螺旋も身体が歩いて降りる */ else { try { bot.teleport(tg.dest); noteTunnelTp(r, "branch_advance"); try { bodies.followExcavation(bot, r, "branch_advance"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {} }
@@ -4273,7 +4273,7 @@ function tickToolPrepPromote(bot, owner, r) {
     if (remain <= 0) return false;
     const needTotal = countOfGroup(countInv(bot), mo.target) + remain + sideFold; // leg の need は lt 意味論 (手持ち+不足分、材料不足差し込みの前例)
     const resumeLeg = { type: "gather", item: mo.target, need: needTotal, via: null, yRange: null, depth: mineDepthFor(mo.target), crafts: 0, needs: null, station: null, sideTasks };
-    r.longtask = { target: mo.target, name: mo.name || lname(mo.target), amount: mo.amount, legs: [resumeLeg], legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null, startedAt: m.startedAt || Date.now(), toolRepairs: r.toolPrepTotal || 0, toolPrepFails: r.toolPrepFailTotal || 0 }; // cycle2058: 失敗 streak も昇格を跨いで引き継ぐ
+    r.longtask = { target: mo.target, name: mo.name || lname(mo.target), amount: mo.amount, legs: [resumeLeg], legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null, startedAt: m.startedAt || Date.now(), dialogPolicy: mo.dialogPolicy ?? null, toolRepairs: r.toolPrepTotal || 0, toolPrepFails: r.toolPrepFailTotal || 0 }; // cycle2058: 失敗 streak も昇格を跨いで引き継ぐ
     r.mission = null; r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
     persistMission(bot, r, true); saveLongTask(bot, r);
     // toolNeed は消さない: 次 tick の tickLongTask が既存消費点で道具準備 leg を resumeLeg の前へ差し込む
@@ -4421,7 +4421,7 @@ function tickLongTask(bot, owner, r, ctx) {
         const knownReason = leg.type === "smelt" && r.stationKnown && (Date.now() - (r.stationKnown.at || 0) < 5000) ? r.stationKnown.reason : null; // SMELT-STATION-REPAIR-CLASS-01 (cyc2480): 理由分離。cap_over (既知設備が遠方) は設備が実在するため加算も作製差し込みもしない
         if (knownReason !== "cap_over") leg.stationRepairs = (leg.stationRepairs || 0) + 1;
         let ins = null;
-        if (knownReason !== "cap_over" && !hasItem(bot, stationId) && leg.stationRepairs <= 3 && lt.legs.length <= 60) { try { const sub = planLongTask({ target: stationId, amount: 1, constraints: { forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) } }, countInv(bot), invDurabilityOf(bot)); if (sub && sub.feasible && sub.legs && sub.legs.length) ins = sub.legs; } catch {} }
+        if (knownReason !== "cap_over" && !hasItem(bot, stationId) && leg.stationRepairs <= 3 && lt.legs.length <= 60) { try { const sub = planLongTask({ target: stationId, amount: 1, constraints: { forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) } }, countInv(bot), invDurabilityOf(bot)); if (sub && sub.feasible && sub.legs && sub.legs.length) { ins = sub.legs.filter((l) => !l.invest); if (!ins.length) ins = null; } /* v0.5.326 §4: 不足の補充・設備の差し込みに効率投資 (木の斧など) を混ぜない。混ぜると補充すべき材料を投資が食い、見積もりが永久に合わない */ } catch {} }
         if (ins) { lt.legs.splice(lt.legIdx, 0, ...ins); saveLongTask(bot, r); continue; }
         if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。${leg.type === "smelt" ? "かまど" : "作業台"}を用意できませんでした`, true); return abortLongTask(bot, owner, r);
       }
@@ -4459,7 +4459,7 @@ function tickLongTask(bot, owner, r, ctx) {
         const inv = countInv(bot);
         const needTotal = countOfGroup(inv, res.missing) + (res.missingCount || 1); // 必要数は「手持ち + 不足分」の合計
         let ins = null;
-        try { const sub = planLongTask({ target: concreteItemOf(res.missing, inv), amount: needTotal, constraints: { forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) } }, inv, invDurabilityOf(bot)); if (sub && sub.feasible && sub.legs && sub.legs.length) ins = sub.legs; } catch {}
+        try { const sub = planLongTask({ target: concreteItemOf(res.missing, inv), amount: needTotal, constraints: { forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) } }, inv, invDurabilityOf(bot)); if (sub && sub.feasible && sub.legs && sub.legs.length) { ins = sub.legs.filter((l) => !l.invest); if (!ins.length) ins = null; } /* v0.5.326 §4: 不足の補充・設備の差し込みに効率投資 (木の斧など) を混ぜない。混ぜると補充すべき材料を投資が食い、見積もりが永久に合わない */ } catch {}
         if (!ins && (typeof fbIds !== "undefined" ? fbIds : []).length && ((typeof fbIds !== "undefined" ? fbIds : []).includes(res.missing) || (typeof fbIds !== "undefined" ? fbIds : []).includes(concreteItemOf(res.missing, inv)) || (typeof fbIds !== "undefined" ? fbIds : []).includes("minecraft:" + res.missing))) { noteFail(bot, "longtask:repair_exhausted", new Error(`${leg.item} missing forbidden ${res.missing}`)); say(owner, bot, `長期タスクを中断しました。${lname(res.missing)}は、しないと約束している対象です`, true); return abortLongTask(bot, owner, r); } // cycle0117 G6-b: 生legフォールバックの禁止照合 (decomposer を通らない唯一の経路)
         if (!ins) ins = [{ type: "gather", item: res.missing, need: needTotal, via: null, yRange: null, depth: mineDepthFor(res.missing), crafts: 0, needs: null, station: null }];
         lt.legs.splice(lt.legIdx, 0, ...ins);
@@ -4521,7 +4521,7 @@ function cancelMission(bot, owner, r, silent = false) {
   clearPendingTool(bot, r); // RG-1 (cyc2377): 中止は道具調達の保留も畳む (条件保留と同じ非対称の解消)
   try { r.returnLatch = null; } catch {} // P5-R06 V2: 中止は帰還ラッチも畳む
   if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); dps(bot, "cb_order", ""); }
-  r.work = null; r.workHoldLeg = null; r.workChain = null; // cycle0033 F2: cancelled work must not keep occupying tickAutonomy
+  r.work = null; r.workHoldLeg = null; r.workChain = null; r.dialogRetreat = null; r.dialogDraft = null; // cycle0033 F2: cancelled work must not keep occupying tickAutonomy
   r.tunnel = null; r.d2Anchor = null; // TUNNELEXIT-STALE-TUNNEL-01 (cyc2402): 中止も終了経路として掘進状態を畳む (tunnelPath は残す)
   r.buildPlan = null;
   r.buildStallKey = null; r.buildStallSince = 0; r.buildStallBest = null; r.buildDangerSince = null; r.buildDangerNoted = false; r.buildProgressAt = null; r.buildProgressIdx = null; r.buildProgressPlaced = null; // 基礎 R-3 (v0.4.81, cycle0417-a04): 中止した建築の stall/危険時計を残さない + BUILD-HOLD-NOEXIT (cycle1343)
@@ -4539,7 +4539,7 @@ function handleMissionSay(bot, owner, r, d) {
       else say(owner, bot, `指示、完了しました。${nameOfItem(m.order.target)}を${m.order.amount}個、${m.order.returnTo === "home" ? "拠点へ入庫しました" : "お渡ししました"}`, true);
       if (m.order.kind !== "goto" && !r.deliverFail && m.order.returnTo === "home") { try { if (!r.homebowState) r.homebowState = createHomebowState(); const hb = noteHomeArrival(r.homebowState, { nowMs: Date.now(), deposited: true, danger: false, falling: r.selfFalling === true }); r.homebowState = hb.state; if (hb.fired) r.lastHomebow = { at: Date.now() }; } catch {} } // POLISH-ANIM-HOMEBOW-01 feeder (表示層のみ・実機確認待ち)
     }
-    r.deliverFail = false;
+    if (!r.longtask && !m.order.legsOnly && !m.order.initiative) rememberDialogCompletion(bot, r, m, !r.deliverFail); r.deliverFail = false;
     finishMission(bot, owner, r);
     return;
   }
@@ -6159,7 +6159,7 @@ system.runInterval(() => {
     // 仲裁（挙動ベンチのドライバと同一仕様）:
     // ミッション中は directive が基本行動。安全割り込みは生命危機系（flee/rest_at_home・p>=900）のみ。
     // hostiles='ignore' の間は guard/zap/flee を selfHp>=0.25 の範囲で抑止する。
-    let consumed = false;
+    let consumed = tickTaskDialog(bot, p, r, ctx, move);
     // RR-05 (cycle1303): 通常ミッション (longtask 無し) の cannot_recover suspended にも再開の担い手を持たせる
     if (!r.longtask && r.mission && r.mission.status === "suspended" && (r.mission.suspendReason === "cannot_recover" || r.mission.suspendReason === "inv_unreadable")) {
       const sres = tickSuspendedResume(bot, r);
@@ -6847,7 +6847,7 @@ function applyMissionCorrection(p, bot, r, o) {
   if (!old || (old.status !== "active" && old.status !== "suspended")) return false; // S304-008 (v0.5.305): 長期タスク中の訂正は工程を組み直して反映 (従来は拒否)
   const bo = old.order || {};
   const oldMain = (old.steps || []).find((s) => s && (s.type === "gather_block" || s.type === "hunt_entity"));
-  const mo = { kind: bo.kind || "gather", give: !!bo.give, dual: bo.dual ?? null, target: bo.target ?? null, amount: bo.amount ?? null, constraints: bo.constraints || { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: Array.isArray(bo.sideTasks) ? bo.sideTasks : [], returnTo: bo.returnTo || "owner", name: bo.name ?? null, tool: bo.tool ?? null, placement: bo.placement ?? null, gearSet: Array.isArray(bo.gearSet) ? bo.gearSet : null };
+  const mo = { kind: bo.kind || "gather", give: !!bo.give, dual: bo.dual ?? null, target: bo.target ?? null, amount: bo.amount ?? null, constraints: bo.constraints || { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: Array.isArray(bo.sideTasks) ? bo.sideTasks : [], returnTo: bo.returnTo || "owner", name: bo.name ?? null, tool: bo.tool ?? null, placement: bo.placement ?? null, dialogPolicy: bo.dialogPolicy ?? null, gearSet: Array.isArray(bo.gearSet) ? bo.gearSet : null };
   if (corr.type === "target") {
     const nm = parserOrderToMission(o);
     mo.target = nm.target; mo.name = nm.name ?? null; mo.dual = nm.dual ?? null;
@@ -7127,7 +7127,7 @@ function handleChatMessage(p, rawIn) {
   let langIR = null; try { langIR = buildLangIR(und); } catch { langIR = null; } // R01 U1
   if (und?.features?.praise) r.lastPraiseAt = now;
   const ctx = r.lastCtx || buildContext(bot, p).ctx;
-  if (handleLocalAdvisor(p, bot, r, raw, now)) return;
+  if (handleTaskDialog(p, bot, r, raw, now) || handleLocalAdvisor(p, bot, r, raw, now)) return;
   // GATE-CANCEL-3STATE-01 (cyc2620): 中止は mission の状態でなく「畳む対象があるか」で届ける。従来の3分岐は longtask との組合せで届かない・残る欠陥があったため統一する
   if ((r.mission || r.longtask || r.pendingConditionOrder || (r.sustain && r.sustain.phase !== "suspended")) && gateCancel(und?.normalized || raw).fire) {
     const hadMission = !!r.mission, hadLongtask = !!r.longtask, hadPending = !!r.pendingConditionOrder;
@@ -7521,7 +7521,7 @@ function applyLongTaskCorrection(p, bot, r, o) {
     try { noteFail(bot, "correction:amount", new Error(`${lt.amount}->${amount} have=${have}`)); } catch {}
     if (have >= amount) { abortLongTask(bot, null, r); say(p, bot, `分かりました。${amount}個なら、もう${have}個そろっています。作業はここまでにします`, true); return true; }
   } else { try { noteFail(bot, "correction:target", new Error(`${lt.target}->${target}`)); } catch {} }
-  const mo = { kind: "gather", give: false, target, amount, constraints: { hostiles: lt.hostiles || "avoid", forbiddenTargets: Array.isArray(lt.forbiddenTargets) ? lt.forbiddenTargets : [], caps: [], window: null }, sideTasks: [], returnTo: lt.returnTo || "owner", name };
+  const mo = { kind: "gather", give: false, target, amount, constraints: { hostiles: lt.hostiles || "avoid", forbiddenTargets: Array.isArray(lt.forbiddenTargets) ? lt.forbiddenTargets : [], caps: [], window: null }, sideTasks: [], returnTo: lt.returnTo || "owner", dialogPolicy: lt.dialogPolicy ?? null, name };
   abortLongTask(bot, null, r);
   say(p, bot, corr.type === "target" ? `分かりました。${name || nameOfItem(target)}に変えます。工程を組み直します` : `分かりました。${amount}個に変えます（${(lt.amount ?? amount) < amount ? "増やします" : "減らします"}）。工程を組み直します`, true);
   startMission(bot, p, r, mo);
@@ -7809,7 +7809,8 @@ function reuseKnownShaft(bot, r, pos, targetY, sKey) {
   const c = spiralStepCell(st, kEntry);
   const ent = { x: c.x + 0.5, y: c.y, z: c.z + 0.5 };
   if (!r.shaftWalk || r.shaftWalk.k !== `${s.x0},${s.z0},${s.y0}`) r.shaftWalk = { k: `${s.x0},${s.z0},${s.y0}`, at: Date.now() };
-  if (Date.now() - r.shaftWalk.at > 60000) { // 1分着けなければ諦めて忘れる (塞がれた・崩れた)
+  { const sw = r.shaftWalk, dNow = Math.hypot(pos.x - ent.x, pos.y - ent.y, pos.z - ent.z); if (sw.bestD == null || dNow < sw.bestD - 1) { sw.bestD = dNow; sw.bestAt = Date.now(); } sw.stalled = Date.now() - (sw.bestAt || sw.at) > 15000 || (r.simMove?.status === "blocked" && r.simMove?.reason === "unreachable"); } // v0.5.326 §1: 近づけていないなら 15 秒で見切る (旧形は一律 60 秒待ち、324 dia39_xl で 16 回 = 最大約 19,000 tick)
+  if (Date.now() - r.shaftWalk.at > 60000 || r.shaftWalk.stalled) { // 1分着けなければ諦めて忘れる (塞がれた・崩れた)
     const i = list.indexOf(s); if (i >= 0) list.splice(i, 1); try { bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } catch {}
     try { noteFail(bot, "branchmine:shaft_forget", new Error(`${s.x0},${s.y0},${s.z0}`)); } catch {}
     r.shaftWalk = null; return null;
@@ -8446,7 +8447,7 @@ function handleLocalAdvisor(player, bot, state, raw, now) {
 // ---- v0.5.323: 行動案の実行 (所有者の明示確認・最新の観測での安全判断・既存タスクとの調停・身体の地表移動) ----
 import { ADVISOR_RUN, patrolPoints, summarizeSurroundings, diagnoseFurnace, diagnoseHopper, inventorySummary, advisorSafety, compassOf } from "./advisor_action.js";
 const ADVISOR_MOB_JP = { "minecraft:zombie": "ゾンビ", "minecraft:skeleton": "スケルトン", "minecraft:creeper": "クリーパー", "minecraft:spider": "クモ", "minecraft:enderman": "エンダーマン", "minecraft:witch": "ウィッチ", "minecraft:husk": "ハスク", "minecraft:drowned": "ドラウンド", "minecraft:stray": "ストレイ", "minecraft:phantom": "ファントム", "minecraft:slime": "スライム", "minecraft:pillager": "ピリジャー" };
-function advisorBusy(r) { return (r.mission && !r.mission.order?.initiative && (r.mission.status === "active" || r.mission.status === "suspended")) || (r.longtask && !r.longtask.initiative) || r.buildPlan || (r.sustain && r.sustain.phase !== "suspended") || r.pendingConditionOrder; }
+function advisorBusy(r) { return (r.mission && !r.mission.order?.initiative && !(r.mission.order?.legsOnly && r.longtask?.initiative) && (r.mission.status === "active" || r.mission.status === "suspended")) || (r.longtask && !r.longtask.initiative) || r.buildPlan || (r.sustain && r.sustain.phase !== "suspended") || r.pendingConditionOrder; }
 function r_cancelAdvisor(player, bot, state, raw) {
   if (!state.advisorRun || !/^(やめて|ストップ|止まって|中止|もういい)/u.test(String(raw).trim())) return false;
   state.advisorRun = null; say(player, bot, "確認をやめました。", true); try { noteFail(bot, "advisor:run_cancelled", new Error("owner")); } catch {} return true;
@@ -8542,11 +8543,11 @@ function bodyBreakWanted(r, l) {
 // v0.5.325 §1: 提案実行が来たら自発作業 (INITIATIVE) を後回しにする。主人の指示・長期タスクは対象外 (従来どおり断る)。
 //   自発作業は「暇なとき」の活動なので畳んでよい。何をしていたかは r.initYieldedAct に残し、実行が終わったら冷却を外して再開できるようにする。
 function yieldInitiativeForAdvisor(player, bot, r) {
-  const mi = !!(r.mission && r.mission.order?.initiative && (r.mission.status === "active" || r.mission.status === "suspended"));
+  const mi = !!(r.mission && (r.mission.order?.initiative || (r.mission.order?.legsOnly && r.longtask?.initiative)) && (r.mission.status === "active" || r.mission.status === "suspended")); // v0.5.326 §3: 自発の長期タスクの工程ミッション (legsOnly) も自発作業
   const li = !!(r.longtask && r.longtask.initiative);
   if (!mi && !li) return false;
   try { if (li && typeof abortLongTask === "function") abortLongTask(bot, null, r); } catch {}
-  try { if (r.mission && r.mission.order?.initiative) cancelMission(bot, player, r, true); } catch {}
+  try { if (r.mission && (r.mission.order?.initiative || r.mission.order?.legsOnly)) cancelMission(bot, player, r, true); } catch {}
   r.initYieldedAct = r.initLastAct || null;
   try { noteFail(bot, "advisor:initiative_yield", new Error(String(r.initYieldedAct || "?"))); } catch {}
   return true;
@@ -8622,4 +8623,197 @@ function advisorLavaScan(bot, owner, st) {
       const side = compassOf(o, { x: c.x + 0.5, y: c.y, z: c.z + 0.5 }); st.obs.lava = true; if (side) st.obs.lavaSides.add(side);
     }
   } catch {}
+}
+
+import { readDialogRequest, explainDialogTask, activeTask, validDialogDraft, currentPolicyStep, safetyDanger } from "./dialog_task.js";
+
+let dialogDraftSerial = 0;
+
+function handleTaskDialog(player, bot, r, raw, now) {
+  if (r.dialogRetreat && gateCancel(understand(raw)?.normalized || raw).fire) {
+    r.dialogRetreat = null; r.target = null; say(player, bot, "帰還を中止しました。", true); return true;
+  }
+  const request = readDialogRequest(raw);
+  if (!request) return false;
+  const sameDimension = player.dimension.id === bot.dimension.id;
+  const dimension = bot.dimension.id;
+  const task = activeTask(r);
+  const bound = { owner: player.id, dimension, taskKey: task?.key ?? null, now };
+  const speak = (text) => say(player, bot, text, true);
+  if (request.kind === "followup") {
+    const memory = r.localAdviceMemory;
+    if (sameDimension && memory?.dimensionId === dimension && now >= memory.at && now - memory.at < 120_000) {
+      return handleLocalAdvisor(player, bot, r, `相談: ${request.text}`, now);
+    }
+    return false;
+  }
+  if (request.kind === "why" || request.kind === "status") {
+    const move = r.dialogMoveBlocked;
+    const current = move && move.key === task?.key && move.dimension === dimension && now - move.at < 2_500;
+    const old = r.dialogTaskMemory;
+    if (task) speak(explainDialogTask(task, move, current));
+    else if (old?.dimension === dimension && now >= old.at && now - old.at < 120_000) {
+      speak(old.completed ? old.text : `最後に確認した状況です。${old.text} いまの作業結果は確認できていません。`);
+    } else speak(explainDialogTask(null));
+    return true;
+  }
+  if (!sameDimension) { speak("別の次元にいるので、同じ次元で頼んでください。"); return true; }
+  if (["指示確認", "指示実行", "指示案取消"].includes(request.kind)) {
+    const draft = r.dialogDraft;
+    if (!validDialogDraft(draft, { ...bound, id: request.id })) {
+      speak("その指示案は期限切れか、作業の状況が変わっています。もう一度頼んでください。");
+      return true;
+    }
+    if (request.kind === "指示確認") { speak(draft.description); return true; }
+    r.dialogDraft = null;
+    if (request.kind === "指示案取消") { speak("その指示案を取り下げました。"); return true; }
+    const fresh = buildContext(bot, player).ctx;
+    if (advisorSafety(fresh) || fresh.x?.obs?.scan !== "ok" || safetyDanger(fresh)) {
+      speak("今は周囲の安全を確認できないので、指示案の実行を見送りました。落ち着いたらまた頼んでください。");
+      return true;
+    }
+    if (draft.correction) {
+      const current = activeTask(r);
+      if (current?.key !== draft.taskKey || current?.amount !== draft.oldAmount || current?.target !== draft.oldTarget) {
+        speak("元の指示が変わったので、訂正案を取り下げました。");
+        return true;
+      }
+      startOrderFromParser(player, bot, r, draft.correction);
+      return true;
+    }
+    if (advisorBusy(r) || r.advisorRun || (draft.order.dialogPolicy.retreat === "home" && !homeEntryPoint(bot, homeOf(bot)))) {
+      speak("いまの作業を終えるか、帰れる拠点を確認してから頼んでください。");
+      return true;
+    }
+    yieldInitiativeForAdvisor(player, bot, r);
+    startMission(bot, player, r, draft.order);
+    return true;
+  }
+  r.dialogDraft = null;
+  if (request.kind === "unsupported_conditions") {
+    speak("分けて確認したいです。最初に集める物を言い、そのあとに「危なかったら戻って」や「帰りに松明を置いて」を付けてください。");
+    return true;
+  }
+  const id = `${now.toString(36)}-${(++dialogDraftSerial).toString(36)}`;
+  if (request.kind === "correct_amount") {
+    const amount = request.amount === "half" ? Math.ceil((task?.amount ?? 0) / 2) : request.amount;
+    if (!task || !["gather", "hunt"].includes(task.kind) || !Number.isInteger(task.amount) ||
+        !Number.isInteger(amount) || amount < 1 || amount > 2304 || amount === task.amount) {
+      speak("数量を変えたい作業と、新しい個数を教えてください。");
+      return true;
+    }
+    const description = `${nameOfItem(task.target)}を${task.amount}個から${amount}個に変える案です。`;
+    r.dialogDraft = { ...bound, at: now, id, description, oldAmount: task.amount, oldTarget: task.target,
+      correction: { kind: task.kind, correctionOfMission: { type: "amount", amount } } };
+  } else if (request.kind === "correct_target") {
+    const corrected = task?.kind === "gather" && Number.isInteger(task.amount) && task.amount > 0 ?
+      parseOrder(`${request.target}を${task.amount}個集めて`) : null;
+    if (corrected?.kind !== "gather" || !(corrected.target?.item || corrected.target?.block) ||
+        corrected.unresolved?.length || corrected.negations?.length || corrected.sideTasks?.length) {
+      speak("対象を変えたい採取の作業と、新しく集める物の名前を教えてください。");
+      return true;
+    }
+    if (request.previousTarget) {
+      const previous = parseOrder(`${request.previousTarget}を1個集めて`);
+      const expected = previous?.target?.item || previous?.target?.block;
+      if (!expected || normForbiddenId(expected) !== normForbiddenId(task.target)) {
+        speak("いま集めている物と、言われた元の対象が違います。どの作業を訂正しますか？");
+        return true;
+      }
+    }
+    const description = `${nameOfItem(task.target)}から${corrected.target.name || nameOfItem(corrected.target.item || corrected.target.block)}に変え、数量は${task.amount}個のままにする案です。`;
+    r.dialogDraft = { ...bound, at: now, id, description, oldAmount: task.amount, oldTarget: task.target,
+      correction: { ...corrected, correctionOfMission: { type: "target" } } };
+  } else {
+    if (task || advisorBusy(r) || r.advisorRun || (request.retreat === "home" && !homeEntryPoint(bot, homeOf(bot)))) {
+      speak("今の指示を終えるか、帰る拠点を確認してから頼んでください。");
+      return true;
+    }
+    const parsed = parseOrder(understand(request.primary)?.normalized || request.primary);
+    if (parsed?.kind !== "gather" || !(parsed.target?.item || parsed.target?.block) ||
+        parsed.unresolved?.length || parsed.negations?.length || parsed.sideTasks?.length ||
+        parsed.returnCondition || parsed.constraints?.condition || parsed.constraints?.window ||
+        parsed.tool || parsed.placement || parsed.caps?.length || parsed.allowOnly) {
+      speak("最初の作業を、物の名前を入れた採取の指示で教えてください。");
+      return true;
+    }
+    const order = parserOrderToMission(parsed);
+    if (!order.target || !Number.isInteger(order.amount) || order.amount < 1 || order.amount > 2304) {
+      speak("集める物と個数を確認できませんでした。");
+      return true;
+    }
+    order.dialogPolicy = { owner: player.id, dimension, retreat: request.retreat, torch: request.torch };
+    const retreat = request.retreat ? ` 危険が見えたら切り上げて${request.retreat === "home" ? "拠点" : "あなたのところ"}へ戻ります。` : "";
+    const torch = request.torch ? " 帰り道では、安全で暗く、松明を持っていれば1本置きます。" : "";
+    const description = `${order.name || nameOfItem(order.target)}を${order.amount}個集めます。${retreat}${torch}`;
+    r.dialogDraft = { ...bound, at: now, id, description, order };
+  }
+  speak(`${r.dialogDraft.description} この内容なら「指示実行: ${id}」と伝えてください。1分間覚えておきます。`);
+  return true;
+}
+
+function observeDialogMovement(bot, r, status) {
+  if (status !== "blocked") { r.dialogMoveBlocked = null; return; }
+  const task = activeTask(r);
+  if (task && r.target) r.dialogMoveBlocked = { key: task.key, dimension: bot.dimension.id, at: Date.now(),
+    status, reason: r.simMove?.reason };
+}
+
+function rememberDialogCompletion(bot, r, task, ok) {
+  if (!task) return;
+  r.dialogTaskMemory = { dimension: bot.dimension.id, at: Date.now(), completed: true,
+    text: ok ? "さっきの作業は完了しました。" : "さっきの作業は、納品を完了できませんでした。" };
+}
+
+function tickTaskDialog(bot, owner, r, ctx, move) {
+  const task = activeTask(r);
+  const dimension = bot.dimension.id;
+  const now = Date.now();
+  if (task) {
+    const blocking = r.dialogMoveBlocked;
+    const fresh = blocking?.key === task.key && blocking.dimension === dimension && now - blocking.at < 2500;
+    r.dialogTaskMemory = { dimension, at: now, text: explainDialogTask(task, blocking, fresh) };
+  }
+  const policy = r.longtask?.dialogPolicy ?? r.mission?.order?.dialogPolicy;
+  if (task && policy?.owner === owner.id && (policy.dimension !== dimension || owner.dimension.id !== dimension)) {
+    if (r.longtask) abortLongTask(bot, null, r);
+    if (r.mission) cancelMission(bot, owner, r, true);
+    r.work = null; r.tunnel = null; r.mineLeg = null; r.spiral = null; r.target = null;
+    r.dialogTaskMemory = { dimension, at: now, completed: true, text: "次元が変わったため、条件付きの作業を中断しました。" };
+    say(owner, bot, r.dialogTaskMemory.text, true);
+    return true;
+  }
+  if (task && policy?.owner === owner.id && policy.dimension === dimension) {
+    const step = currentPolicyStep({ ...policy, taskKey: task.key }, task, ctx, dimension);
+    if (step === "retreat") {
+      const home = policy.retreat === "home";
+      if (r.longtask) abortLongTask(bot, null, r);
+      if (r.mission) cancelMission(bot, owner, r, true);
+      r.work = null; r.tunnel = null; r.mineLeg = null; r.spiral = null;
+      r.dialogTaskMemory = { dimension, at: now, completed: true, text: "危険が近づいたので、さっきの作業は切り上げました。" };
+      r.dialogRetreat = { dimension, owner: owner.id, home, torch: policy.torch, at: now };
+      say(owner, bot, `危険が近づいたので作業を切り上げ、${home ? "拠点" : "あなたのところ"}へ戻ります。`, true);
+    } else if (step === "torch" && !r.tunnel && !r.excavationMove && !r.tunnelExiting) {
+      if (placeTorch(bot, r, ctx)) {
+        policy.torch = false;
+        if (r.longtask?.dialogPolicy === policy) saveLongTask(bot, r);
+        else persistMission(bot, r, true);
+      }
+    }
+  }
+  const retreat = r.dialogRetreat;
+  if (!retreat) return false;
+  const goal = retreat.home ? homeEntryPoint(bot, homeOf(bot)) : behindOf(owner, 2);
+  if (activeTask(r) || retreat.owner !== owner.id || retreat.dimension !== dimension || owner.dimension.id !== dimension ||
+      !goal || now - retreat.at > 60_000 || dist(bot.location, goal) <= 2) {
+    r.dialogRetreat = null;
+    if (!goal || now - retreat.at > 60_000) say(owner, bot, "戻る経路を確保できず、帰還を中断しました。", true);
+    return false;
+  }
+  if ((move?.p || 0) >= 900 && LIFE_CRITICAL_ACTS.has(move.act)) return false;
+  if (retreat.torch && !safetyDanger(ctx) && ctx.x?.obs?.scan === "ok" && ctx.x?.obs?.inv === "ok" &&
+      !r.tunnel && !r.tunnelExiting && !r.excavationMove && placeTorch(bot, r, ctx)) retreat.torch = false;
+  r.target = goal;
+  r.moveAct = "follow";
+  return true;
 }
