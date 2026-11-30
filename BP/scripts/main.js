@@ -479,7 +479,7 @@ function say(owner, bot, text, force = false) {
   if (!force && now - r.sayCd < 7000) return false;
   if (text === r.lastSay && now - r.sayCd < (force ? 7000 : 30000)) return false;
   r.sayCd = now; r.lastSay = text;
-  try { owner.sendMessage(`§b<リゼ>§r ${text}`); } catch {}
+  try { owner.sendMessage(`§b<リゼ>§r ${typeof voiceSay === "function" ? voiceSay(owner, bot, r, text) : text}`); } catch {}
   return true;
 }
 // 独り言（環境発話）の間引き: 大きなイベント以外は30分に1回まで（TANAKA指示 2026-11-24）
@@ -5884,7 +5884,7 @@ function applyGaze(bot, owner, ctx, scan) {
       overlayActive: false });
     if (out?.fired) r0.lastEatGlance = { at: Date.now(), kind: out.kind, item: src?.item || null }; } catch {}
   try { const r0 = rt(bot); if (!r0.lookSweepState) { r0.lookSweepState = createLookSweepState(); r0.lookSweepState.lastFoundAt = r0.mTargetSince || Date.now(); } const st = r0.lookSweepState; if (r0.mission && Number.isFinite(r0.mTargetSince)) st.lastFoundAt = Math.max(st.lastFoundAt || 0, r0.mTargetSince); const suppressed = ((ctx?.danger?.safetyCount ?? 0) > 0) || r0.selfFalling === true; if (!st.active && !suppressed && sweepDue(st, Date.now())) { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(st, Date.now(), by); } if (st.active && !suppressed) { const adv = advanceLookSweep(st, st.baseYawDeg, Date.now()); if (adv.dirs.length) r0.lookSweepNow = adv.dirs; } } catch {} // FOV第2単位 feeder (cyc2492): 発動は進捗監視 mTargetSince と共有 (専用タイマーなし)、前進は核の100msガードで一巡1.2秒
-  let gz = null; try { gz = decideGaze(ctx); } catch {}
+  let gz = null; try { gz = decideGaze(ctx); } catch {} try { if (typeof affectGaze === "function") gz = affectGaze(bot, gz); } catch {} // AFFECT-01: 安全確認・警告の直後だけ主人を見る (危険注視は上書きしない)
   const r = rt(bot);
   if (!gz) { applyMoveFacing(bot, r); return; } // ROT-SINGLE-WRITER-01: 視線の意見が無い間も移動中は進行方向を向く
   let look = null;
@@ -6092,7 +6092,7 @@ system.runInterval(() => {
     }
     if (liqEsc && r.liquidEscape?.dest) { r.target = { ...r.liquidEscape.dest }; consumed = true; } // LIQUID-STAND-ESCAPE-01: 退避中は退避先へ固定
     if (!consumed && r.buildPlan && r.buildPlan.stage === "build") consumed = tickBuild(bot, p, r, ctx);
-    if (!consumed && !liqEsc && !(move && (move.p || 0) >= 500) && typeof tickInitiative === "function") { try { if (tickInitiative(bot, p, r, ctx, scan, mode)) consumed = true; } catch {} } if (!consumed) { /* INITIATIVE-01 (v0.5.314): 指示が無い間の自発行動 */
+    try { if (typeof tickAffect === "function") tickAffect(bot, p, r, ctx, scan); } catch {} /* AFFECT-01: 内部状態の更新と感情由来の発話 (行動は変えない) */ if (!consumed && !liqEsc && !(move && (move.p || 0) >= 500) && typeof tickInitiative === "function") { try { if (tickInitiative(bot, p, r, ctx, scan, mode)) consumed = true; } catch {} } if (!consumed) { /* INITIATIVE-01 (v0.5.314): 指示が無い間の自発行動 */
       const effRaw = move || { act: mode === "stay" ? "stay_anchor" : "follow", id: "default" };
       const eff0 = mode === "stay" && effRaw.act === "idle_hover" ? { ...effRaw, act: "stay_anchor", id: "stay_anchor_override" } : effRaw; // stay時は気分アイドルよりアンカー維持を優先
       // ヒステリシス（非ミッション分岐のみ）: 前回行動を最低2サイクル保持し閾値振動を断つ。生命危機への切替は即時
@@ -8034,4 +8034,49 @@ function relocateMineLeg(bot, owner, r, leg) {
   r.mineDepthShift = { key: `${leg.item || ""}`, dy: RELOCATE_DY[(n - 1) % RELOCATE_DY.length] };
   try { noteFail(bot, "branchmine:relocate", new Error(`${leg.item} #${n} dir=${nd.x},${nd.z} dy=${r.mineDepthShift.dy} have=${g?.cnt ?? "?"}`)); } catch {}
   try { if (owner && (!r.relocSayAt || Date.now() - r.relocSayAt > 120000)) { r.relocSayAt = Date.now(); say(owner, bot, `この辺りでは${nameOfItem(leg.item) || "鉱石"}が見つかりません。場所を変えて掘り進めます（${n}回目）`, true); } } catch {}
+}
+// VOICE-01 (v0.5.317): 作業報告の言い回し層。重複抑止は素の文で判定したまま (上の say)、送る直前にだけ言い換える。
+// 事実は speech_voice.js の捕獲でしか運ばない。文脈: 時間帯 / 好感度 / 同じ報告の繰り返し (20分) / 主人の体力 / 地下。
+import { voiceLine } from "./speech_voice.js";
+function voiceSay(owner, bot, r, text) {
+  try {
+    const c = {};
+    try { const t = world.getTimeOfDay(); if (Number.isFinite(t)) c.hour = Math.floor((t / 1000 + 6) % 24); } catch {}
+    try { c.bond = Number(dp(bot, "cb_bond", 30)); } catch {}
+    try { const h = owner.getComponent("minecraft:health"); c.hurt = !!h && h.currentValue > 0 && h.currentValue <= 8; } catch {}
+    try { c.deep = owner.dimension?.id === "minecraft:overworld" && owner.location.y < 20; } catch {}
+    const now = Date.now(); const vr = r.voiceRep || (r.voiceRep = {}); const last = r.voiceLast || (r.voiceLast = {});
+    const probe = voiceLine(text, c, () => 0, last); try { if (typeof affectTaskEvent === "function") affectTaskEvent(bot, r, probe.id); } catch {} if (!probe.id) return text;
+    const rec = vr[probe.id]; const n = rec && now - rec.at < 1200000 ? rec.n + 1 : 1; vr[probe.id] = { n, at: now }; c.rep = n;
+    const out = voiceLine(text, c, Math.random, last); if (out.id && out.idx >= 0) last[out.id] = out.idx;
+    return out.text || text;
+  } catch { return text; }
+}
+// AFFECT-01: 緊張・安心・覚醒度の軽量な数値モデル (affect.js) の配線。入力は buildContext の観測値 (LOS 通過の敵、
+// 自分の被弾時刻、主人の体力の観測値、拠点距離) と作業報告だけ。出力は感情由来の短い発話と、直後の視線だけで、
+// 指示・禁止・作業の成否・必要な報告には触れない。状態は cb_affect に 10 秒おき (変化時のみ) 保存する。
+import { createAffect, advance as affectAdvance, observe as affectObserve, noteEvent as affectNote, planUtterance, noteSaid as affectSaid, gazeHint as affectGazeHintOf, serializeAffect, restoreAffect } from "./affect.js";
+const AFFECT_MOB_JP = { "minecraft:zombie": "ゾンビ", "minecraft:husk": "ハスク", "minecraft:drowned": "ドラウンド", "minecraft:skeleton": "スケルトン", "minecraft:stray": "ストレイ", "minecraft:creeper": "クリーパー", "minecraft:spider": "クモ", "minecraft:cave_spider": "洞窟グモ", "minecraft:enderman": "エンダーマン", "minecraft:witch": "ウィッチ", "minecraft:pillager": "ピリジャー", "minecraft:vindicator": "ヴィンディケーター", "minecraft:slime": "スライム", "minecraft:phantom": "ファントム", "minecraft:blaze": "ブレイズ", "minecraft:ghast": "ガスト", "minecraft:magma_cube": "マグマキューブ", "minecraft:piglin_brute": "ピグリンブルート", "minecraft:hoglin": "ホグリン", "minecraft:wither_skeleton": "ウィザースケルトン", "minecraft:warden": "ウォーデン", "minecraft:silverfish": "シルバーフィッシュ" };
+function affectOf(bot, r, now) { if (!r.affect) { let raw = ""; try { raw = dp(bot, "cb_affect", ""); } catch {} r.affect = raw ? restoreAffect(raw, now) : createAffect(now); } return r.affect; }
+function tickAffect(bot, owner, r, ctx, scan) {
+  const now = Date.now(); const a = affectOf(bot, r, now);
+  const dz = ctx?.danger || {};
+  const obs = { visibleHostiles: dz.visualCount || 0, visibleNearestDist: dz.visualNearestDist ?? 999, visibleCause: scan?.nearestVisibleHostile?.typeId || null, ownerTargeted: !!dz.visualOwnerTargeted,
+    selfHurtAt: r.lastSelfHurtAt || 0, ownerHpPct: ctx?.owner?.present ? ctx.owner.hpPct : null, ownerDist: ctx?.self?.distOwner ?? 999, homeDist: ctx?.self?.distHome ?? null, atHome: (ctx?.self?.distHome ?? 999) <= 8 };
+  affectAdvance(a, now, obs); affectObserve(a, obs, now);
+  let cc = null; try { cc = r.conv?.getContext?.() || null; } catch {}
+  const chatAgoMs = cc && cc.sinceLastSec != null ? cc.sinceLastSec * 1000 : 1e9;
+  const u = planUtterance(a, { now, chatAgoMs, questionOpen: !!(cc && cc.flow?.lastType === "question" && chatAgoMs < 20000), lastAnySayAgoMs: now - (r.sayCd || 0), names: (id) => AFFECT_MOB_JP[id] || null, rng: Math.random });
+  if (u && say(owner, bot, u.text, u.intent === "direct")) affectSaid(a, u, now);
+  if (now - (r.affectSavedAt || 0) >= 10000) { r.affectSavedAt = now; try { const raw = serializeAffect(a); if (raw && raw !== r.affectSig) { r.affectSig = raw; dps(bot, "cb_affect", raw); } } catch {} }
+}
+function affectTaskEvent(bot, r, id) {
+  if (!id) return; const now = Date.now(); const a = affectOf(bot, r, now);
+  const kind = id === "mission_done" || id === "longtask_done" ? "task_success" : (id === "longtask_abort" || id === "mission_suspend") ? "task_fail" : null;
+  if (kind) affectNote(a, { kind, key: `${kind}:${Math.round(now / 2000)}` }, now);
+}
+function affectGaze(bot, gz) {
+  const r = rt(bot); const k = r.affect ? affectGazeHintOf(r.affect, Date.now()) : null;
+  if (!k || (gz && (gz.gaze === "danger" || gz.gaze === "danger_then_owner"))) return gz;
+  return { ...(gz || {}), gaze: k };
 }

@@ -49,6 +49,7 @@ export const PERSIST_KEYS = Object.freeze([
   { key: "cb_sustain", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "SUSTAIN_VERSION (sustain_math.js)", owner: "sustain_math.js", dependsOn: [], note: "持続採掘の共通枠 (SUSTAIN-FRAME-01 単位1, cyc2521)。単一キー＋kind フィールド形、新規保存状態は dim 必須" },
   { key: "cb_shafts", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: null, owner: "main.js", dependsOn: [], note: "掘った螺旋階段の記録 (SHAFT-REUSE-01, v0.5.311)。最大8件 {dim,x0,z0,y0,chirality,phase,bottom,at}。潜り直す時に既存の螺旋を通るため" },
   { key: "cb_initiative", scope: B, scoped: null, kind: "single", format: "string", version: "n/a-scalar", versionConst: null, owner: "main.js", dependsOn: [], note: "自発行動の可否 (INITIATIVE-01, v0.5.314)。\"on\"(既定)/\"off\"。「勝手に動かないで」で off、「自由に動いて」で on" },
+  { key: "cb_affect", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "AFFECT_VERSION (affect.js)", owner: "affect.js", dependsOn: [], note: "内部状態 (緊張・安心・覚醒度) と共有した出来事の記憶・発話履歴 (AFFECT-01)。再読込時は経過時間ぶん基準値へ戻し、進行中の危険は記憶へ移す" },
   { key: "cb_stats", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "inline v (cyc2497 2a)", owner: "main.js", dependsOn: [], note: "統計 (2a で帯域内 v:1 導入。未来版・非オブジェクトは {} へ倒す)" },
   { key: "cb_trust", scope: B, scoped: null, kind: "single", format: "number", version: "n/a-scalar", versionConst: null, owner: "main.js", dependsOn: [], note: "信頼 (素の数値。2a 裁定で版なし確定)" },
   // --- 個体 DP・版つき (所有モジュールの版定数が正、移設のみ) ---
