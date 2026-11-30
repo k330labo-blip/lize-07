@@ -141,7 +141,9 @@ export function createMission(order, sourcing = null) {
   for (const side of Array.isArray(o.sideTasks) ? o.sideTasks : []) { if (isForbiddenId(side?.target)) continue; steps.push(stepFor(side, true)); }
   }
   // legsOnly: 長期タスクの1工程として使う場合、帰還・納品・報告は付けない（親タスクが担う）
-  if (!o.legsOnly && !isPureGoto) {
+  if (!o.legsOnly && !isPureGoto && o.keepResult) { // INITIATIVE-01 / WH-AUTO-01 (v0.5.313-314): 自分で使う物は帰還・納品せず、報告だけ
+    steps.push({ type: "report", kind: "report", target: null, need: 0, have: 0, base: null, status: "pending", searchStage: 0, searchObs: 0, stallObs: 0, lastHave: 0 });
+  } else if (!o.legsOnly && !isPureGoto) {
     steps.push({ type: "return", kind: "return", target: o.returnTo ?? "owner", need: 0, have: 0, base: null, status: "pending", searchStage: 0, searchObs: 0, stallObs: 0, lastHave: 0 });
     steps.push({ type: "deliver", kind: "deliver", target: o.returnTo ?? "owner", need: 0, have: 0, base: null, status: "pending", searchStage: 0, searchObs: 0, stallObs: 0, lastHave: 0 });
     steps.push({ type: "report", kind: "report", target: null, need: 0, have: 0, base: null, status: "pending", searchStage: 0, searchObs: 0, stallObs: 0, lastHave: 0 });

@@ -157,7 +157,7 @@ import { shouldReplayGaze, GAZE_REPLAY_INTERVAL_TICKS } from "./gaze_cadence_mat
 import { mergeCaps, capForTarget, serializeCaps, restoreCaps } from "./cap_guard_math.js"; // 0-C2 読み手 (cycle1337): セッション上限を mission へ届ける // cyc2020: caps の DP 永続化 (cb_caps)
 import { createWarehouseRegistry, serializeWarehouseRegistry, deserializeWarehouseRegistry, addCandidates, warehouseKeyOf, registerBox, removeCandidate, teachItemDest, markNeedsRecheck, confirmBox, canonicalKeyOf } from "./warehouse_registry.js"; // cyc2367 WH-RECHECK-01 // 倉庫 W1: 台帳の DP 永続化 (cb_warehouse)
 import { WAREHOUSE_CATEGORIES, categoryLabelOf } from "./warehouse_categories.js"; // 倉庫 W1 (cyc1908): 仕分け先カテゴリ語彙の単一の正。UI 登録で category を渡し、仕分け核の category 一致を実運用で発火させる
-import { planAutoWarehouse, dedupeLargeChests, autoCategoryOf } from "./warehouse_auto.js"; import { planSortMoves } from "./warehouse_sort.js"; // 倉庫 W2 (cyc1939): 仕分け計画核を実機経路へ接続
+import { planAutoWarehouse, dedupeLargeChests, autoCategoryOf } from "./warehouse_auto.js"; import { decideInitiative, shouldAssist, initiativeToggle, INIT_COOL_MS, ASSIST_RANGE } from "./initiative_math.js"; import { decideCare, CARE_COOL_MS, keepOnDeposit, REPLANT_SEED } from "./care_math.js"; import { planSortMoves } from "./warehouse_sort.js"; // 倉庫 W2 (cyc1939): 仕分け計画核を実機経路へ接続
 import { verifyMove } from "./warehouse_exec.js"; // 倉庫 W2 (cyc1939): 移動直前のスロット再確認
 import { itemSnapshotOf, boxSnapshotOf, buildSortInput, summarizeSort } from "./warehouse_adapter.js"; // 倉庫 W2 (cyc1939): 実コンテナ⇔boxes 形式の変換
 import { createStairLookState, noteStairLook, stairLookPitch } from "./stairlook_math.js"; // POLISH-ANIM-STAIRSLOOK-01 (cycle1455): 表示層のみ・実機確認待ち
@@ -1488,7 +1488,7 @@ function tickWork(bot, owner, r, ctx) {
   try { if (!r.sfxState) r.sfxState = createSfxState(); sfxDigHit(r.sfxState, bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId, Date.now()); } catch {} // 要望バッチF: 素材別の掘削音 (hit.*)
   if (w.left > 0) return true;
   try { b.setType("minecraft:air"); } catch (err) { r.lastBreak = { act: "BREAK", ok: false, reason: "SET_FAILED", item: w.typeId, at: Date.now() }; commitLastAction(r, r.lastBreak); noteFail(bot, "bts_break:set_failed", err, {expDone: true}); r.work = null; return false; } // RSN-04: 例外を成功形にしない (v0.4.7)
-  clearStashFor(r, w.loc, w.typeId); try { wearToolFor(bot, owner, r, w.typeId); } catch {} // A06-03 (cycle0224): 完了セルの退避は使い切る / TOOL-WEAR-01 (v0.5.305): 道具の耐久を1減らす
+  clearStashFor(r, w.loc, w.typeId); try { wearToolFor(bot, owner, r, w.typeId); } catch {} try { if (REPLANT_SEED[w.typeId] && typeof replantAt === "function") replantAt(bot, r, w.loc, w.typeId); } catch {} // A06-03 (cycle0224): 完了セルの退避は使い切る / TOOL-WEAR-01 (v0.5.305): 道具の耐久を1減らす
   try { sfxDigBreak(bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId); } catch {} // 要望バッチF: 素材別の破壊音
   let gain = CROP_DROPS[w.typeId] || null;
   if (!gain) for (const [re, item, n] of ORE_DROPS) if (re.test(w.typeId)) { gain = [item, n]; break; }
@@ -3690,7 +3690,7 @@ function refreshWarehouseCandidates(bot, r) {
 }
 function startLongTask(bot, owner, r, mo, plan, announce = true) {
   const ltName = (plan.target.name && !String(plan.target.name).includes(":")) ? plan.target.name : (mo.name || lname(plan.target.item)); // v0.4.67(外部): ID のまま表示しない
-  r.longtask = { target: plan.target.item, name: ltName, amount: plan.target.count, legs: plan.legs, fallbackLegs: Array.isArray(plan.fallbackLegs) ? plan.fallbackLegs : null, legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", keepResult: !!mo.keepResult, setParts: Array.isArray(mo.setParts) ? mo.setParts : null, hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], startedAt: Date.now(), baseForbiddenTargets: Array.isArray(mo.baseForbiddenTargets) ? mo.baseForbiddenTargets : null, tool: mo.tool ?? null, placement: mo.placement ?? null, window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null }; // 0-C4 (cyc2020): 長期タスクでも道具指定・設置位置を保持する (従来は脱落していた) / WINDOW-END-LONGTASK-SCOPE-01 (cyc2426): window 写しも保持する (saveLongTask の JSON 永続化に同梱され DP 往復でも落ちない)
+  r.longtask = { target: plan.target.item, name: ltName, amount: plan.target.count, legs: plan.legs, fallbackLegs: Array.isArray(plan.fallbackLegs) ? plan.fallbackLegs : null, legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", initiative: !!mo.initiative, keepResult: !!mo.keepResult, setParts: Array.isArray(mo.setParts) ? mo.setParts : null, hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], startedAt: Date.now(), baseForbiddenTargets: Array.isArray(mo.baseForbiddenTargets) ? mo.baseForbiddenTargets : null, tool: mo.tool ?? null, placement: mo.placement ?? null, window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null }; // 0-C4 (cyc2020): 長期タスクでも道具指定・設置位置を保持する (従来は脱落していた) / WINDOW-END-LONGTASK-SCOPE-01 (cyc2426): window 写しも保持する (saveLongTask の JSON 永続化に同梱され DP 往復でも落ちない)
   r.mission = null; clearPlanRecords(r); r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
   try { if (mo.tool) { applyRequestedTool(bot, owner, r, mo.tool); r.toolAppliedLegIdx = 0; } } catch {} // R-C4-1: 長期タスクでも指定道具を装備へ接続する (調達は plan の工程に任せ、ここでは装備のみ) / RG-6 (cyc2377): 開始時適用済みの印を立て、初回 tick での二重適用を防ぐ
   persistMission(bot, r, true); saveLongTask(bot, r);
@@ -6092,7 +6092,7 @@ system.runInterval(() => {
     }
     if (liqEsc && r.liquidEscape?.dest) { r.target = { ...r.liquidEscape.dest }; consumed = true; } // LIQUID-STAND-ESCAPE-01: 退避中は退避先へ固定
     if (!consumed && r.buildPlan && r.buildPlan.stage === "build") consumed = tickBuild(bot, p, r, ctx);
-    if (!consumed) {
+    if (!consumed && !liqEsc && !(move && (move.p || 0) >= 500) && typeof tickInitiative === "function") { try { if (tickInitiative(bot, p, r, ctx, scan, mode)) consumed = true; } catch {} } if (!consumed) { /* INITIATIVE-01 (v0.5.314): 指示が無い間の自発行動 */
       const effRaw = move || { act: mode === "stay" ? "stay_anchor" : "follow", id: "default" };
       const eff0 = mode === "stay" && effRaw.act === "idle_hover" ? { ...effRaw, act: "stay_anchor", id: "stay_anchor_override" } : effRaw; // stay時は気分アイドルよりアンカー維持を優先
       // ヒステリシス（非ミッション分岐のみ）: 前回行動を最低2サイクル保持し閾値振動を断つ。生命危機への切替は即時
@@ -6245,9 +6245,9 @@ world.afterEvents.entityHurt.subscribe((ev) => {
         } catch {}
       }
     }
-    else if (e.typeId === "minecraft:player") { const b = findBotEntity(e.id); if (b) { const wm = wmemOf(b); if (wm) wm.recordDanger(e.location, e.dimension.id, "owner_hurt", 1); try { const br2 = rt(b); br2.dangerCue = noteDangerCue(br2.dangerCue, { at: Date.now(), source: "owner_hurt", typeId: null, loc: { x: e.location.x, y: e.location.y, z: e.location.z }, dist: dist(b.location, e.location) }); } catch {} try { const br = rt(b); if (!br.partnercheckState) br.partnercheckState = createPartnerCheckState(); const bp = b.location, gr = gazeRotation(bp, { x: e.location.x, y: e.location.y + 1.4, z: e.location.z }); const cur = (() => { try { return b.getRotation(); } catch { return { x: 0, y: 0 }; } })(); let relYaw = gr.y - (cur?.y || 0); relYaw = ((relYaw + 540) % 360) - 180; const d3 = Math.hypot(e.location.x - bp.x, e.location.y - bp.y, e.location.z - bp.z); notePartnerCheck(br.partnercheckState, { ownerHurtEdge: true, isOwner: true, dist: d3, targetYawDeg: relYaw, targetPitchDeg: gr.x - (cur?.x || 0), working: !!br.work, falling: br.selfFalling === true, inWater: !!b.isInWater, ownerInFront: Math.abs(relYaw) < 12 && Math.abs(gr.x - (cur?.x || 0)) < 12 }, Date.now()); br.lastPartnerCheck = br.partnercheckState.lastRecord; } catch {} } }
+    else if (e.typeId === "minecraft:player") { const b = findBotEntity(e.id); if (b) { try { const ds2 = ev.damageSource?.damagingEntity; if (ds2 && ds2.typeId !== "minecraft:player" && ds2.id !== b.id) rt(b).assistTarget = { id: ds2.id, typeId: ds2.typeId, at: Date.now(), why: "owner_defend" }; } catch {} /* INITIATIVE-01: 主人を攻撃した相手を覚える (守る) */ const wm = wmemOf(b); if (wm) wm.recordDanger(e.location, e.dimension.id, "owner_hurt", 1); try { const br2 = rt(b); br2.dangerCue = noteDangerCue(br2.dangerCue, { at: Date.now(), source: "owner_hurt", typeId: null, loc: { x: e.location.x, y: e.location.y, z: e.location.z }, dist: dist(b.location, e.location) }); } catch {} try { const br = rt(b); if (!br.partnercheckState) br.partnercheckState = createPartnerCheckState(); const bp = b.location, gr = gazeRotation(bp, { x: e.location.x, y: e.location.y + 1.4, z: e.location.z }); const cur = (() => { try { return b.getRotation(); } catch { return { x: 0, y: 0 }; } })(); let relYaw = gr.y - (cur?.y || 0); relYaw = ((relYaw + 540) % 360) - 180; const d3 = Math.hypot(e.location.x - bp.x, e.location.y - bp.y, e.location.z - bp.z); notePartnerCheck(br.partnercheckState, { ownerHurtEdge: true, isOwner: true, dist: d3, targetYawDeg: relYaw, targetPitchDeg: gr.x - (cur?.x || 0), working: !!br.work, falling: br.selfFalling === true, inWater: !!b.isInWater, ownerInFront: Math.abs(relYaw) < 12 && Math.abs(gr.x - (cur?.x || 0)) < 12 }, Date.now()); br.lastPartnerCheck = br.partnercheckState.lastRecord; } catch {} } }
     else { // HUNT-CREDIT-01 (cyc2453): 被害者が Mob 等で加害者が Bot なら被弾台帳へ記録 (段2 の書き手A)
-      try { const srcId = ev.damageSource?.damagingEntity?.id ?? null; if (srcId && bots.has(srcId)) { const rr = bots.get(srcId); if (!(rr.huntHits instanceof Map)) rr.huntHits = new Map(); noteHuntHit(rr.huntHits, e.id, Date.now()); } } catch {}
+      try { const ds = ev.damageSource?.damagingEntity; if (ds && ds.typeId === "minecraft:player") { const b = findBotEntity(ds.id); if (b) { const br = rt(b); br.assistTarget = { id: e.id, typeId: e.typeId, at: Date.now(), why: "owner_attack" }; } } } catch {} /* INITIATIVE-01 (v0.5.314): 主人が攻撃した相手を覚える (加勢) */ try { const srcId = ev.damageSource?.damagingEntity?.id ?? null; if (srcId && bots.has(srcId)) { const rr = bots.get(srcId); if (!(rr.huntHits instanceof Map)) rr.huntHits = new Map(); noteHuntHit(rr.huntHits, e.id, Date.now()); } } catch {}
     }
   } catch {}
 });
@@ -6769,7 +6769,7 @@ function applyMissionCorrection(p, bot, r, o) {
   return true;
 }
 
-function startOrderFromParser(p, bot, r, o) { if (o && o.target && o.target.entity === "nearby") { const rs = resolveNearbyHuntTarget(bot, r); if (!rs) { say(p, bot, "攻撃する相手が、近くに見当たりません。相手の名前を言ってください", true); return; } o = { ...o, target: { ...o.target, entity: rs.id, name: rs.name } }; } if (o && o.kind === "return_home" && o.constraints?.condition && !homeOf(bot)) { say(p, bot, "拠点がまだ登録されていません。先に「ここを拠点にして」と言ってください。この指示は受けていません", true); return; } if (o && o.returnCondition) { const rc = o.returnCondition; o = { ...o }; delete o.returnCondition; const res0 = startOrderFromParser(p, bot, r, o); armReturnCondition(p, bot, r, rc); return res0; } // S304-004/010/011 (v0.5.305)
+function startOrderFromParser(p, bot, r, o) { try { if ((r.mission?.order?.initiative && (r.mission.status === "active" || r.mission.status === "suspended")) || r.longtask?.initiative) { if (r.longtask) abortLongTask(bot, null, r); if (r.mission) cancelMission(bot, p, r, true); try { noteFail(bot, "initiative:yield", new Error(o?.kind || "")); } catch {} } } catch {} /* INITIATIVE-01: 自発の作業は主人の指示で黙って譲る */ if (o && o.target && o.target.entity === "nearby") { const rs = resolveNearbyHuntTarget(bot, r); if (!rs) { say(p, bot, "攻撃する相手が、近くに見当たりません。相手の名前を言ってください", true); return; } o = { ...o, target: { ...o.target, entity: rs.id, name: rs.name } }; } if (o && o.kind === "return_home" && o.constraints?.condition && !homeOf(bot)) { say(p, bot, "拠点がまだ登録されていません。先に「ここを拠点にして」と言ってください。この指示は受けていません", true); return; } if (o && o.returnCondition) { const rc = o.returnCondition; o = { ...o }; delete o.returnCondition; const res0 = startOrderFromParser(p, bot, r, o); armReturnCondition(p, bot, r, rc); return res0; } // S304-004/010/011 (v0.5.305)
   // P5-R04: 訂正と判定できた発話だけ、mission ガード群より手前で差し替えへ分岐する。
   if (o && o.correctionOfMission) { return applyMissionCorrection(p, bot, r, o); }
   // 0-C2 (cycle1215): 条件付き注文は即時発行しない。条件を保持して保留し、その旨を返す。
@@ -7147,6 +7147,8 @@ function handleChatMessage(p, rawIn) {
   }
   // ①.45 倉庫 W2 (cyc1939): 整理の依頼は注文パーサーへ流さず倉庫整理へ直結する
   // cyc2330 0-C1 G6: 判定は chat_gate の gateWarehouseSort へ一本化 (否定・熟慮・条件・質問形では発火しない)
+  if (/^(預けた(物|もの)を?)?返して(ください|ほしい|くれ)?[。！!]?$|^預けた(物|もの)(を)?(返して|ちょうだい|ください)/.test(String(raw).trim()) && Array.isArray(r.heldForOwner) && r.heldForOwner.length) { system.run(() => { let tot = 0; for (const id of r.heldForOwner) tot += moveItems(invOf(bot), invOf(p), id, 9999); r.heldForOwner = null; say(p, bot, tot ? `預かっていた物を返しました（${tot}個）` : "預かっていた物は、もう手元にありません", true); try { noteFail(bot, "care:return_held", new Error(String(tot))); } catch {} }); return; } // CARE-01 (v0.5.315)
+  { const tg = initiativeToggle(raw); if (tg) { dps(bot, "cb_initiative", tg); if (tg === "off") { try { if (r.mission?.order?.initiative) cancelMission(bot, p, r, true); if (r.longtask?.initiative) abortLongTask(bot, null, r); } catch {} r.assistTarget = null; } system.run(() => say(p, bot, tg === "off" ? "分かりました。指示があるまで、自分からは動きません" : "分かりました。気づいたことは自分から片付けておきます", true)); try { noteFail(bot, "initiative:toggle", new Error(tg)); } catch {} return; } } // INITIATIVE-01 (v0.5.314)
   const whGate = gateWarehouseSort(raw);
   if (whGate.fire) {
     // WH-SCOPE-01 H4 (cyc2476): 単一箱指定のときは照準の箱だけを対象にする (解決できなければ全体整理へ落とさず明示して開始しない)
@@ -7861,4 +7863,160 @@ function gearPrefetch(p, bot, r, o, gearSeq) {
   try { noteFail(bot, "gear:set_plan", new Error(`${gearSeq.join(",")} mat=${mt.mat}x${mt.total} have=${have}`)); } catch {}
   startMission(bot, p, r, { kind: "gather", give: false, target: mt.mat, amount: mt.total, keepResult: true, setParts: gearSeq.map((g) => "minecraft:" + g), constraints: { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: [], returnTo: "owner", name: nameOfItem(mt.mat) });
   return true;
+}
+// ===== INITIATIVE-01 (v0.5.314): 気が利く自発行動 =====
+// 指示が無い間 (追従・おまかせ) に、判断核 initiative_math.decideInitiative が選んだ1つを実行する。
+//   加勢: 主人が攻撃した相手・主人を攻撃した相手を一緒に狙う (見えていて16以内、ペット・村人等は除外)
+//   主人の体力が低ければ食べ物を渡す / 実った作物の収穫 / 食料・木材・丸石の補充 / ツルハシ・たいまつの用意
+// 自発の作業は initiative 印つき。主人の指示が来たら黙って譲る。「勝手に動かないで」で止まり「自由に動いて」で戻る (cb_initiative)。
+const FOOD_RE = /(cooked_|bread|apple|carrot$|baked_potato|melon_slice|pumpkin_pie|cookie|_stew|_soup|sweet_berries|glow_berries|beef$|porkchop$|mutton$|chicken$|rabbit$|cod$|salmon$|dried_kelp)/;
+const FEED_PREF = ["minecraft:golden_apple", "minecraft:cooked_beef", "minecraft:cooked_porkchop", "minecraft:cooked_mutton", "minecraft:cooked_chicken", "minecraft:cooked_salmon", "minecraft:cooked_cod", "minecraft:bread", "minecraft:baked_potato", "minecraft:apple", "minecraft:carrot", "minecraft:melon_slice", "minecraft:cookie"];
+function initiativeEnabled(bot) { return dp(bot, "cb_initiative", "on") !== "off"; }
+function initiativeInv(bot) {
+  const inv = countInv(bot); let food = 0, logs = 0, planks = 0;
+  for (const [id, n] of Object.entries(inv)) { if (FOOD_RE.test(id) && !/rotten|spider_eye|poisonous|pufferfish/.test(id)) food += n; if (/_log$|_stem$/.test(id)) logs += n; if (/_planks$/.test(id)) planks += n; }
+  let free = 0; try { const c = invOf(bot); if (c) free = c.emptySlotsCount ?? 0; } catch {}
+  return { food, logs, planks, cobble: (inv["minecraft:cobblestone"] || 0) + (inv["minecraft:cobbled_deepslate"] || 0), torches: inv["minecraft:torch"] || 0, coal: (inv["minecraft:coal"] || 0) + (inv["minecraft:charcoal"] || 0), sticks: inv["minecraft:stick"] || 0,
+    hasPickaxe: Object.keys(inv).some((k) => /_pickaxe$/.test(k)), hasAxe: Object.keys(inv).some((k) => /_axe$/.test(k)), hasSword: Object.keys(inv).some((k) => /_sword$/.test(k)), free, raw: inv };
+}
+function tickAssist(bot, owner, r, mode) {
+  const a = r.assistTarget; if (!a) return false;
+  if (Date.now() - a.at > 10000) { r.assistTarget = null; return false; }
+  let e = null; try { e = world.getEntity(a.id); } catch {}
+  if (!e || !e.isValid || !e.location) { r.assistTarget = null; return false; }
+  let d = 99; try { d = dist(bot.location, e.location); } catch {}
+  const visible = d <= ASSIST_RANGE && entityVisible(bot, e, { noFov: true });
+  const busy = !!(r.mission && r.mission.status === "active");
+  if (!shouldAssist({ enabled: mode !== "stay", target: a, now: Date.now(), at: a.at, dist: d, visible, busy, hostilesPolicy: r.mission?.order?.constraints?.hostiles })) return false;
+  if (!r.assistNoted || r.assistNoted !== a.id) { r.assistNoted = a.id; try { noteFail(bot, "initiative:assist", new Error(`${a.typeId} ${a.why} d=${d.toFixed(1)}`)); } catch {} try { say(owner, bot, a.why === "owner_defend" ? "守ります" : "加勢します", false); } catch {} }
+  r.target = { ...e.location }; r.moveAct = "zap";
+  try { const dx = e.location.x - bot.location.x, dz = e.location.z - bot.location.z; bot.setRotation?.({ x: 0, y: Math.atan2(-dx, dz) * 180 / Math.PI }); } catch {}
+  if (d < 3.2) zapEntity(bot, r, e);
+  a.at = Math.max(a.at, Date.now() - 5000); // 戦っている間は覚え続ける (最大で最後の攻撃から10秒)
+  return true;
+}
+function initiativeBusy(r) { return !!((r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) || r.longtask || (r.sustain && r.sustain.phase !== "suspended") || r.buildPlan || r.pendingConditionOrder || r.whAfterCraft || r.work); }
+function tickInitiative(bot, owner, r, ctx, scan, mode) {
+  if (!owner) return false;
+  const en = initiativeEnabled(bot);
+  if (en && tickAssist(bot, owner, r, mode)) return true;
+  if (!en) return false;
+  try { if (mode !== "stay" && tickCare(bot, owner, r, ctx)) return true; } catch {} // CARE-01 (v0.5.315): 主人の世話と拠点の手入れ
+  try { if ((r.mission?.order?.initiative || r.longtask?.initiative) && mode === "follow" && owner.dimension.id === bot.dimension.id && dist(bot.location, owner.location) > 28) { if (r.longtask) abortLongTask(bot, null, r); if (r.mission) cancelMission(bot, owner, r, true); noteFail(bot, "initiative:leash", new Error("owner_far")); } } catch {} // 追従中の自発作業は主人から離れすぎたら切り上げる
+  const busy = initiativeBusy(r);
+  if (busy) { r.idleSince = 0; return false; }
+  const now = Date.now(); if (!r.idleSince) r.idleSince = now;
+  if (now - (r.initLastAt || 0) < 5000) return false; // 判断は5秒に1回
+  r.initLastAt = now;
+  let ownerDist = 99, ownerHpPct = null; try { ownerDist = owner.dimension.id === bot.dimension.id ? dist(bot.location, owner.location) : 99; } catch {} try { const h = hpOf(owner); ownerHpPct = h && h.max ? h.cur / h.max : null; } catch {}
+  const inv = initiativeInv(bot);
+  const seen = { animals: 0, trees: 0, crops: 0 };
+  try { seen.animals = [...(scan?.animals || []), ...(scan?.animalsLos || [])].filter((x) => x && x.location && dist(bot.location, x.location) <= 16 && /(cow|pig|chicken|sheep|rabbit)$/.test(x.typeId)).length; } catch {}
+  try { if (LOG_BLOCK_IDS.some((id) => scanCachePeek(r, id).state === "stale")) scanBlocksNear(bot, r, LOG_BLOCK_IDS); seen.trees = LOG_BLOCK_IDS.filter((id) => { const pk = scanCachePeek(r, id); return pk.state === "hit" && pk.loc && dist(bot.location, pk.loc) <= 16; }).length; } catch {}
+  try { const crops = Object.keys(CROP_DROPS); if (crops.some((id) => scanCachePeek(r, id).state === "stale")) scanBlocksNear(bot, r, crops); seen.crops = crops.filter((id) => { const pk = scanCachePeek(r, id); return pk.state === "hit" && pk.loc && dist(bot.location, pk.loc) <= 12; }).length; } catch {}
+  const dec = decideInitiative({ mode, enabled: en, busy, idleMs: now - r.idleSince, ownerPresent: true, ownerDist, danger: !!(ctx?.danger?.safetyNearestDist < 7 || ctx?.x?.bossNear), night: !!ctx?.env?.isNight, ownerHpPct, inv, seen, cool: r.initCool || {}, now });
+  if (!dec) return false;
+  r.initCool = { ...(r.initCool || {}), [dec.act]: now + (INIT_COOL_MS[dec.act] || 300000) };
+  try { noteFail(bot, "initiative:" + dec.act, new Error(dec.reason)); } catch {}
+  const mk = (kind, target, amount, name) => ({ kind, give: false, target, amount, keepResult: true, initiative: true, constraints: { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: [], returnTo: "owner", name });
+  switch (dec.act) {
+    case "feed_owner": {
+      const id = FEED_PREF.find((x) => (inv.raw[x] || 0) > 0) || Object.keys(inv.raw).find((x) => FOOD_RE.test(x) && /cooked_|bread|apple|baked/.test(x));
+      if (!id) return false;
+      const moved = deliverAmountToOwner(bot, owner, id, Math.min(3, inv.raw[id]));
+      if (moved > 0) say(owner, bot, `${dec.say}（${nameOfItem(id)}×${moved}）`, true);
+      return moved > 0;
+    }
+    case "harvest_crops": { say(owner, bot, dec.say, false); const crop = Object.keys(CROP_DROPS).find((id) => scanCachePeek(r, id).state === "hit"); if (!crop) return false; startMission(bot, owner, r, mk("gather", crop, 8, null), false); if (r.mission) r.mission.order.initiative = true; return true; }
+    case "gather_food": { const a = [...(scan?.animals || []), ...(scan?.animalsLos || [])].filter((x) => x && x.location && /(cow|pig|chicken|sheep|rabbit)$/.test(x.typeId)).sort((x, y) => dist(bot.location, x.location) - dist(bot.location, y.location))[0]; if (!a) return false; say(owner, bot, dec.say, false); startMission(bot, owner, r, mk("hunt", a.typeId, dec.amount || 2, null), false); if (r.mission) r.mission.order.initiative = true; return true; }
+    case "gather_logs": { say(owner, bot, dec.say, false); startMission(bot, owner, r, mk("gather", "log", dec.amount || 8, "原木"), false); if (r.mission) { r.mission.order.initiative = true; } return true; }
+    case "gather_cobble": { say(owner, bot, dec.say, false); startMission(bot, owner, r, mk("gather", "minecraft:cobblestone", dec.amount || 16, "丸石"), false); if (r.mission) r.mission.order.initiative = true; if (r.longtask) r.longtask.initiative = true; return true; }
+    case "craft_pickaxe": { say(owner, bot, dec.say, false); const t = inv.cobble >= 3 ? "minecraft:stone_pickaxe" : "minecraft:wooden_pickaxe"; startMission(bot, owner, r, mk("gather", t, 1, null), false); if (r.mission) r.mission.order.initiative = true; if (r.longtask) r.longtask.initiative = true; return true; }
+    case "craft_torches": { say(owner, bot, dec.say, false); startMission(bot, owner, r, mk("gather", "minecraft:torch", 8, "たいまつ"), false); if (r.mission) r.mission.order.initiative = true; if (r.longtask) r.longtask.initiative = true; return true; }
+  }
+  return false;
+}
+// ===== CARE-01 (v0.5.315): 主人の世話と拠点の手入れ (気が利く機能 第2弾) =====
+// 判断は care_math.decideCare (純粋)。ここは状態の読み取りと実行だけ。3 秒に 1 回、加勢の次に評価する。
+// 受け渡しは moveItems (スロットの ItemStack をそのまま動かし、耐久・エンチャント・名前を保つ)。
+function moveItems(from, to, typeId, n) {
+  let moved = 0; if (!from || !to) return 0;
+  for (let i = 0; i < from.size && moved < n; i++) {
+    let st = null; try { st = from.getItem(i); } catch {} if (!st || st.typeId !== typeId) continue;
+    const take = Math.min(st.amount, n - moved);
+    try {
+      if (take === st.amount) { const rest = from.transferItem(i, to); const left = rest ? rest.amount : 0; moved += take - left; if (left > 0) break; }
+      else { const part = st.clone(); part.amount = take; const rest = to.addItem(part); const got = take - (rest ? rest.amount : 0); if (got > 0) { const keep = st.clone(); keep.amount = st.amount - got; from.setItem(i, keep); moved += got; } if (rest) break; }
+    } catch { break; }
+  }
+  return moved;
+}
+function countsOf(cont) { const out = {}; if (cont) for (let i = 0; i < cont.size; i++) { let it = null; try { it = cont.getItem(i); } catch {} if (it) out[it.typeId] = (out[it.typeId] || 0) + it.amount; } return out; }
+function ownerToolsOf(owner) {
+  const out = []; const frac = (it) => { try { const d = it.getComponent("minecraft:durability"); const max = d?.maxDurability ?? d?.maxDamage; if (!d || !(max > 0)) return null; return Math.max(0, 1 - (d.damage || 0) / max); } catch { return null; } };
+  try { const eq = owner.getComponent("minecraft:equippable"); for (const sl of ["Mainhand", "Offhand", "Head", "Chest", "Legs", "Feet"]) { let it = null; try { it = eq?.getEquipment(EquipmentSlot[sl]); } catch {} if (!it) continue; const f = frac(it); if (f !== null) out.push({ typeId: it.typeId, frac: f, where: sl }); } } catch {}
+  try { const c = invOf(owner); if (c) for (let i = 0; i < c.size; i++) { let it = null; try { it = c.getItem(i); } catch {} if (!it) continue; const f = frac(it); if (f !== null) out.push({ typeId: it.typeId, frac: f, where: "inv", slot: i }); } } catch {}
+  return out;
+}
+function homeFurnaces(bot, r) {
+  const h = homeOf(bot); if (!h || h.dim !== bot.dimension.id) return [];
+  const now = Date.now();
+  if (!r.furnaceCells || now - (r.furnaceCellsAt || 0) > 30000) {
+    r.furnaceCellsAt = now; r.furnaceCells = [];
+    for (let dx = -8; dx <= 8; dx++) for (let dz = -8; dz <= 8; dz++) for (let dy = -3; dy <= 3; dy++) { let b = null; try { b = bot.dimension.getBlock({ x: Math.floor(h.x) + dx, y: Math.floor(h.y) + dy, z: Math.floor(h.z) + dz }); } catch {} if (b && /(^|:)(furnace|lit_furnace|blast_furnace|lit_blast_furnace|smoker|lit_smoker)$/.test(b.typeId)) r.furnaceCells.push({ x: b.location.x, y: b.location.y, z: b.location.z }); }
+  }
+  const out = [];
+  for (const c of r.furnaceCells) { try { const cont = bot.dimension.getBlock(c)?.getComponent("minecraft:inventory")?.container; if (!cont) continue; const inp = cont.getItem(0), fu = cont.getItem(1), outp = cont.getItem(2); out.push({ key: `${c.x},${c.y},${c.z}`, cell: c, cont, hasInput: !!inp, needFuel: !fu || fu.amount < 2, hasOutput: !!outp }); } catch {} }
+  return out;
+}
+function depositToHome(bot, r) {
+  // 自動整理の台帳 (WH-AUTO-01) の箱へ、カテゴリの合う箱を優先して入れる。台帳が無ければ拠点の周りを自動登録する。
+  let boxes = (r.warehouse?.boxes || []).filter((b) => b && b.role === "dest");
+  if (!boxes.length) { try { autoSetupWarehouse(null, bot, r); } catch {} boxes = (r.warehouse?.boxes || []).filter((b) => b && b.role === "dest"); }
+  const bc = invOf(bot); if (!bc || !boxes.length) return 0;
+  let moved = 0;
+  for (let i = 0; i < bc.size; i++) {
+    let st = null; try { st = bc.getItem(i); } catch {} if (!st || keepOnDeposit(st.typeId)) continue;
+    const cat = autoCategoryOf(st.typeId);
+    const order = [...boxes.filter((b) => b.category === cat), ...boxes.filter((b) => b.category !== cat)];
+    for (const b of order) { const got = warehouseContainerOf(bot, b); if (!got) continue; const n = moveItems(bc, got.cont, st.typeId, st.amount); moved += n; let left = null; try { left = bc.getItem(i); } catch {} if (!left || left.typeId !== st.typeId) break; }
+  }
+  return moved;
+}
+function replantAt(bot, r, loc, cropId) {
+  const seed = REPLANT_SEED[cropId]; if (!seed) return false;
+  const dim = bot.dimension; let below = null, cell = null; try { below = dim.getBlock({ x: loc.x, y: loc.y - 1, z: loc.z }); cell = dim.getBlock(loc); } catch {}
+  if (!below || below.typeId !== "minecraft:farmland" || !cell || cell.typeId !== "minecraft:air") return false;
+  const bc = invOf(bot); if (!bc || !(countInv(bot)[seed] > 0)) return false;
+  try { cell.setType(cropId); } catch { return false; }
+  try { consumeFrom(bc, seed, 1); } catch {}
+  try { if (!r.replantNoted || Date.now() - r.replantNoted > 60000) { r.replantNoted = Date.now(); noteFail(bot, "care:replant", new Error(`${cropId} ${loc.x},${loc.y},${loc.z}`)); } } catch {}
+  return true;
+}
+function tickCare(bot, owner, r, ctx) {
+  const now = Date.now(); if (now - (r.careAt || 0) < 3000) return false; r.careAt = now;
+  let ownerNear = false; try { ownerNear = owner.dimension.id === bot.dimension.id && dist(bot.location, owner.location) <= 6; } catch {}
+  const oc = invOf(owner), bc = invOf(bot);
+  const eq = (() => { const o = {}; try { const e = owner.getComponent("minecraft:equippable"); for (const sl of ["Head", "Chest", "Legs", "Feet"]) { let it = null; try { it = e?.getEquipment(EquipmentSlot[sl]); } catch {} o[sl] = it ? it.typeId : null; } } catch {} return o; })();
+  let homeNear = false; try { const h = homeOf(bot); homeNear = !!h && h.dim === bot.dimension.id && dist(bot.location, { x: h.x, y: h.y, z: h.z }) <= 16; } catch {}
+  const furn = homeNear ? homeFurnaces(bot, r) : [];
+  const dec = decideCare({ enabled: true, danger: !!(ctx?.danger?.safetyNearestDist < 7 || ctx?.x?.bossNear), now, cool: r.careCool || {}, warned: r.careWarned || {},
+    ownerNear, ownerDim: owner.dimension?.id, ownerY: owner.location?.y,
+    owner: ownerNear ? { free: oc?.emptySlotsCount ?? 99, counts: countsOf(oc), tools: ownerToolsOf(owner), equip: eq } : null,
+    me: { free: bc?.emptySlotsCount ?? 0, counts: countsOf(bc) }, home: { near: homeNear, furnaces: furn.map(({ key, hasInput, needFuel, hasOutput }) => ({ key, hasInput, needFuel, hasOutput })) } });
+  if (!dec) return false;
+  r.careCool = { ...(r.careCool || {}), [dec.act]: now + (CARE_COOL_MS[dec.act] || 120000) };
+  try { noteFail(bot, "care:" + dec.act, new Error(JSON.stringify({ ...dec, say: undefined }).slice(0, 160))); } catch {}
+  const give = (id, n) => moveItems(bc, oc, id, n);
+  switch (dec.act) {
+    case "give_spare_tool": { const n = give(dec.item, 1); if (n) say(owner, bot, `${nameOfItem(dec.worn)}が${dec.say}（${nameOfItem(dec.item)}）`, true); return n > 0; }
+    case "warn_tool": { r.careWarned = { ...(r.careWarned || {}), [dec.worn + "@" + dec.where]: true }; say(owner, bot, `${nameOfItem(dec.worn)}${dec.say}（${Math.round(dec.frac * 100)}%）`, true); return false; }
+    case "hold_junk": { let tot = 0; const names = []; for (const id of dec.items) { const n = moveItems(oc, bc, id, 9999); if (n) { tot += n; names.push(nameOfItem(id)); } } if (tot) say(owner, bot, `${dec.say}（${names.join("、")}）。要る時は「返して」と言ってください`, true); r.heldForOwner = [...new Set([...(r.heldForOwner || []), ...dec.items])]; return tot > 0; }
+    case "give_armor": { const n = give(dec.item, 1); if (n) say(owner, bot, `${dec.say}（${nameOfItem(dec.item)}）`, true); return n > 0; }
+    case "give_arrows": case "give_torches": case "share_food": { const n = give(dec.item, dec.n); if (n) say(owner, bot, `${dec.say}（${nameOfItem(dec.item)}×${n}）`, true); return n > 0; }
+    case "furnace_fuel": { const f = furn.find((x) => x.key === dec.key); if (!f) return false; const n = moveItems(bc, f.cont, dec.item, /coal/.test(dec.item) ? 8 : 16); if (n) say(owner, bot, dec.say, false); return n > 0; }
+    case "furnace_collect": { const f = furn.find((x) => x.key === dec.key); if (!f) return false; let it = null; try { it = f.cont.getItem(2); } catch {} if (!it) return false; const n = moveItems(f.cont, bc, it.typeId, it.amount); if (n) say(owner, bot, `${dec.say}（${nameOfItem(it.typeId)}×${n}）`, false); return n > 0; }
+    case "deposit_home": { const n = depositToHome(bot, r); if (n) say(owner, bot, `${dec.say}（${n}個）`, false); return n > 0; }
+  }
+  return false;
 }
