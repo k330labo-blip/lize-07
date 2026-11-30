@@ -533,6 +533,7 @@ export function advance(mission, observation) {
         if (s.unknownObs <= UNKNOWN_HOLD_OBS) {
           const hd = searchDirective(m, s, obs, "search_hold_unknown");
           if (hd) return hd;
+          if (obs?.mineLegReady && s.type === "gather_block") return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status }; // DIG-NO-SUSPEND-01 (v0.5.308): 潜行 leg が用意されていれば保留せず潜る (「保留しました」→潜行の不可解な告知を出さない)
           return suspend(m, "target_not_found");
         }
       } else s.unknownObs = 0;
@@ -546,6 +547,7 @@ export function advance(mission, observation) {
       const sd = searchDirective(m, s, obs, "search_expand");
       if (sd) return sd;
       if (obs?.canDigDown && s.type === "gather_block") return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status };
+      if (obs?.mineLegReady && s.type === "gather_block") return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status }; // DIG-NO-SUSPEND-01 (v0.5.308)
       return suspend(m, "target_not_found"); // 全段の輪を回り終えても無かった
     }
     case "return": {

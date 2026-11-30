@@ -3446,7 +3446,7 @@ function findMissionTarget(bot, r, scan, step, scanUnknown = false) {
   if (vp) return { found: true, kind: "block", loc: vp.loc, typeId: vp.typeId, detail: { state: "present", via: "vein" } }; } } catch {}
   { // 0-D1: block 候補は登録順でなく距離優先 (通常/深層は同一資源として横断比較する)
     const blockCands = [];
-    for (const s of sources) { if (s.kind !== "block") continue; const loc = scanBlockNear(bot, r, s.id); if (loc) blockCands.push({ loc, typeId: s.id }); else if (noteScanState(s.id)) return { found: false, detail: { state: "unknown" } }; }
+    let sawUnk = false; for (const s of sources) { if (s.kind !== "block") continue; const loc = scanBlockNear(bot, r, s.id); if (loc) blockCands.push({ loc, typeId: s.id }); else if (noteScanState(s.id)) sawUnk = true; } if (sawUnk && !blockCands.length) return { found: false, detail: { state: "unknown" } }; // CAVE-RAY-SCAN-01 (v0.5.308): 通常鉱石が未発見 (unknown) でも深層鉱石まで見てから返す (従来は先頭の源で打ち切り、深層の鉱石を見落としていた)
     const bp = veinPickNearest(blockCands, bot.location); if (bp) return { found: true, kind: "block", loc: bp.loc, typeId: bp.typeId, detail: { state: "present" } };
   }
   for (const s of sources) {
@@ -3894,7 +3894,7 @@ function tickBranchMine(bot, owner, r, ctx) {
   const pos = bot.location, dim = bot.dimension;
   const targetY = leg.depth;
   // LIQUID-STAND-ESCAPE-01: 液体の上/中から潜り始めない。乾いた立ち位置へ移ってから起点を作る
-  try { if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = findDryStand(dim, pos, 10); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {}
+  try { if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = findDryStand(dim, pos, 10); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {} if (typeof mineLegNoGain === "function" && mineLegNoGain(bot, r, leg)) { try { say(owner, bot, `${({ "group:cobble": "丸石", "group:logs": "原木", "group:planks": "板材" })[leg.item] || nameOfItem(leg.item) || "目当ての鉱石"}を探して15分掘り続けましたが、見つかりませんでした。作業を中止します`, true); } catch {} r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; try { if (r.longtask) abortLongTask(bot, null, r); else cancelMission(bot, owner, r, true); } catch {} return; } if (r.mineRelocTo) { const rl = r.mineRelocTo; if (Math.hypot(pos.x - rl.x, pos.z - rl.z) > 1.5 && Math.abs(pos.y - rl.y) < 6 && Date.now() - (r.mineRelocAt || (r.mineRelocAt = Date.now())) < 20000) { r.target = rl; return; } r.mineRelocTo = null; r.mineRelocAt = 0; } // KEEP-AT-IT-01 (v0.5.308): 掘り直しの場所へ移ってから再開 (20秒で着かなければその場で再開)
   const digAt = (x, y, z) => {
     let b = null; try { b = dim.getBlock({ x, y, z }); } catch {}
     // INSPECT P0 (v0.4.19): 未読セル (!b / 読み取り例外) は空洞ではない。"unknown" として区別し、降下・前進・掘削の根拠にしない
@@ -3929,7 +3929,7 @@ function tickBranchMine(bot, owner, r, ctx) {
       if (bu.lastAt && now > bu.lastAt) bu.totalMs += Math.min(now - bu.lastAt, 2000); // cycle0320-a13: cap-add (was discard >=2000ms, 30s cutoff unreachable)
       bu.lastAt = now;
       if (!bu.noted) { bu.noted = true; noteFail(bot, "branchmine:unknown", new Error(key)); }
-      if (bu.totalMs > 30000) { noteFail(bot, "branchmine:unknown_exhausted", new Error(key)); r.branchUnknownLeg = null; r.mineLeg = null; r.spiral = null; }
+      if (bu.totalMs > 30000) { noteFail(bot, "branchmine:unknown_exhausted", new Error(key)); r.branchUnknownLeg = null; if (!(typeof retryMineLeg === "function" && retryMineLeg(bot, r, leg, "unknown"))) { r.mineLeg = null; r.spiral = null; } }
     } catch {}
   };
   // M-1051-1 (cycle1153): hold 側の終了保証 (holdUnknown と同型)。
@@ -3951,7 +3951,7 @@ function tickBranchMine(bot, owner, r, ctx) {
       if (bh.lastAt && now > bh.lastAt) bh.totalMs += Math.min(now - bh.lastAt, 2000);
       bh.lastAt = now;
       if (!bh.noted) { bh.noted = true; noteFail(bot, "branchmine:hold", new Error(key)); }
-      if (bh.totalMs > 30000) { noteFail(bot, "branchmine:hold_exhausted", new Error(key)); r.branchHoldLeg = null; r.mineLeg = null; r.spiral = null; }
+      if (bh.totalMs > 30000) { noteFail(bot, "branchmine:hold_exhausted", new Error(key)); r.branchHoldLeg = null; if (!(typeof retryMineLeg === "function" && retryMineLeg(bot, r, leg, "hold"))) { r.mineLeg = null; r.spiral = null; } }
     } catch {}
   };
   // SPIRAL-GATEHOLD-NOEXIT 是正 (cycle1421, a08実測 F2): 段移動の tunnel ゲート hold には累計時計が無く、
@@ -3968,7 +3968,7 @@ function tickBranchMine(bot, owner, r, ctx) {
       if (bg.lastAt && now > bg.lastAt) bg.totalMs += Math.min(now - bg.lastAt, 2000); // cycle0320-a13: cap-add (same as holdHeld)
       bg.lastAt = now;
       if (!bg.noted) { bg.noted = true; noteFail(bot, "branchmine:gate_hold", new Error(key)); }
-      if (bg.totalMs > 30000) { noteFail(bot, "branchmine:gate_hold_exhausted", new Error(key)); r.branchGateLeg = null; r.mineLeg = null; r.spiral = null; }
+      if (bg.totalMs > 30000) { noteFail(bot, "branchmine:gate_hold_exhausted", new Error(key)); r.branchGateLeg = null; if (!(typeof retryMineLeg === "function" && retryMineLeg(bot, r, leg, "gate_hold"))) { r.mineLeg = null; r.spiral = null; } }
     } catch {}
   };
   // SPIRAL F1 是正 (cycle1443, a07実測 390/390 到達不能): 完了分岐は降下ガード (pos.y > targetY+2) の内側にだけあり、
@@ -3996,7 +3996,7 @@ function tickBranchMine(bot, owner, r, ctx) {
     const upKey = `up:${leg.item || ""}@${leg.depth ?? ""}`;
     const upActive = !!(r.spiral && r.spiral.up && r.spiral.key === upKey);
     if (Number.isFinite(targetY) && (upActive || (Number.isFinite(bandMin) && fy0 < bandMin && fy0 < targetY - 1))) {
-      const upCell = (st0, k) => { const o = st0.cyc[((k % 4) + 4) % 4]; return { x: st0.x0 + o[0], y: st0.y0 + k, z: st0.z0 + o[1] }; };
+      const upCell = (st0, k) => { const n0 = st0.cyc.length; const o = st0.cyc[((k % n0) + n0) % n0]; /* SPIRAL-3X3-01 (v0.5.308): 周期は cyc の長さ (3×3=8) */ return { x: st0.x0 + o[0], y: st0.y0 + k, z: st0.z0 + o[1] }; };
       const anchorUp = () => { const cyc = typeof spiralCycle === "function" ? spiralCycle("cw", 0) : [[0, 0], [1, 0], [1, 1], [0, 1]]; return { up: true, key: upKey, cyc, x0: Math.floor(pos.x) - cyc[0][0], z0: Math.floor(pos.z) - cyc[0][1], y0: fy0, k: 0 }; };
       let st = upActive ? r.spiral : null;
       if (!st) st = r.spiral = anchorUp();
@@ -4050,13 +4050,13 @@ function tickBranchMine(bot, owner, r, ctx) {
     if (st.k >= total) { const h = spiralHeading(st, total); r.mineDir = { x: h[0], z: h[1] }; r.spiral = null; applyReSteer(); /* 到達: この tick は前方掘りへ落とす */ }
     else {
       for (const c of spiralDigCells(st, st.k + 1)) { // 頭上→足元の順 (順序がゲート成立の要)
-        if (lavaNear(dim, c)) { r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; }
+        if (lavaNear(dim, c)) { if (!(typeof retryMineLeg === "function" && retryMineLeg(bot, r, leg, "spiral_lava"))) r.mineLeg = null; r.spiral = null; if (!r.mineLeg || !r.mineRelocTo) r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // KEEP-AT-IT-01 (v0.5.308): 溶岩に当たったら場所を変えて掘り直す (即座に畳まない)
         const res = digAt(c.x, c.y, c.z);
         if (res === "tool") { r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // cycle0922: 道具不足は方向転換では解けないため leg を畳む (toolNeed は tickWork が記録)
         if (res === "unknown") { holdUnknown(); return; }
         if (res === "held") { holdHeld(); return; } // M-1051-1 (cycle1153)
         if (res === "liquid") { r.spiral = null; r.liquidRelocs = (r.liquidRelocs || 0) + 1; const ds = r.liquidRelocs <= 3 ? findDryStand(dim, { x: pos.x + (Math.floor(pos.x) - c.x) * 4, y: pos.y, z: pos.z + (Math.floor(pos.z) - c.z) * 4 }, 10) : null; if (ds) { r.target = ds; return; } } // LIQUID-STAND-ESCAPE-01: 螺旋の先が液体なら液体から離れた場所で起点を作り直す (最大3回)
-        if (res === "blocked" || res === "liquid") { r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // 原点固定の螺旋では方向転換が無意味なため leg を畳み既存中断経路へ
+        if (res === "blocked" || res === "liquid") { if (!(typeof retryMineLeg === "function" && retryMineLeg(bot, r, leg, "spiral_" + res))) r.mineLeg = null; r.spiral = null; if (!r.mineLeg || !r.mineRelocTo) r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // KEEP-AT-IT-01 (v0.5.308): 場所を変えて螺旋を作り直す / 原点固定の螺旋では方向転換が無意味なため leg を畳み既存中断経路へ
         if (res === "digging") { let bb = null; try { bb = dim.getBlock(c); } catch {} if (!bb || bb.typeId !== "minecraft:air") { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } // 掘り切れていない: 次 tick 持ち越し、移動しない
       }
       const step = spiralStepCell(st, st.k + 1);
@@ -4097,7 +4097,7 @@ function tickBranchMine(bot, owner, r, ctx) {
         if (!r.resteerGuard || r.resteerGuard.legKey !== lk) r.resteerGuard = createGuardState(lk);
         const rb = recordBlocked(r.resteerGuard, { legKey: lk, dir: d, kind: res, now: Date.now(), count: countOfGroup(countInv(bot), leg.item) });
         r.resteerGuard = rb.state;
-        if (rb.shouldFold) { noteFail(bot, "branchmine:blocked_exhausted", new Error(`${leg.item || ""}@${leg.depth ?? ""}`)); r.resteerGuard = null; r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; }
+        if (rb.shouldFold) { noteFail(bot, "branchmine:blocked_exhausted", new Error(`${leg.item || ""}@${leg.depth ?? ""}`)); r.resteerGuard = null; if (!(typeof retryMineLeg === "function" && retryMineLeg(bot, r, leg, "blocked"))) { r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; } return; }
       } catch {}
       r.mineDir = { x: d.z, z: -d.x }; applyReSteer(); return;
     }
@@ -5311,7 +5311,7 @@ function tickMission(bot, owner, ctx, scan) {
           // 「探し尽くした」とし、absent 確定 → 潜行へ進む (Step 3b の規則はゲート側で従来どおり効く)。
           const sc = step.searchCenter || bot.location;
           const sr = regionOf(sc.x, sc.z);
-          searchExhausted = surveyDone(surveys.get(surveyKeyOf(bot.dimension.id, sr.rx, sr.rz))) || mineSurfaceTimedOut(bot, r, step); // S304-001/69 (v0.5.305): 開始区画の調査完了は見回し被覆が揃うまで立たず、区画探索で歩き回ると永遠に潜行へ移らなかった。地表探索に時間上限を設ける
+          searchExhausted = surveyDone(surveys.get(surveyKeyOf(bot.dimension.id, sr.rx, sr.rz))) || (typeof mineSurfaceTimedOut === "function" && mineSurfaceTimedOut(bot, r, step)); // S304-001/69 (v0.5.305): 開始区画の調査完了は見回し被覆が揃うまで立たず、区画探索で歩き回ると永遠に潜行へ移らなかった。地表探索に時間上限を設ける
         } else {
           searchExhausted = !nextExploreRegion(bot.dimension.id, step.searchCenter || bot.location, bot.location, r.exploreSkip);
         } if (!searchExhausted) searchExhausted = searchStuck(bot, r, step); // S304-001 (v0.5.305): 区画探索の停滞監視 (所持が増えず起点16ブロック圏から出られないまま150秒→探し尽くした扱いで既存出口へ。観測数上限1900/20000はベンチ1本に届かない)
@@ -5330,7 +5330,7 @@ function tickMission(bot, owner, ctx, scan) {
   } catch {}
   const wCand = buildWithdrawCandidate(bot, r, m, step);
   const obs = {
-    canDigDown, digEager,
+    canDigDown, digEager, mineLegReady: !!(r.mineLeg && searchExhausted && !r.mineLeg.plain), // DIG-NO-SUSPEND-01 (v0.5.308): 長期タスクの潜行 leg は探し尽くしたら保留でなく dig 指示へ
     regionSearch, searchExhausted,
     invCounts, kills: r.missionKills || 0, nearestDist, gotoHoriz, gotoDy,
     dangerDist: ctx.danger.safetyNearestDist, pos: posSnap, dim: dimSnap,
@@ -7446,6 +7446,31 @@ function visibleWindowScan(bot, r, typeIds) {
     r.vwScan[id] = { at: now, loc };
     if (loc) { try { noteSurveyObservation(dim.id, loc, id); } catch {} }
   }
+  // CAVE-RAY-SCAN-01 (v0.5.308): 窓 (±8) の外でも、目から光線が届く (=見えている) ブロックは見つける。
+  // 地下で広い空洞に出た時、空洞の壁の鉱石を見ないまま掘り進めていた。光線の最初の当たりだけを使うので X 線にならない。
+  const missing = [...want].filter((id) => !r.vwScan[id].loc);
+  if (missing.length && typeof dim.getBlockFromRay === "function") {
+    try {
+      const hits = rayVisibleScan(bot, new Set(missing));
+      for (const id of missing) { const h = hits[id]; if (h) { r.vwScan[id] = { at: now, loc: h, via: "ray" }; try { noteSurveyObservation(dim.id, h, id); } catch {} } }
+    } catch {}
+  }
+}
+const RAY_SCAN_DIST = 24, RAY_YAW_N = 16, RAY_PITCHES = [-60, -35, -15, 0, 15, 35, 60];
+function rayVisibleScan(bot, want) {
+  const dim = bot.dimension, eye = { x: bot.location.x, y: bot.location.y + 1.6, z: bot.location.z };
+  const best = {};
+  for (const pd of RAY_PITCHES) for (let i = 0; i < RAY_YAW_N; i++) {
+    const yaw = (i / RAY_YAW_N) * Math.PI * 2, pr = pd * Math.PI / 180;
+    const dir = { x: Math.cos(pr) * Math.cos(yaw), y: Math.sin(pr), z: Math.cos(pr) * Math.sin(yaw) };
+    let hit = null; try { hit = dim.getBlockFromRay(eye, dir, { maxDistance: RAY_SCAN_DIST, includeLiquidBlocks: false, includePassableBlocks: false }); } catch {}
+    const b = hit?.block; if (!b || !want.has(b.typeId)) continue;
+    const loc = { x: b.location.x, y: b.location.y, z: b.location.z };
+    const d = Math.hypot(loc.x + 0.5 - eye.x, loc.y + 0.5 - eye.y, loc.z + 0.5 - eye.z);
+    if (!best[b.typeId] || d < best[b.typeId].d) best[b.typeId] = { ...loc, d };
+  }
+  const out = {}; for (const k of Object.keys(best)) out[k] = { x: best[k].x, y: best[k].y, z: best[k].z };
+  return out;
 }
 function visibleWindowHit(bot, r, typeId) {
   const m = r.vwScan && r.vwScan[typeId];
@@ -7493,13 +7518,16 @@ function wearToolFor(bot, owner, r, blockTypeId) {
 }
 // S304-001/69 (v0.5.305): 鉱石 leg の地表探索の時間上限。対象が見つからない (unknown は「未発見」の常態で、不在は確定しない設計) まま
 // 一定時間たったら探し尽くした扱いにして潜行 (tickBranchMine) へ渡す。目標深度より十分上にいる深い鉱石は短く切り上げる。
-const MINE_SURFACE_SEARCH_MS = 60000, MINE_SURFACE_SEARCH_DEEP_MS = 20000;
+const MINE_SURFACE_SEARCH_MS = 30000, MINE_SURFACE_SEARCH_DEEP_MS = 5000; // v0.5.308: 60秒/20秒 → 30秒/5秒 (地表で見える分は窓走査・光線走査で最初の数秒に見つかる。木の後に潜るまでの待ちが長かった)
 function mineSurfaceTimedOut(bot, r, step) {
   const now = Date.now(), key = `${bot.dimension.id}|${step.target}|${r.mission?.id ?? ""}`;
   const w = r.mineSurface;
+  if (w && w.key === key && w.fired) return true; // 一度地下へ渡したらこのミッション中は戻さない (1個採るたびに地表探索へ戻って水平移動していた)
   if (!w || w.key !== key || (step.have || 0) !== w.have) { r.mineSurface = { key, have: step.have || 0, at: now }; return false; }
   const deep = r.mineLeg && Number.isFinite(r.mineLeg.depth) && bot.location.y > r.mineLeg.depth + 10;
-  if (now - w.at < (deep ? MINE_SURFACE_SEARCH_DEEP_MS : MINE_SURFACE_SEARCH_MS)) return false;
+  const shallow = /(stone|cobble|deepslate|granite|diorite|andesite|tuff)$/.test(String(step.target || "")); // 石は土の直下にある
+  if (now - w.at < ((deep || shallow) ? MINE_SURFACE_SEARCH_DEEP_MS : MINE_SURFACE_SEARCH_MS)) return false;
+  w.fired = true;
   if (!w.noted) { w.noted = true; try { noteFail(bot, "mission:surface_search_timeout", new Error(`${step.target} y=${Math.floor(bot.location.y)}`)); } catch {} }
   return true;
 }
@@ -7540,4 +7568,38 @@ function surfaceExitTarget(bot, owner, r) {
   for (let dx = -6; dx <= 6; dx++) for (let dz = -6; dz <= 6; dz++) { const ty = topAt(bx + dx, bz + dz); if (ty === null || ty >= by) continue; const d = Math.hypot(dx, dz); if (!col || d < col.d) col = { x: bx + dx, z: bz + dz, d }; }
   if (col) return { x: col.x + 0.5, y: p.y, z: col.z + 0.5 }; // 空へ抜ける柱の真下へ (着けば次の判断で上がる)
   return { x: p.x, y: surf + 2, z: p.z }; // 抜け道なし: 真上へ (clearPathAhead が真上を掘る)
+}
+// KEEP-AT-IT-01 (v0.5.308): 潜行 leg を「すぐ投げ出さない」。溶岩・岩盤・落下ブロック (砂・砂利) の保持・未読が続いた時、
+// 従来は leg を畳んで既存の中断経路 (長期タスク中断) へ落としていた。所持が増えるまでに最大 MINE_RETRY_MAX 回は
+// 場所 (乾いた足場 6 ブロック先) と方向を変えて掘り直す。採れたら回数を戻す。道具不足は場所では解けないので対象外。
+const MINE_RETRY_MAX = 6;
+function retryMineLeg(bot, r, leg, why) {
+  try {
+    if (!r.mineLeg) return false;
+    const key = `${leg?.item || ""}@${leg?.depth ?? ""}`, cnt = countOfGroup(countInv(bot), leg?.item);
+    const mr = (r.mineRetry && r.mineRetry.key === key) ? r.mineRetry : (r.mineRetry = { key, n: 0, cnt });
+    if (cnt > mr.cnt) { mr.n = 0; mr.cnt = cnt; }
+    if (mr.n >= MINE_RETRY_MAX) { noteFail(bot, "branchmine:retry_exhausted", new Error(`${key} ${why}`)); r.mineRetry = null; return false; }
+    mr.n++;
+    const d0 = r.mineDir || { x: 1, z: 0 }; const turns = [{ x: -d0.z, z: d0.x }, { x: -d0.x, z: -d0.z }, { x: d0.z, z: -d0.x }];
+    const nd = turns[(mr.n - 1) % turns.length]; r.mineDir = nd; r.spiral = null; r.resteerGuard = null;
+    const p = bot.location; let ds = null;
+    try { ds = findDryStand(bot.dimension, { x: p.x + nd.x * 6, y: p.y, z: p.z + nd.z * 6 }, 6); } catch {}
+    r.mineRelocTo = ds || null; if (ds) r.target = ds;
+    noteFail(bot, "branchmine:retry", new Error(`${key} ${why} #${mr.n}`));
+    return true;
+  } catch { return false; }
+}
+// KEEP-AT-IT-01 (v0.5.308): 潜行 leg の上限は「掘れている間は続ける、ただし対象が1個も増えないまま15分」。
+// 掘削の成功は進捗に数えるため (F1)、レアな鉱石 (古代の残骸など) でも途中で投げ出さないが、永久には掘らない。
+const MINE_LEG_NO_GAIN_MS = 900000;
+function mineLegNoGain(bot, r, leg) {
+  try {
+    const key = `${leg?.item || ""}#${r.longtask ? r.longtask.legIdx : (r.mission?.id ?? "")}`, now = Date.now(), cnt = countOfGroup(countInv(bot), leg?.item); // 深度違いで作り直されても同じ leg として数える
+    const g = r.mineGain;
+    if (!g || g.key !== key || cnt > g.cnt) { r.mineGain = { key, cnt, at: now }; return false; }
+    if (now - g.at < MINE_LEG_NO_GAIN_MS) return false;
+    r.mineGain = null; r.mineNoGainFor = key; noteFail(bot, "branchmine:no_gain_15min", new Error(key));
+    return true;
+  } catch { return false; }
 }

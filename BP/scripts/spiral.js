@@ -28,15 +28,20 @@
 export const SPIRAL = {
   // 時計回り (上から見て +x → +z → -x → -z) と反時計回りの角列
   CYCLES: {
-    cw: [[0, 0], [1, 0], [1, 1], [0, 1]],
-    ccw: [[0, 0], [0, 1], [1, 1], [1, 0]],
+    // SPIRAL-3X3-01 (v0.5.308): 2×2 (1周4段) から 3×3 外周 (1周8段・中心柱つき) へ。
+    // 2×2 では移る瞬間の頭上 (足元+2) を開けると各柱の 4 セル中 3 セルが空洞になり、階段ではなく
+    // 薄い床が点在する縦穴に見えていた (実機報告)。8段周期なら足元+2 を開けても各柱は 8 セル中 3 セルだけが空き、
+    // 中心柱の周りを回る螺旋階段の形が残る。
+    cw: [[0, 0], [1, 0], [2, 0], [2, 1], [2, 2], [1, 2], [0, 2], [0, 1]],
+    ccw: [[0, 0], [0, 1], [0, 2], [1, 2], [2, 2], [2, 1], [2, 0], [1, 0]],
   },
 };
 
 export function spiralCycle(chirality = "cw", phase = 0) {
   const base = SPIRAL.CYCLES[chirality] || SPIRAL.CYCLES.cw;
   const out = [];
-  for (let i = 0; i < 4; i++) out.push(base[(i + phase) % 4]);
+  const n = base.length;
+  for (let i = 0; i < n; i++) out.push(base[(i + phase) % n]);
   return out;
 }
 
@@ -56,7 +61,7 @@ export function spiralStepsTotal(state) {
 // ステップ k の足元セル { x, y, z }
 export function spiralStepCell(state, k = state.k) {
   const cyc = spiralCycle(state.chirality, state.phase);
-  const [dx, dz] = cyc[k % 4];
+  const [dx, dz] = cyc[k % cyc.length];
   return { x: state.x0 + dx, y: state.y0 - k, z: state.z0 + dz };
 }
 
@@ -104,7 +109,7 @@ export function chooseSpiralVariant({ y0, targetY, wantDir = null }) {
   const K = Math.max(0, y0 - targetY);
   let best = null;
   for (const chirality of ["cw", "ccw"]) {
-    for (let phase = 0; phase < 4; phase++) {
+    for (let phase = 0; phase < SPIRAL.CYCLES[chirality].length; phase++) {
       const st = { x0: 0, z0: 0, y0, targetY, chirality, phase, k: K };
       const h = spiralHeading(st, K);
       const score = wantDir ? (h[0] * wantDir[0] + h[1] * wantDir[1]) : 0;
