@@ -10,6 +10,7 @@ Minecraft 統合版（Bedrock）のアドオンです。言葉で指示すると
 
 - [Lize-07_v0.5.319.mcaddon をダウンロード](https://github.com/k330labo-blip/lize-07/raw/refs/heads/main/Lize-07_v0.5.319.mcaddon)
 - 過去の版は [Tags](https://github.com/k330labo-blip/lize-07/tags) からたどれます（各タグの時点のファイル一式が入っています）
+- **注意（v0.5.319 以降）**: 移動に SimulatedPlayer（GameTest）を使うため、ワールド設定の実験項目で **Beta APIs** を有効にしてください。有効でない場合、地表移動は行われません。
 
 ## プロトタイプ版について（v0.5.319）
 
