@@ -145,6 +145,7 @@ const MATERIAL_DEFS = [
   ["mutton", "item", "羊肉", ["羊肉"]],
   ["egg", "item", "卵", ["卵"]],
   ["milk_bucket", "item", "牛乳", ["牛乳", "ミルク"]],
+  ["glow_berries", "item", "グロウベリー", ["グロウベリー", "グローベリー", "光るベリー"]], // S304-013 (v0.5.305): 索引に無く言葉遊び応答へ横取りされていた
   ["bread", "item", "パン", ["パン"]],
   ["honey_bottle", "item", "ハチミツ", ["ハチミツ", "蜂蜜", "はちみつ"]],
   // 道具・設備（作る系の対象）
@@ -1255,7 +1256,41 @@ function gearEnumCountOf(text, fromIndex) {
  *         constraints:{hostiles:'ignore'|'engage'|'avoid'|'default', dimension?, biome?},
  *         sideTasks:[{target, amount}], returnTo:'owner'|'home', raw }
  */
+// S304 (v0.5.305): 入口の前処理。中身の解析は parseOrderCore (従来の parseOrder 本体) が行う。
+//  - S304-004: 対象なしの「攻撃して/倒して/狩って/やっつけて」は近くの相手への狩猟 (entity "nearby" を main が実体へ解決)
+//  - S304-007: 「水/溶岩を汲んで」はバケツ充填の採取注文へ読み替える (QA・素材索引の「溶岩」「水」へ落ちない)
+//  - S304-011: 「<作業>、<条件>たら戻って」は作業を今始め、帰還に条件を付ける (returnCondition)
+const BARE_ATTACK_RE = /^(?:あいつを|そいつを|あれを|それを|近くの(?:やつ|奴|敵|動物|モブ)を)?(?:攻撃して|攻撃しろ|倒して|倒せ|狩って|狩れ|やっつけて|やっつけろ)(?:ください|下さい|きて|こい)?(?:よ|ね)?[。！!]?$/;
+const FILL_WORD_RE = /^(水|溶岩|マグマ)を(?:バケツ(?:で|に)?)?(?:(\d+|[一二三四五六七八九十]+)\s*(?:個|杯|つ)\s*)?(?:汲んで|くんで|すくって|掬って|汲んできて|入れて|ください)(?:ください|下さい|きて)?[。！!]?$/;
+const TRAIL_RETURN_RE = /^(.+?)[、,。]\s*([^、。]{2,16}?(?:なったら|になったら|降ったら|やんだら|止んだら|たら))\s*((?:(?:拠点|家)に)?(?:戻って|帰って|帰還して|戻ってきて|帰ってきて)(?:ください|下さい)?)(?:ね|よ)?[。！!]?$/;
 export function parseOrder(input, opts = null) {
+  try {
+    const raw0 = String(input ?? "").trim();
+    if (BARE_ATTACK_RE.test(raw0)) return { kind: "hunt", target: { item: null, block: null, entity: "nearby", name: "近くの相手" }, allowOnly: null, amount: null, amountMeta: null, constraints: { hostiles: "default" }, sideTasks: [], negations: [], unresolved: [], caps: [], tool: null, placement: null, returnTo: "owner", raw: raw0 };
+    const fm = raw0.match(FILL_WORD_RE);
+    if (fm) {
+      const item = fm[1] === "水" ? "water_bucket" : "lava_bucket";
+      const n = fm[2] ? (parseNumberToken(fm[2]) ?? 1) : null;
+      if (n === 0) return { kind: "clarify", target: null, amount: null, constraints: { hostiles: "default" }, sideTasks: [], negations: [], unresolved: [{ slot: "amount", reason: "zero_amount" }], caps: [], returnTo: "owner", raw: raw0 };
+      return { kind: "gather", target: { item, block: null, entity: null, name: item === "water_bucket" ? "水入りバケツ" : "溶岩バケツ" }, allowOnly: null, amount: n, amountMeta: n ? { perRun: n, repeats: null, relative: false, corrected: false } : null, constraints: { hostiles: "default" }, sideTasks: [], negations: [], unresolved: [], caps: [], tool: null, placement: null, returnTo: "owner", raw: raw0 };
+    }
+    const tr = raw0.match(TRAIL_RETURN_RE);
+    if (tr && !/[？?]/.test(raw0)) {
+      const head = tr[1].trim();
+      if (scanMentions(head, [MATERIAL_INDEX, ENTITY_INDEX]).length && !extractConditionPrefix(head)) {
+        const o = parseOrderCore(head, null);
+        if (o && (o.kind === "gather" || o.kind === "hunt" || o.kind === "build") && !o.constraints?.condition) {
+          const { kind, role } = conditionKindRoleOf(tr[2]);
+          o.returnCondition = { raw: tr[2], kind, role: role === "window" ? "start" : role };
+          o.raw = raw0;
+          return o;
+        }
+      }
+    }
+  } catch {}
+  return parseOrderCore(input, opts);
+}
+function parseOrderCore(input, opts = null) {
   const raw = String(input ?? "");
   let text = normalize(raw);
   const irNeg = Array.isArray(opts?.ir?.negations) ? opts.ir.negations : null; void irNeg; const irNormMismatch = !!(opts?.ir && typeof opts.ir.normalized === "string" && opts.ir.normalized !== text); void irNormMismatch; // R01 U3a (cyc2593): IR受け口・保持のみ
@@ -1379,7 +1414,11 @@ export function parseOrder(input, opts = null) {
           });
           const hasNonTailQty = rawQty.slice(0, -1).some((v) => v != null);
           if (!hasNonTailQty) {
-            if (/(\d+|[一二三四五六七八九十]+)\s*(個|つ)/.test(text.slice(first.start, winEnd))) pure = false;
+            // S304-003 (v0.5.305): 末尾だけの個数「ヘルメットとブーツを2個」は各部位その個数として受ける
+            // (従来は通常経路へ譲り、後続部位と個数が脱落してヘルメット1個になっていた)
+            const tailN = rawQty[rawQty.length - 1];
+            if (tailN != null) { partCounts = distinct.map(() => tailN); if (tailN === 0) partQtyZero = true; }
+            else if (/(\d+|[一二三四五六七八九十]+)\s*(個|つ)/.test(text.slice(first.start, winEnd))) pure = false;
           } else {
             const byPid = new Map();
             mentions.forEach((m, k) => { if (!byPid.has(m.pid)) byPid.set(m.pid, rawQty[k] ?? 1); });

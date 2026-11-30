@@ -24,7 +24,7 @@ export const FILL_ALT_MEDIA = {
 export function fillDefOf(itemId) {
   try {
     if (typeof itemId !== "string") return null;
-    return FILL_DEFS[itemId] || null;
+    return FILL_DEFS[itemId] || FILL_DEFS[itemId.includes(":") ? itemId : "minecraft:" + itemId] || null; // S304-005 (v0.5.305): 注文由来の素の ID ("milk_bucket") でも充填として扱う (従来は null で通常採取へ落ちていた)
   } catch { return null; }
 }
 

@@ -263,7 +263,8 @@ export const SOURCING = {
     { kind: "block", id: "minecraft:sweet_berry_bush", yield: [1, 3], dropItem: "minecraft:sweet_berries", process: null, where: { dim: "overworld", biome: "taiga", note: "成熟した茂みから。茂みに入るとチクチク痛い" } },
   ] },
   "minecraft:glow_berries": { item: "minecraft:glow_berries", name: "グロウベリー", aliases: ["グロウベリー", "glow_berries"], priority: 4, sources: [
-    { kind: "block", id: "minecraft:cave_vines", yield: [1, 1], dropItem: "minecraft:glow_berries", process: null, where: { dim: "overworld", biome: "lush_caves", note: "緑豊かな洞窟の天井ツタ。光源にもなる" } },
+    { kind: "block", id: "minecraft:cave_vines_body_with_berries", yield: [1, 1], dropItem: "minecraft:glow_berries", process: null, where: { dim: "overworld", biome: "lush_caves", note: "緑豊かな洞窟の天井ツタ。光源にもなる" } }, // S304-013 (v0.5.305): 統合版の実ID。実の無い cave_vines は何も落とさない
+    { kind: "block", id: "minecraft:cave_vines_head_with_berries", yield: [1, 1], dropItem: "minecraft:glow_berries", process: null, where: { dim: "overworld", biome: "lush_caves", note: "緑豊かな洞窟の天井ツタ。光源にもなる" } },
   ] },
   "minecraft:cocoa_beans": { item: "minecraft:cocoa_beans", name: "カカオ豆", aliases: ["カカオ", "cocoa"], priority: 4, sources: [
     { kind: "block", id: "minecraft:cocoa", yield: [2, 3], dropItem: "minecraft:cocoa_beans", process: null, where: { dim: "overworld", biome: "jungle", note: "ジャングル原木の側面に実る。成熟（橙色）で2-3個" } },

@@ -89,7 +89,7 @@ export const GROUPS = { "group:logs": LOG_ITEMS, "group:planks": PLANK_ITEMS, "g
 // GROUP-ALIAS-01 (v0.5.304, LizeBench 修正3 の統合): 総称の素の名前 (例: 長期タスク・ミッションの "log") を group: へ寄せる。
 // 数え・消費・生成の全てがこの1か所を通る (素の "log" を inv["log"] として引くと 0 になっていた)。実在の ID はそのまま返す。
 const GROUP_ALIASES = { "log": "group:logs", "logs": "group:logs", "minecraft:log": "group:logs", "planks": "group:planks", "minecraft:planks": "group:planks", "cobble": "group:cobble" };
-export function normalizeGroupId(id) { return typeof id === "string" && Object.prototype.hasOwnProperty.call(GROUP_ALIASES, id) ? GROUP_ALIASES[id] : id; }
+export function normalizeGroupId(id) { if (typeof id !== "string") return id; if (Object.prototype.hasOwnProperty.call(GROUP_ALIASES, id)) return GROUP_ALIASES[id]; return (id && !id.includes(":")) ? "minecraft:" + id : id; } // S304-006 (v0.5.305): 素の ID ("diamond_boots") も名前空間つきで数える (「くれ」の所持判定が常に0だった)
 export function groupMembersOf(id) { const g = normalizeGroupId(id); return typeof g === "string" && g.startsWith("group:") ? (GROUPS[g] || []) : [g]; }
 
 // 対象アイテム → 採取に必要な収穫レベル（ドロップ条件）。0 = 素手で可。

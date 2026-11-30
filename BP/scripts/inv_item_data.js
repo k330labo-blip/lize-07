@@ -5,6 +5,11 @@
 // 保存形式 v2: { t, a, n?: nameTag, l?: lore[], e?: [{id,lv}], d?: durabilityDamage, k?: keepOnDeath }
 
 export const INV_DATA_VERSION = 2;
+// S304-009 (v0.5.305): 実 API の addEnchantment(s) は type に EnchantmentType オブジェクトを要求し、文字列だと例外で
+// 無言失敗していた。本モジュールは @minecraft/server 非依存のまま、型の解決だけを呼び出し側 (main) から注入する。
+let enchResolver = null;
+export function setEnchantmentResolver(fn) { enchResolver = typeof fn === "function" ? fn : null; }
+function enchTypeOf(id) { try { const t = enchResolver ? enchResolver(id) : null; return t || id; } catch { return id; } }
 
 function enchList(it) {
   try {
@@ -56,10 +61,10 @@ export function applyItemData(stack, rec) {
       if (comp) {
         let done = false;
         if (typeof comp.addEnchantments === "function") {
-          try { comp.addEnchantments(rec.e.map((e) => ({ type: e.id, level: e.lv }))); done = true; } catch {}
+          try { comp.addEnchantments(rec.e.map((e) => ({ type: enchTypeOf(e.id), level: e.lv }))); done = true; } catch {}
         }
         if (!done && typeof comp.addEnchantment === "function") {
-          for (const e of rec.e) { try { comp.addEnchantment({ type: e.id, level: e.lv }); done = true; } catch {} }
+          for (const e of rec.e) { try { comp.addEnchantment({ type: enchTypeOf(e.id), level: e.lv }); done = true; } catch {} }
         }
         if (done) applied.push("enchant");
       }

@@ -262,7 +262,7 @@ def("danger_level",
 
 // --- 溶岩 ---
 def("lava_near",
-  has(/溶岩|マグマ.*(近く|ある|危な)/),
+  (t) => /溶岩|マグマ.*(近く|ある|危な)/.test(t) && !/(汲|くんで|すくって|掬|バケツ)/.test(t), // S304-007 (v0.5.305): 「溶岩を汲んで」は充填注文であって在否の質問ではない
   (c, t) => {
     if (!c.danger || typeof c.danger.lavaNear !== "boolean") return unknown(t);
     return c.danger.lavaNear ? "あります。足元のすぐ下に溶岩があります。掘るなら、真下はやめてください" : "近くに溶岩は確認できません";

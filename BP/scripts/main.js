@@ -79,7 +79,7 @@ import { createInspect2c, noteTwoCEval, isTwoCCandidate, bindKeyOf, keyOf2cNeed,
 import { stashWorkProgress, takeStashedLeft, clearStashFor } from "./work_stash_math.js"; // A06-03 (cycle0224): r.work 差替で失われる掘削進捗の退避/復元 (純粋核)
 import { createCombatEndState, noteCombatEnd, sampleCombatEnd } from "./combatend_math.js"; // POLISH-ANIM-COMBATEND-01 (cycle0224): 戦闘終了確定時の息継ぎ (表示層のみ・実機確認待ち)
 import { createYieldState, noteYield, sampleYield } from "./yield_math.js"; // POLISH-ANIM-YIELD-01 (cycle0153): 狭い通路での半歩の譲り (表示層のみ・実機確認待ち) // POLISH-ANIM-ROUTECHECK-01 (cycle0117): 長距離移動中の進路確認 (表示層のみ・実機確認待ち) // POLISH-ANIM-FALLLAND-01 (cycle0057): 落下ポーズ+着地クッション (表示層のみ・実機確認待ち)
-import { extractItemData, applyItemData, normalizeSavedInv } from "./inv_item_data.js"; // 0-C3 (cycle1238): 回収・再召喚で荷物の個別情報 (名前/エンチャント/消耗) を保持する
+import { extractItemData, applyItemData, normalizeSavedInv, setEnchantmentResolver } from "./inv_item_data.js"; // 0-C3 (cycle1238): 回収・再召喚で荷物の個別情報 (名前/エンチャント/消耗) を保持する
 import { applyRecallcheckPitch, isRecallcheckActive, shouldRecallcheck } from "./recallcheck_math.js"; // POLISH-ANIM-RECALLCHECK-01 (cycle1238)
 import { createLevelupNodState, noteOwnerLevel, applyLevelupNodPitch, isLevelupNodActive } from "./levelupnod_math.js"; // POLISH-ANIM-LEVELUPNOD-01 (cyc2059 pure core / cyc2122 feeder wiring)
 import { createEndgoalState, stepEndgoal, ENDGOAL_MILESTONES, endgoalPhaseTimedOut } from "./endgoal_math.js";
@@ -648,7 +648,7 @@ function buildContext(bot, owner) {
   c.owner.idleSec = ort.lastMoveAt ? (Date.now() - ort.lastMoveAt) / 1000 : 0;
   const tod = world.getTimeOfDay();
   c.env.isNight = tod >= 13000 && tod <= 23000; c.env.isDawn = tod >= 23000 || tod < 1000; c.env.isDusk = tod >= 11000 && tod < 13000;
-  try { const w = dim.getWeather?.(); if (typeof w === "string") { c.env.isRaining = w === "Rain" || w === "Thunder"; c.env.isThundering = w === "Thunder"; } } catch {} // PENDING-ENV-UNKNOWN-RAINEND-01: 取得失敗・未対応では触らず undefined (未観測) のままにする
+  try { const w = dim.getWeather?.(); if (typeof w === "string") { c.env.isRaining = w === "Rain" || w === "Thunder"; c.env.isThundering = w === "Thunder"; } } catch {} if (typeof c.env.isRaining !== "boolean") { const wc = weatherCacheFor(dim.id); if (wc) { c.env.isRaining = wc === "Rain" || wc === "Thunder"; c.env.isThundering = wc === "Thunder"; } } /* S304-012 (v0.5.305): getWeather は 2.0.0 正式版に無く常に未観測だった。weatherChange イベントの記録で補う */ // PENDING-ENV-UNKNOWN-RAINEND-01: 取得失敗・未対応では触らず undefined (未観測) のままにする
   // 走査: 敵・ドロップ・他プレイヤー
   const radius = mode === "work" ? 20 : mode === "stay" ? 10 : 14;
   // v0.4.66: 見える範囲を拡大。指示・長期タスク中はドロップ品も遠くまで拾いに行く。
@@ -1488,7 +1488,7 @@ function tickWork(bot, owner, r, ctx) {
   try { if (!r.sfxState) r.sfxState = createSfxState(); sfxDigHit(r.sfxState, bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId, Date.now()); } catch {} // 要望バッチF: 素材別の掘削音 (hit.*)
   if (w.left > 0) return true;
   try { b.setType("minecraft:air"); } catch (err) { r.lastBreak = { act: "BREAK", ok: false, reason: "SET_FAILED", item: w.typeId, at: Date.now() }; commitLastAction(r, r.lastBreak); noteFail(bot, "bts_break:set_failed", err, {expDone: true}); r.work = null; return false; } // RSN-04: 例外を成功形にしない (v0.4.7)
-  clearStashFor(r, w.loc, w.typeId); // A06-03 (cycle0224): 完了セルの退避は使い切る
+  clearStashFor(r, w.loc, w.typeId); try { wearToolFor(bot, owner, r, w.typeId); } catch {} // A06-03 (cycle0224): 完了セルの退避は使い切る / TOOL-WEAR-01 (v0.5.305): 道具の耐久を1減らす
   try { sfxDigBreak(bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId); } catch {} // 要望バッチF: 素材別の破壊音
   let gain = CROP_DROPS[w.typeId] || null;
   if (!gain) for (const [re, item, n] of ORE_DROPS) if (re.test(w.typeId)) { gain = [item, n]; break; }
@@ -2035,7 +2035,7 @@ function breakForPath(bot, r, c, opts = {}) {
     if (g2.action === "dig_first") { if ((opts._depth || 0) >= 1) return false; return breakForPath(bot, r, g2.cell, { via: opts.via || "path", _depth: (opts._depth || 0) + 1 }); }
   } catch { try { r.lastDigHold = { why: "gate_error", loc: { ...c }, at: Date.now() }; } catch {} return false; } // 要望バッチA GAP-2 (cycle0821): ゲート例外時は fail-closed (掘らずに false)
   const id = b.typeId;
-  try { b.setType("minecraft:air"); } catch (err) { noteFail(bot, "path:break_failed", err); return false; }
+  try { b.setType("minecraft:air"); } catch (err) { noteFail(bot, "path:break_failed", err); return false; } try { wearToolFor(bot, null, r, id); } catch {} // TOOL-WEAR-01 (v0.5.305)
   try { sfxDigBreak(bot.dimension, { x: c.x + 0.5, y: c.y + 0.5, z: c.z + 0.5 }, id); } catch {} // cycle1807 (lize-sound DESIGN §6.2 #3): 経路掘り・救済・坑道の破壊音 (tickWork とは排他経路のため二重音なし・実機確認待ち)
   const drop = pathBlockDrop(id);
   if (drop) { try { const cont = invOf(bot); const rest = cont ? cont.addItem(new ItemStack(drop[0], drop[1])) : new ItemStack(drop[0], drop[1]); if (rest) bot.dimension.spawnItem(rest, bot.location); } catch {} }
@@ -2853,7 +2853,7 @@ function recheckKnownScan(bot, r, typeId, ttlJitter = 0) {
     if (!cropCellMature(b, typeId)) continue;
     raw.push({ x: b.location.x, y: b.location.y, z: b.location.z, _dd: Math.hypot(b.location.x - bot.location.x, b.location.y - bot.location.y, b.location.z - bot.location.z) });
   }
-  const gated = gateFirstObserved(bot, raw.sort((a, b) => a._dd - b._dd));
+  let gated = gateFirstObserved(bot, raw.sort((a, b) => a._dd - b._dd)); if (!gated) { try { gated = visibleWindowHit(bot, r, typeId); } catch {} } // S304-007/001 (v0.5.305): 既知候補に無ければ、近傍窓のうち見えている (露出+視線+視野) セルだけを探す
   r.mScanMap[typeId] = { at: now, ttl: SCAN_TTL_MS + ttlJitter, loc: gated, checkedCells, totalCells: checkedCells, obs: gated ? { state: "observed", method: "seen", at: now } : null, obsState: gated ? "observed" : "unknown" };
   try { r.lastBlockScan = { typeId, checkedCells, totalCells: checkedCells, at: now }; } catch {}
   return gated;
@@ -2872,7 +2872,7 @@ function scanBlockNear(bot, r, typeId, ttlJitter = 0) {
 // TTL (2.5〜4.1秒) より一巡 (約5秒) が長く、常に未測定種が残って pending が解けなかった。
 // 1走査で全ID分のキャッシュを同時に書くため、状態は必ず揃う。負荷は1種ぶんと同じ。
 function scanBlocksNear(bot, r, typeIds) {
-  const best = {};
+  const best = {}; try { visibleWindowScan(bot, r, typeIds); } catch {} // S304-001 (v0.5.305): 複数ID (原木の全樹種) は窓走査を1回にまとめる
   for (const id of typeIds) best[id] = recheckKnownScan(bot, r, id, 0);
   return best;
 }
@@ -4972,7 +4972,7 @@ function tickPendingCondition(bot, owner, r, ctx) {
     if (!cond) { clearPendingCondition(bot, r); return false; }
     const verdict = evalCondition(cond, { isRaining: typeof ctx?.env?.isRaining === "boolean" ? ctx.env.isRaining : undefined, isNight: typeof ctx?.env?.isNight === "boolean" ? ctx.env.isNight : undefined, isDawn: typeof ctx?.env?.isDawn === "boolean" ? ctx.env.isDawn : undefined, ownerHunger: typeof ctx?.owner?.hunger === "number" ? ctx.owner.hunger : undefined }); // PENDING-ENV-UNKNOWN-RAINEND-01: window 側 (:3981) と同型に三状態を保持し、未観測を false へ潰さない
     const busy = !!((r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) || r.longtask || r.buildPlan); // PENDING-FIRE-SUSPENDED-CLOBBER-01
-    if (busy) {
+    if (busy && !(o?.interruptWork && o.kind === "return_home" && verdict === "fire" && interruptWorkForReturn(bot, owner, r))) { // S304-011 (v0.5.305): 帰還条件つき作業は、条件成立で作業を畳んで帰る
       if (verdict === "fire") {
         const latched = latchMetAt(pend.metAt, now);
         if (latched && latched !== pend.metAt) { pend.metAt = latched; setPendingCondition(bot, r, pend); try { say(owner, bot, "条件は来ましたが、仕事中でした。終わり次第始めます", true); } catch {} }
@@ -5311,7 +5311,7 @@ function tickMission(bot, owner, ctx, scan) {
           // 「探し尽くした」とし、absent 確定 → 潜行へ進む (Step 3b の規則はゲート側で従来どおり効く)。
           const sc = step.searchCenter || bot.location;
           const sr = regionOf(sc.x, sc.z);
-          searchExhausted = surveyDone(surveys.get(surveyKeyOf(bot.dimension.id, sr.rx, sr.rz)));
+          searchExhausted = surveyDone(surveys.get(surveyKeyOf(bot.dimension.id, sr.rx, sr.rz))) || mineSurfaceTimedOut(bot, r, step); // S304-001/69 (v0.5.305): 開始区画の調査完了は見回し被覆が揃うまで立たず、区画探索で歩き回ると永遠に潜行へ移らなかった。地表探索に時間上限を設ける
         } else {
           searchExhausted = !nextExploreRegion(bot.dimension.id, step.searchCenter || bot.location, bot.location, r.exploreSkip);
         } if (!searchExhausted) searchExhausted = searchStuck(bot, r, step); // S304-001 (v0.5.305): 区画探索の停滞監視 (所持が増えず起点16ブロック圏から出られないまま150秒→探し尽くした扱いで既存出口へ。観測数上限1900/20000はベンチ1本に届かない)
@@ -6743,7 +6743,7 @@ function applyMissionCorrection(p, bot, r, o) {
   const corr = o.correctionOfMission;
   const old = r.mission;
   if (!old || (old.status !== "active" && old.status !== "suspended")) return false;
-  if (r.ltLegActive || r.pendingAfterTool) { say(p, bot, "今は工程の途中です。その指示が終わってから、訂正を言ってください", true); return true; }
+  if (r.ltLegActive || r.pendingAfterTool || r.longtask) return applyLongTaskCorrection(p, bot, r, o); // S304-008 (v0.5.305): 長期タスク中の訂正は工程を組み直して反映 (従来は拒否)
   const bo = old.order || {};
   const oldMain = (old.steps || []).find((s) => s && (s.type === "gather_block" || s.type === "hunt_entity"));
   const mo = { kind: bo.kind || "gather", give: !!bo.give, dual: bo.dual ?? null, target: bo.target ?? null, amount: bo.amount ?? null, constraints: bo.constraints || { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: Array.isArray(bo.sideTasks) ? bo.sideTasks : [], returnTo: bo.returnTo || "owner", name: bo.name ?? null, tool: bo.tool ?? null, placement: bo.placement ?? null, gearSet: Array.isArray(bo.gearSet) ? bo.gearSet : null };
@@ -6769,7 +6769,7 @@ function applyMissionCorrection(p, bot, r, o) {
   return true;
 }
 
-function startOrderFromParser(p, bot, r, o) {
+function startOrderFromParser(p, bot, r, o) { if (o && o.target && o.target.entity === "nearby") { const rs = resolveNearbyHuntTarget(bot, r); if (!rs) { say(p, bot, "攻撃する相手が、近くに見当たりません。相手の名前を言ってください", true); return; } o = { ...o, target: { ...o.target, entity: rs.id, name: rs.name } }; } if (o && o.kind === "return_home" && o.constraints?.condition && !homeOf(bot)) { say(p, bot, "拠点がまだ登録されていません。先に「ここを拠点にして」と言ってください。この指示は受けていません", true); return; } if (o && o.returnCondition) { const rc = o.returnCondition; o = { ...o }; delete o.returnCondition; const res0 = startOrderFromParser(p, bot, r, o); armReturnCondition(p, bot, r, rc); return res0; } // S304-004/010/011 (v0.5.305)
   // P5-R04: 訂正と判定できた発話だけ、mission ガード群より手前で差し替えへ分岐する。
   if (o && o.correctionOfMission) { return applyMissionCorrection(p, bot, r, o); }
   // 0-C2 (cycle1215): 条件付き注文は即時発行しない。条件を保持して保留し、その旨を返す。
@@ -6978,7 +6978,7 @@ function startOrderFromParser(p, bot, r, o) {
         if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) { say(p, bot, "今の指示の途中です。やめるなら「やめて」と言ってください", true); return false; }
         r.pendingGearSet = gearSeq.slice(1).map((gid) => "minecraft:" + gid);
         savePendingGearSet(bot, r); // 0-F R-2 (cyc2379): 設定と同時に DP へ保存する
-        mo0.amount = 1; mo0.target = "minecraft:" + gearSeq[0];
+        mo0.amount = 1; mo0.target = "minecraft:" + gearSeq[0]; if (gearSeq.length > 1) { try { say(p, bot, gearQueueLine(o, gearSeq), true); } catch {} } // S304-002 (v0.5.305): 部位キュー全体を受付時に明示 (先頭部位の「1個」だけを言っていた)
         startMission(bot, p, r, mo0);
         return;
       }
@@ -7213,7 +7213,7 @@ function handleChatMessage(p, rawIn) {
   } catch {}
   // P5-R04 入口A: 実行中 mission への跨発話訂正。基底は実行中 mission 本体から取る。
   try {
-    const _baseMis = (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) ? r.mission : null;
+    const _baseMis = (r.longtask && !r.longtask.sustainToolRemake && !r.sustain) ? { order: { kind: "gather", target: r.longtask.target, amount: r.longtask.amount, constraints: { hostiles: r.longtask.hostiles || "default" }, returnTo: r.longtask.returnTo || "owner" } } : (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) ? r.mission : null; // S304-008 (v0.5.305): 長期タスク中 (工程の合間で mission が無い時も) は元の注文を訂正の基底にする
     if (_baseMis && (!parsed || parsed.kind === "clarify")) {
       const _bo = _baseMis.order || {};
       const _corr = detectCrossUtteranceCorrection({ kind: _bo.kind || "gather", targetId: typeof _bo.target === "string" ? _bo.target : (_bo.target?.item || _bo.target?.block || _bo.target?.entity || null), amount: _bo.amount ?? null }, und?.normalized || raw);
@@ -7364,3 +7364,142 @@ function searchStuck(bot, r, step) {
   return true;
 }
 function withDim(nr, dimId) { return nr ? { ...nr, dimId } : null; }
+// ===== v0.5.305: S304-002〜013 =====
+// S304-002: 防具一式・部位列挙の受付文。キュー全体 (部位×個数) を最初に言う
+function gearQueueLine(o, seq) {
+  const counts = {}; const order = [];
+  for (const g of seq) { if (!(g in counts)) { counts[g] = 0; order.push(g); } counts[g]++; }
+  const parts = order.map((g) => `${nameOfItem("minecraft:" + g)}${counts[g] > 1 ? "×" + counts[g] : ""}`).join("、");
+  const sets = Math.max(1, Math.floor(o?.amount ?? 1));
+  const head = (o?.gearPartNames && o.gearPartNames.length) ? "" : (sets > 1 ? `${o?.gearMaterial || ""}の防具一式を${sets}セット、` : "");
+  return `${head}全部で${seq.length}個作ります（${parts}）。一つずつ順に作って渡します`;
+}
+// S304-004: 対象なしの攻撃指示。見えている敵を優先し、いなければ見えている家畜 (村人・ペット等は scan.animals に入らない)
+function resolveNearbyHuntTarget(bot, r) {
+  const sc = r.scan || {};
+  const pick = (list) => { let best = null; for (const e of list || []) { try { if (!e || !e.location || !entityVisible(bot, e)) continue; const d = dist(bot.location, e.location); if (d > 24) continue; if (!best || d < best.d) best = { e, d }; } catch {} } return best ? best.e : null; };
+  const e = (sc.nearestVisibleHostile && sc.nearestVisibleHostile.location) ? sc.nearestVisibleHostile : (pick(sc.hostiles) || pick(sc.animals));
+  if (!e) return null;
+  const id = String(e.typeId || "").replace(/^minecraft:/, "");
+  if (!id || /villager|wandering_trader|iron_golem|wolf|cat|parrot|horse|donkey|mule|llama|allay/.test(id)) return null;
+  return { id, name: nameOfItem(e.typeId) || id };
+}
+// S304-011: 作業と帰還条件。作業は即時、帰還は条件保留 (成立時は作業を畳んで帰る)
+function armReturnCondition(p, bot, r, cond) {
+  try {
+    if (!homeOf(bot)) { say(p, bot, "帰る拠点がまだ無いので、条件での帰還は受けていません。作業だけ進めます", true); return; }
+    if (!isEvaluableCondition(cond)) { say(p, bot, `「${cond.raw || "その条件"}」は私では判定できないので、帰還の条件は受けていません。作業だけ進めます`, true); return; }
+    const order = { kind: "return_home", target: null, amount: null, constraints: { hostiles: "default", condition: cond }, sideTasks: [], negations: [], unresolved: [], returnTo: "home", raw: cond.raw || "", interruptWork: true };
+    setPendingCondition(bot, r, { order, at: Date.now(), ownerId: p?.id ?? null });
+    say(p, bot, `${cond.raw}、作業を切り上げて拠点へ戻ります`, true);
+  } catch {}
+}
+function interruptWorkForReturn(bot, owner, r) {
+  try {
+    if (r.sustain && r.sustain.phase !== "suspended") return false; // 持続採掘は専用の停止経路に任せる
+    const keep = r.pendingConditionOrder;
+    if (r.longtask) abortLongTask(bot, null, r);
+    if (r.mission || r.buildPlan) cancelMission(bot, owner, r, true);
+    if (keep && !r.pendingConditionOrder) setPendingCondition(bot, r, keep); // cancelMission が畳んだ帰還条件だけは戻す (この後すぐ発火する)
+    return true;
+  } catch { return false; }
+}
+// S304-008: 長期タスク中の訂正。元の注文を基底に工程を組み直す
+function applyLongTaskCorrection(p, bot, r, o) {
+  const lt = r.longtask; const corr = o.correctionOfMission;
+  if (!lt || !corr) { say(p, bot, "今は道具の用意の途中です。その指示が終わってから、訂正を言ってください", true); return true; }
+  let target = lt.target, amount = lt.amount, name = lt.name || null;
+  if (corr.type === "target") { const nm = parserOrderToMission(o); if (!nm.target) return false; target = nm.target; name = nm.name ?? null; if (typeof o.amount === "number" && o.amount > 0) amount = o.amount; }
+  else if (corr.type === "amount") { if (corr.amountOp === "scale") amount = Math.max(1, Math.ceil((lt.amount ?? 1) * (corr.scale || 1))); else if (typeof corr.amount === "number" && corr.amount > 0) amount = corr.amount; else return false; }
+  else return false;
+  const mo = { kind: "gather", give: false, target, amount, constraints: { hostiles: lt.hostiles || "avoid", forbiddenTargets: Array.isArray(lt.forbiddenTargets) ? lt.forbiddenTargets : [], caps: [], window: null }, sideTasks: [], returnTo: lt.returnTo || "owner", name };
+  abortLongTask(bot, null, r);
+  say(p, bot, corr.type === "target" ? `分かりました。${name || nameOfItem(target)}に変えます。工程を組み直します` : `分かりました。${amount}個に変えます。工程を組み直します`, true);
+  startMission(bot, p, r, mo);
+  return true;
+}
+// S304-012: 天気の記録 (dimension.getWeather は 2.0.0 正式版に無い)
+const WEATHER_CACHE = {};
+function weatherCacheFor(dimId) { const e = WEATHER_CACHE[dimId] || WEATHER_CACHE["minecraft:overworld"]; return (e && typeof e.w === "string") ? e.w : null; }
+try { world.afterEvents?.weatherChange?.subscribe((ev) => { try { const d = typeof ev?.dimension === "string" ? ev.dimension : (ev?.dimension?.id || "minecraft:overworld"); const w = typeof ev?.newWeather === "string" ? ev.newWeather : String(ev?.newWeather ?? ""); if (w) WEATHER_CACHE[d] = { w, at: Date.now() }; } catch {} }); } catch {}
+// S304-007/001: 近傍窓の可視走査。X線にならないよう、読んだセルは gateFirstObserved (露出+視線+視野) を通った分だけ使う
+const VW_SCAN_TTL_MS = 3000, VW_R = 8, VW_DY_MIN = -4, VW_DY_MAX = 5;
+function visibleWindowScan(bot, r, typeIds) {
+  const now = Date.now(); if (!r.vwScan) r.vwScan = {};
+  const want = new Set((typeIds || []).filter((id) => { const m = r.vwScan[id]; return !(m && now - m.at < VW_SCAN_TTL_MS); }));
+  if (!want.size) return;
+  const dim = bot.dimension, bx = Math.floor(bot.location.x), by = Math.floor(bot.location.y), bz = Math.floor(bot.location.z);
+  const raw = {}; for (const id of want) raw[id] = [];
+  for (let dx = -VW_R; dx <= VW_R; dx++) for (let dz = -VW_R; dz <= VW_R; dz++) for (let dy = VW_DY_MIN; dy <= VW_DY_MAX; dy++) {
+    let b = null; try { b = dim.getBlock({ x: bx + dx, y: by + dy, z: bz + dz }); } catch {}
+    if (!b || !want.has(b.typeId)) continue;
+    const loc = { x: b.location.x, y: b.location.y, z: b.location.z };
+    try { if (scanBanned(r, loc, b.typeId, now)) continue; } catch {}
+    try { if (!cropCellMature(b, b.typeId)) continue; } catch {}
+    raw[b.typeId].push({ ...loc, _dd: Math.hypot(dx, dy, dz) });
+  }
+  for (const id of want) {
+    const cand = raw[id].sort((a, b) => a._dd - b._dd);
+    let loc = null; try { loc = gateFirstObserved(bot, cand); } catch {}
+    // 正面視野に無いだけの近傍 (露出+視線は通る) は、振り向けば見える。FOV を外した同じゲートで拾い、その方向を向く
+    if (!loc && cand.length) { try { const eye = scanObsEye(bot); const passed = eye ? gateScanResults(scanObsProvider(bot), eye, cand, { maxDist: VW_R + 2, method: "seen", at: now }) : []; if (passed.length) { loc = passed[0].cell; try { const dx0 = loc.x + 0.5 - bot.location.x, dz0 = loc.z + 0.5 - bot.location.z; bot.setRotation?.({ x: 0, y: Math.atan2(-dx0, dz0) * 180 / Math.PI }); } catch {} } } catch {} }
+    r.vwScan[id] = { at: now, loc };
+    if (loc) { try { noteSurveyObservation(dim.id, loc, id); } catch {} }
+  }
+}
+function visibleWindowHit(bot, r, typeId) {
+  const m = r.vwScan && r.vwScan[typeId];
+  if (!(m && Date.now() - m.at < VW_SCAN_TTL_MS)) visibleWindowScan(bot, r, [typeId]);
+  return (r.vwScan && r.vwScan[typeId] && r.vwScan[typeId].loc) || null;
+}
+// S304-009: エンチャント復元は EnchantmentType オブジェクトで渡す (文字列 type は無言で失敗していた)
+try { setEnchantmentResolver((id) => { const T = mcServer.EnchantmentTypes; let t = null; try { t = T?.get?.(id) || null; } catch {} if (!t && typeof id === "string" && !id.includes(":")) { try { t = T?.get?.("minecraft:" + id) || null; } catch {} } if (!t && typeof mcServer.EnchantmentType === "function") { try { t = new mcServer.EnchantmentType(id); } catch {} } return t; }); } catch {}
+// TOOL-WEAR-01 (v0.5.305, 観測A): 掘削はすべてブロックを空気へ置き換えるだけで、道具の耐久がどこでも減っていなかった
+// (露天掘りでツルハシが永久に壊れず、再作成・道具消耗による終了が起きない)。掘り終えるたびに、その
+// ブロックに使う種類の道具のうち最上位 (bestPickLevel と同じ選び方) の耐久を1減らす。耐久エンチャントは
+// バニラと同じく 1/(Lv+1) の確率でだけ消費。耐久が尽きたら道具を消し、告知して既存の道具不足経路へ渡す。
+const TOOL_TIER = { netherite: 5, diamond: 4, iron: 3, golden: 1, stone: 2, wooden: 1 };
+function toolKindForBlock(typeId) {
+  const t = String(typeId || "").replace(/^minecraft:/, "");
+  if (!t || /leaves|flower|grass$|^short_grass|tall_grass|fern|vine|sapling|torch|crop|wheat|carrots|potatoes|beetroot|sugar_cane|snow_layer|mushroom$|bush|azalea$|kelp|seagrass/.test(t)) return null;
+  if (/(_log|_wood|_stem|_hyphae|planks|crafting_table|chest|barrel|bookshelf|ladder|fence|_door|trapdoor|_sign)/.test(t)) return "axe";
+  if (/^(dirt|coarse_dirt|grass_block|podzol|mycelium|rooted_dirt|mud|sand|red_sand|gravel|clay|snow|soul_sand|soul_soil|farmland|dirt_path)$/.test(t)) return "shovel";
+  return "pickaxe";
+}
+function wearToolFor(bot, owner, r, blockTypeId) {
+  const kind = toolKindForBlock(blockTypeId); if (!kind) return false;
+  const c = invOf(bot); if (!c) return false;
+  let best = null;
+  for (let i = 0; i < c.size; i++) {
+    let it = null; try { it = c.getItem(i); } catch {} if (!it || !String(it.typeId).endsWith("_" + kind)) continue;
+    const mat = String(it.typeId).replace(/^minecraft:/, "").split("_")[0]; const tier = TOOL_TIER[mat] ?? 0;
+    if (!best || tier > best.tier) best = { i, it, tier };
+  }
+  if (!best) return false;
+  const it = best.it; let d = null; try { d = it.getComponent("minecraft:durability"); } catch {}
+  if (!d || !Number.isFinite(d.maxDurability ?? d.maxDamage)) return false;
+  let unb = 0; try { const ec = it.getComponent("minecraft:enchantable"); const e = ec?.getEnchantment?.("unbreaking"); if (e && Number.isFinite(e.level)) unb = e.level; } catch {}
+  if (unb > 0 && Math.random() >= 1 / (unb + 1)) return true;
+  const max = d.maxDurability ?? d.maxDamage;
+  if ((d.damage || 0) + 1 >= max) {
+    try { c.setItem(best.i, undefined); } catch { return false; }
+    try { bot.dimension.playSound?.("random.break", bot.location); } catch {}
+    try { noteFail(bot, "tool:broken", new Error(it.typeId)); } catch {}
+    try { if (owner && (!r.toolBrokeSayAt || Date.now() - r.toolBrokeSayAt > 30000)) { r.toolBrokeSayAt = Date.now(); say(owner, bot, `${nameOfItem(it.typeId)}が壊れました`, true); } } catch {}
+    return true;
+  }
+  try { d.damage = (d.damage || 0) + 1; c.setItem(best.i, it); } catch { return false; }
+  return true;
+}
+// S304-001/69 (v0.5.305): 鉱石 leg の地表探索の時間上限。対象が見つからない (unknown は「未発見」の常態で、不在は確定しない設計) まま
+// 一定時間たったら探し尽くした扱いにして潜行 (tickBranchMine) へ渡す。目標深度より十分上にいる深い鉱石は短く切り上げる。
+const MINE_SURFACE_SEARCH_MS = 60000, MINE_SURFACE_SEARCH_DEEP_MS = 20000;
+function mineSurfaceTimedOut(bot, r, step) {
+  const now = Date.now(), key = `${bot.dimension.id}|${step.target}|${r.mission?.id ?? ""}`;
+  const w = r.mineSurface;
+  if (!w || w.key !== key || (step.have || 0) !== w.have) { r.mineSurface = { key, have: step.have || 0, at: now }; return false; }
+  const deep = r.mineLeg && Number.isFinite(r.mineLeg.depth) && bot.location.y > r.mineLeg.depth + 10;
+  if (now - w.at < (deep ? MINE_SURFACE_SEARCH_DEEP_MS : MINE_SURFACE_SEARCH_MS)) return false;
+  if (!w.noted) { w.noted = true; try { noteFail(bot, "mission:surface_search_timeout", new Error(`${step.target} y=${Math.floor(bot.location.y)}`)); } catch {} }
+  return true;
+}
