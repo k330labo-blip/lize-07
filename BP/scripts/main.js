@@ -2234,7 +2234,7 @@ system.runInterval(() => {
     try { const insideRes = bot.isInWater ? "water" : ((r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFreezing) ? "powder_snow" : null); if (!r.residueState) r.residueState = createResidueState(); const rtRes = residueTick(r.residueState, insideRes, Date.now()); r.residueState = rtRes.state; if (rtRes.emit) { r.lastResidue = { medium: rtRes.medium, particle: rtRes.particleId, at: Date.now() }; if (rtRes.particleId) { try { emitResidueParticle(bot.dimension, bot.location, rtRes.medium); } catch {} } } } catch {}
     try { if (!r.breathColdState) r.breathColdState = { lastFiredAtMs: null, nextDueAtMs: null, coldSinceMs: null, fireCount: 0, wasEligible: false }; const bx = r.lastCtx?.x; const firedB = noteBreathCold(r.breathColdState, { cold: bx?.biome === "snow", inPowderSnow: bx?.selfFreezing === true, inWater: !!bot.isInWater, dimension: (() => { try { return bot.dimension.id; } catch { return null; } })(), danger: !!((r.lastCtx?.danger?.safetyCount ?? 0) > 0), falling: r.selfFalling === true, nowMs: Date.now() }); if (firedB) r.lastBreathCold = { at: Date.now(), count: r.breathColdState.fireCount }; } catch {} // POLISH-FX-BREATHCOLD-01 (cycle1343): 寒冷地で約4秒周期に発火を記録のみ (粒子ID未照合のため spawnParticle は呼ばない、ENVRESIDUE と同方式・実機確認待ち)
     try { const fallingNow = !!(r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFalling); if (fallingNow) { if (typeof r.selfFallPeakY === "number") r._landPeakY = r.selfFallPeakY; } else if (r._landFalling) { const peak = (typeof r._landPeakY === "number") ? r._landPeakY : bot.location.y; if (peak - bot.location.y >= 2) { const below2 = bot.dimension.getBlock({ x: Math.floor(bot.location.x), y: Math.floor(bot.location.y - 0.5), z: Math.floor(bot.location.z) }); if (below2 && solidOfTypeId(below2.typeId)) { try { sfxLand(bot.dimension, bot.location, below2.typeId); } catch {} } } r._landPeakY = null; } r._landFalling = fallingNow; } catch {}
-    const excavation = r.excavationMove || (r.tunnelExiting ? "tunnel_return" : null); if (r.excWalk && typeof tickExcWalk === "function") { let consumedW = false; try { consumedW = tickExcWalk(bot, r); } catch {} if (consumedW) continue; }
+    const excavation = r.excavationMove || (r.tunnelExiting ? "tunnel_return" : null); if (r.bodyBreak) { try { bodies.superviseBreak(bot, r, { now: system.currentTick, container: invOf(bot), typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null }); } catch {} } /* v0.5.322: 破壊の完了・時間切れ・置き去りを移動の経路に依らず毎回判定 */ if (r.excWalk && typeof tickExcWalk === "function") { let consumedW = false; try { consumedW = tickExcWalk(bot, r); } catch {} if (consumedW) continue; }
     if (!excavation || (typeof excavationByBody === "function" && excavationByBody(r))) { // B1 (v0.5.320 後半): 掘削・坑道中の移動も身体が歩く
       const previous = r.simMove?.status;
       let status = "blocked";
@@ -2243,7 +2243,7 @@ system.runInterval(() => {
           now: system.currentTick,
           probe: probeFor(bot.dimension),
           doors: updateSimDoors,
-          container: invOf(bot), solid: simSolidFor(bot.dimension), pitDig: simPitDig, // A1 (v0.5.320): 穴からの階段掘り
+          container: invOf(bot), solid: simSolidFor(bot.dimension), pitDig: simPitDig, typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, // A1 (v0.5.320): 穴からの階段掘り / v0.5.322: 破壊の監督用
         });
       } catch (err) {
         if (r.simMove?.reason !== "api_error") noteFail(bot, "simmove:api_error", err);
@@ -4404,7 +4404,7 @@ function tickLongTask(bot, owner, r, ctx) {
       const remain = (leg.need || 1) - countOfGroup(countInv(bot), leg.item); try { if (typeof checkLegPeak === "function") checkLegPeak(bot, leg); } catch {}
       if (remain <= 0) { lt.legIdx++; continue; }
       // 丸石は地表に露出していないことが多いので、少し潜って掘る。鉱石は素材ごとの目標深度へ。
-      r.mineLeg = mineLegForLeg(leg, bot); r.mineDir = null; r.resteerGuard = null; // RESTEER-GUARD-SAMEKEY-CARRY-01 (cyc2634): 新しい leg では前 leg の resteer ガードを持ち越さない
+      r.mineLeg = mineLegForLeg(leg, bot); r.mineDir = null; r.resteerGuard = null; r.mTargetLoc = null; r.mTargetType = null; r.mTargetKey = ""; r.mTargetEntity = null; r.mLock = null; r.mStall = null; /* A5 追補 (v0.5.322): 前 leg の対象は引き継がない (320 実測: 鉄の対象が残ったまま 13,000 tick 静止) */ // RESTEER-GUARD-SAMEKEY-CARRY-01 (cyc2634): 新しい leg では前 leg の resteer ガードを持ち越さない
       // queue2: 性質判定+次元ガードは mineLegForLeg へ集約 (旧3分岐の group:cobble / cobblestone+via=stone は同関数内で同等に成立)
       const legStarted = startMission(bot, owner, r, { kind: leg.type === "hunt" ? "hunt" : "gather", target: legMissionTarget(leg), amount: remain, constraints: { hostiles: lt.hostiles, forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) }, sideTasks: leg.sideTasks || [], returnTo: lt.returnTo, legsOnly: true }, false, { noLongTask: true }); // TOOLPROMOTE-SIDEGATE-01 (cyc2443): 昇格時に引き継いだ寄り道を leg mission へ渡す
       if (!legStarted && !r.mission) { noteFail(bot, "longtask:forbidden_leg", new Error(leg.item)); say(owner, bot, `長期タスクを中断しました。${lname(leg.item)}は、しないと約束している対象です`, true); return abortLongTask(bot, owner, r); } // cycle0117 G2 出口A: 立たなかった leg を消費しない
@@ -5207,7 +5207,7 @@ function tickMission(bot, owner, ctx, scan) {
     if (curHave !== r.mLastHave) { r.mLastHave = curHave; r.mTargetSince = Date.now(); }
     else if (r.mTargetLoc && r.mTargetSince && Date.now() - r.mTargetSince > 45000 && !(r.tunnel && r.tunnel.key === r.mTargetKey && Date.now() - r.tunnel.lastStepAt < 15000)) { /* v0.4.66: 掘り進めている間は見切らない */ r.mBanKey = (((r.mTargetKind === "entity") || (r.mTargetKind === "item") || (r.mTargetKind === "fill_medium" && r.mTargetEntity)) && r.mTargetEntity?.id) ? (entityBanKey(r.mTargetEntity.id) || banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey) : (banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey); r.mBanUntil = Date.now() + 60000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = Date.now(); } // queue0-A bug2 (cycle1728): trunk-unit ban (was found-cell key, looped on same trunk) // HUNT-BAN-CELL-01 (cyc2385): 実体対象は ID 単位で ban (セルキーでは移動で即すり抜けた)
     // 目標の固定: 一度狙った対象は、消える/壊れるまで変えない（毎tickの最寄り再選択による上下動・迷走を断つ）
-    try { if (typeof targetLockCheck === "function") targetLockCheck(bot, r, curHave); } catch {} /* A5 S316-001 (v0.5.320): 対象ロックの見切り */ if (r.mTargetLoc && missionTargetValid(bot, r)) ft = { found: true, kind: r.mTargetKind, loc: r.mTargetLoc, typeId: r.mTargetType, entity: r.mTargetEntity, fillItem: r.mTargetFillItem || undefined, mediumKind: r.mTargetMediumKind || undefined, stand: r.mTargetFillStand || undefined };
+    try { if (typeof stallNoProgressCheck === "function") stallNoProgressCheck(bot, r, curHave, step); } catch {} try { if (typeof targetLockCheck === "function") targetLockCheck(bot, r, curHave); } catch {} /* A5 S316-001 (v0.5.320): 対象ロックの見切り */ if (r.mTargetLoc && missionTargetValid(bot, r)) ft = { found: true, kind: r.mTargetKind, loc: r.mTargetLoc, typeId: r.mTargetType, entity: r.mTargetEntity, fillItem: r.mTargetFillItem || undefined, mediumKind: r.mTargetMediumKind || undefined, stand: r.mTargetFillStand || undefined };
     else {
       ft = findMissionTarget(bot, r, scan, step, ctx.x?.obs ? ctx.x.obs.scan !== "ok" : ctx.x?.scanOk === false);
       if (ft.found && ft.loc && (isBanned(ft.loc, ft.typeId, r.mBanKey, r.mBanUntil, Date.now()) || isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), ft.entity?.id))) { // queue0-A bug2 (cycle1728) // HUNT-BAN-CELL-01 (cyc2385): 実体は ID で照合
@@ -8210,7 +8210,12 @@ system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => {
 // ここは例外を持たない上限。MINE-RELOCATE-01 (無収量の掘り直し) とは別経路で、ロック解消 → 別対象 → それでも無収量なら掘り直し、の順になる。
 const TARGET_LOCK_MS = 90000, TARGET_LOCK_RADIUS = 4, TARGET_LOCK_BAN_MS = 600000;
 function targetLockCheck(bot, r, have) {
-  if (!r.mTargetLoc) { r.mLock = null; return false; }
+  if (!r.mTargetLoc) {
+    r.mLock = null;
+    // A5 追補 (v0.5.322): 位置を持たない対象は保持しない (leg を跨いだ残骸。320 実測: mTargetLoc=null・mTargetType=iron_ore のまま静止)
+    if (r.mTargetType || r.mTargetKey || r.mTargetEntity) { const k = String(r.mTargetType || "?"); if (r.mStaleNoted !== k) { r.mStaleNoted = k; try { noteFail(bot, "work:target_stale_cleared", new Error(`${k} key=${r.mTargetKey || ""}`)); } catch {} } r.mTargetType = null; r.mTargetKey = ""; if (!(r.mTargetEntity && r.mTargetKind === "entity")) r.mTargetEntity = null; }
+    return false;
+  }
   const key = r.mTargetKey || `${r.mTargetLoc.x},${r.mTargetLoc.y},${r.mTargetLoc.z}`;
   const now = Date.now(), pos = bot.location, L = r.mLock;
   if (!L || L.key !== key || L.have !== have) { r.mLock = { key, have, since: now, pos: { x: pos.x, y: pos.y, z: pos.z } }; return false; }
@@ -8312,6 +8317,7 @@ function excavationMoveTo(bot, r, dest, reason) {
 }
 function tickExcWalk(bot, r) {
   const w = r.excWalk; if (!w) return false;
+  try { bodies.superviseBreak(bot, r, { now: system.currentTick, container: invOf(bot), typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null }); } catch {} // v0.5.322: 歩行中も破壊の後始末を判定
   const res = bodies.walkTo(bot, r, w.dest, { now: system.currentTick });
   try { bodies.drainLoot(bot, r, invOf(bot)); } catch {}
   if (res.status === "walking") return true;
@@ -8322,3 +8328,21 @@ function tickExcWalk(bot, r) {
   return true;
 }
 function excavationByBody(r) { return bodies.available && !(r.excBodyOffUntil > system.currentTick); }
+// A5 追補 (v0.5.322): 見切りを「対象の位置」ではなく「進捗」で測る。採取・狩猟の工程で、所持が増えず位置も半径 4 から
+// 出ない状態が 120 秒続いたら、対象があってもなくても手放し (位置があれば workBan に 10 分)、潜行中の leg なら掘り直しへ回す。
+// 歩行中 (身体が坑道を進んでいる) と身体が壊している最中は数えない (進んでいるため)。
+const STALL_NO_PROGRESS_MS = 120000, STALL_RADIUS = 4;
+function stallNoProgressCheck(bot, r, have, step) {
+  if (!step || !(step.type === "gather_block" || step.type === "hunt_entity" || step.type === "side_collect")) { r.mStall = null; return false; }
+  const now = Date.now(), pos = bot.location, S = r.mStall;
+  if (r.excWalk || r.bodyBreak) { if (S) S.since = now; return false; }
+  if (!S || S.have !== have || S.step !== step || Math.hypot(pos.x - S.pos.x, pos.y - S.pos.y, pos.z - S.pos.z) > STALL_RADIUS) { r.mStall = { have, step, since: now, pos: { x: pos.x, y: pos.y, z: pos.z } }; return false; }
+  if (now - S.since < STALL_NO_PROGRESS_MS) return false;
+  const tgt = r.mTargetLoc ? `${r.mTargetType || "?"}@${r.mTargetLoc.x},${r.mTargetLoc.y},${r.mTargetLoc.z}` : `${r.mTargetType || "none"}@noloc`;
+  try { if (r.mTargetLoc) { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, r.mTargetLoc, r.mTargetType, now, TARGET_LOCK_BAN_MS); } } catch {}
+  r.mTargetLoc = null; r.mTargetType = null; r.mTargetKey = ""; r.mTargetEntity = null; r.mLock = null; r.work = null; r.mTargetSince = now;
+  let relocated = false; try { if (r.mineLeg && typeof retryMineLeg === "function") relocated = retryMineLeg(bot, r, r.mineLeg, "stall_no_progress"); } catch {}
+  try { noteFail(bot, "work:stall_no_progress", new Error(`${step.target || "?"} have=${have} ${Math.round((now - S.since) / 1000)}s target=${tgt} relocated=${relocated}`)); } catch {}
+  r.mStall = { have, step, since: now, pos: { x: pos.x, y: pos.y, z: pos.z } }; r.mStallTrips = (r.mStallTrips || 0) + 1;
+  return true;
+}

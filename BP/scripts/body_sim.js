@@ -15,7 +15,7 @@ export const BODY = {
   PIT_STUCK_TICKS: 60,
   TRACE_MAX: 160,
   // B1 (v0.5.320 後半): 身体の実動作。破壊の待ち上限・掘削歩行の到着判定と停滞上限
-  BREAK_TIMEOUT_TICKS: 200, BREAK_SUSPECT_LIMIT: 3, WALK_ARRIVE_H: 0.4, WALK_ARRIVE_V: 0.6, WALK_NO_PROGRESS_TICKS: 60,
+  BREAK_TIMEOUT_TICKS: 200, BREAK_ABANDON_TICKS: 20, BREAK_SUSPECT_LIMIT: 3, WALK_ARRIVE_H: 0.4, WALK_ARRIVE_V: 0.6, WALK_NO_PROGRESS_TICKS: 60,
 };
 // B1: 身体 API の実在確認 (推測で呼ばない。無ければ理由つきで旧経路へ倒し、記録する)
 export const ACTION_METHODS = Object.freeze({ break: ["breakBlock"], attack: ["attackEntity"], walk: ["navigateToLocation"], straight: ["moveToLocation"] });
@@ -278,7 +278,7 @@ export function createBodyManager(gt, mc, hooks) {
       if (Number.isFinite(yaw)) { r.moveYaw = yaw; r.moveAt = Date.now(); }
     }
     body.sync = { ...bot.location };
-    if (r.bodyBreak) { r.simMove = { status: "working" }; return "arrived"; } // B1: 壊している間は歩かせない (向きが変わって破壊が途切れないように)
+    if (r.bodyBreak) { const sv = superviseBreak(bot, r, { now, container: opts.container, typeIdAt: opts.typeIdAt }); if (sv && sv.status === "pending") { r.simMove = { status: "working" }; return "arrived"; } } // B1/v0.5.322: 壊している間は歩かせない。完了・時間切れ・置き去りは毎 tick ここでも判定し、止まり続けない
     opts.doors(bot, r, pos, body.goalKey === cellKey(r.target) ? body.waypoint || r.target : r.target);
     const status = navigate(bot, r, body, r.target, opts, now);
     if (status !== "blocked") { r.simMove = { status }; if (status !== "airborne") body.blockedSince = null; }
@@ -356,41 +356,58 @@ export function createBodyManager(gt, mc, hooks) {
   }
   // ブロック破壊: 身体が実際に壊す (ドロップは本物の落下アイテム。身体が拾った分は moveLoot でリゼへ)
   // 戻り値 { status: "pending" | "done" | "failed" | "unavailable", reason?, toolBroke? }
+  // v0.5.322 (321 実測: breakStarted 3→7・breakDone 0・breakTimeout 0、丸石 leg で約 5,000 tick 停止):
+  //   旧形は完了検出と 200 tick の上限が「呼び出し側が同じセルでもう一度 breakAt を呼んだ時」にしか評価されず、
+  //   作業が別へ移る (leg 完了・対象の差し替え・作業の取り消し) と r.bodyBreak が残り続け、身体の歩行も
+  //   「壊している間は歩かせない」で止まったままになっていた。
+  //   完了・時間切れ・置き去り (呼び出し側が 20 tick 問い合わせない) は superviseBreak が毎 tick 判定する。
+  //   身体の tick・掘削歩行・breakAt のどこから呼んでも同じ判定で、呼び出し側の有無に依存しない。
+  function finishBreak(bot, r, body, container, status, reason, now) {
+    const st = r.bodyBreak; r.bodyBreak = null;
+    const stats = r.bodyActionStats ??= {};
+    if (body) { if (status !== "done") { try { body.sim.stopBreakingBlock?.(); } catch {} } }
+    const u = body ? unlend(bot, body, container) : { broke: false };
+    if (status === "done") { stats.breakDone = (stats.breakDone || 0) + 1; r.bodyBreakSuspect = 0; }
+    else if (reason === "timeout") { stats.breakTimeout = (stats.breakTimeout || 0) + 1; r.bodyBreakSuspect = (r.bodyBreakSuspect || 0) + 1; }
+    else { stats.breakAbandoned = (stats.breakAbandoned || 0) + 1; }
+    r.bodyBreakResult = { key: st?.key, status, reason, toolBroke: u.broke, at: now };
+    traceSim(r, now, { ev: status === "done" ? "break_done" : reason === "timeout" ? "break_timeout" : "break_abandoned", cell: st?.key, ticks: st ? now - st.at : null, toolBroke: u.broke, suspect: r.bodyBreakSuspect || 0 });
+    return { status: status === "done" ? "done" : "failed", reason, toolBroke: u.broke };
+  }
+  function superviseBreak(bot, r, opts) {
+    const st = r.bodyBreak; if (!st) return null;
+    const now = opts.now; const body = bodyFor(bot, r);
+    if (!body) return finishBreak(bot, r, null, opts.container, "failed", "body_lost", now);
+    let cur = null; try { cur = (opts.typeIdAt || st.typeIdAt)?.(st.loc) ?? null; } catch {}
+    if (cur !== null && cur !== st.orig) return finishBreak(bot, r, body, opts.container || st.container, "done", null, now);
+    if (now - st.at > BODY.BREAK_TIMEOUT_TICKS) return finishBreak(bot, r, body, opts.container || st.container, "failed", "timeout", now);
+    if (now - st.polledAt > BODY.BREAK_ABANDON_TICKS) return finishBreak(bot, r, body, opts.container || st.container, "failed", "abandoned", now);
+    return { status: "pending" };
+  }
   function breakAt(bot, r, loc, opts) {
     const now = opts.now; const body = bodyFor(bot, r);
-    const stats = r.bodyActionStats ??= { breakStarted: 0, breakDone: 0, breakTimeout: 0, breakUnavailable: {}, attack: 0, attackUnavailable: {}, walk: 0, walkFailed: 0 };
+    const stats = r.bodyActionStats ??= { breakStarted: 0, breakDone: 0, breakTimeout: 0, breakAbandoned: 0, breakUnavailable: {}, attack: 0, attackUnavailable: {}, walk: 0, walkFailed: 0 };
+    stats.breakUnavailable ??= {};
     const unav = (why) => { stats.breakUnavailable[why] = (stats.breakUnavailable[why] || 0) + 1; return { status: "unavailable", reason: why }; };
+    const key = cellKey(loc);
+    // 同じセルの結果が既に出ていれば (毎 tick の監督で完了・時間切れした) それを返す
+    const done = r.bodyBreakResult; if (done && done.key === key && now - done.at <= BODY.BREAK_ABANDON_TICKS) { r.bodyBreakResult = null; return { status: done.status === "done" ? "done" : "failed", reason: done.reason, toolBroke: done.toolBroke }; }
+    const st = r.bodyBreak;
+    if (st && st.key === key) { st.polledAt = now; st.container = opts.container; st.typeIdAt = opts.typeIdAt; const sres = superviseBreak(bot, r, opts); if (sres && sres.status !== "pending") r.bodyBreakResult = null; return sres || { status: "pending" }; }
+    if (st) finishBreak(bot, r, body, opts.container, "failed", "replaced", now); // 別のセルへ移った: 前の破壊は置き去りにせず畳む
     if (!body) return unav("no_body");
     if (!body.actions.break) return unav("api_missing:breakBlock");
     if ((r.bodyBreakSuspect || 0) >= BODY.BREAK_SUSPECT_LIMIT) return unav("disabled_after_timeouts");
-    const key = cellKey(loc); const st = r.bodyBreak;
-    if (!st || st.key !== key) {
-      if (st) { try { body.sim.stopBreakingBlock?.(); } catch {} unlend(bot, body, opts.container); r.bodyBreak = null; }
-      const sp = body.sim.location; const eye = { x: sp.x, y: sp.y + 1.62, z: sp.z };
-      if (distance(eye, { x: loc.x + 0.5, y: loc.y + 0.5, z: loc.z + 0.5 }) > (opts.reach ?? 4.5)) return unav("out_of_reach");
-      lend(bot, body, opts.container, opts.toolSlot);
-      try { body.sim.lookAtBlock?.(loc); } catch {}
-      let ok;
-      try { ok = body.sim.breakBlock(loc); } catch (err) { unlend(bot, body, opts.container); hooks.noteFail(bot, "body:break_api_error", err); return unav("api_error"); }
-      if (ok === false) { unlend(bot, body, opts.container); return unav("refused"); }
-      r.bodyBreak = { key, at: now, orig: opts.origType };
-      stats.breakStarted++;
-      traceSim(r, now, { ev: "break_start", cell: key, orig: opts.origType, tool: body.custody?.typeId || null });
-      return { status: "pending" };
-    }
-    let cur = null; try { cur = opts.typeIdAt(loc); } catch {}
-    if (cur !== st.orig) {
-      r.bodyBreak = null; r.bodyBreakSuspect = 0;
-      const u = unlend(bot, body, opts.container); stats.breakDone++;
-      traceSim(r, now, { ev: "break_done", cell: key, ticks: now - st.at, toolBroke: u.broke });
-      return { status: "done", toolBroke: u.broke };
-    }
-    if (now - st.at > BODY.BREAK_TIMEOUT_TICKS) {
-      try { body.sim.stopBreakingBlock?.(); } catch {}
-      r.bodyBreak = null; r.bodyBreakSuspect = (r.bodyBreakSuspect || 0) + 1; unlend(bot, body, opts.container); stats.breakTimeout++;
-      traceSim(r, now, { ev: "break_timeout", cell: key, suspect: r.bodyBreakSuspect });
-      return { status: "failed", reason: "timeout" };
-    }
+    const sp = body.sim.location; const eye = { x: sp.x, y: sp.y + 1.62, z: sp.z };
+    if (distance(eye, { x: loc.x + 0.5, y: loc.y + 0.5, z: loc.z + 0.5 }) > (opts.reach ?? 4.5)) return unav("out_of_reach");
+    lend(bot, body, opts.container, opts.toolSlot);
+    try { body.sim.lookAtBlock?.(loc); } catch {}
+    let ok;
+    try { ok = body.sim.breakBlock(loc); } catch (err) { unlend(bot, body, opts.container); hooks.noteFail(bot, "body:break_api_error", err); return unav("api_error"); }
+    if (ok === false) { unlend(bot, body, opts.container); return unav("refused"); }
+    r.bodyBreak = { key, loc: { x: loc.x, y: loc.y, z: loc.z }, at: now, polledAt: now, orig: opts.origType, container: opts.container, typeIdAt: opts.typeIdAt, ret: ok };
+    stats.breakStarted = (stats.breakStarted || 0) + 1;
+    traceSim(r, now, { ev: "break_start", cell: key, orig: opts.origType, tool: body.custody?.typeId || null, ret: ok === undefined ? "undefined" : ok, simPos: round(sp) });
     return { status: "pending" };
   }
   // 攻撃: 身体が実際に殴る (武器は貸し出し、殴ったら戻す)
@@ -443,6 +460,6 @@ export function createBodyManager(gt, mc, hooks) {
   }
 
   return {
-    available, tick, followExcavation, cleanup, isBody, release, measureRange, breakAt, attackAt, walkTo, drainLoot,
+    available, tick, followExcavation, cleanup, isBody, release, measureRange, breakAt, attackAt, walkTo, drainLoot, superviseBreak,
   };
 }
