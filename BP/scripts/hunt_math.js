@@ -63,8 +63,9 @@ export function nearestEntityOfType(entities, typeId, selfPos) {
   try {
     if (!Array.isArray(entities) || !typeId || !selfPos) return null;
     let best = null, bestD = Infinity;
+    const want = String(typeId).includes(":") ? String(typeId) : "minecraft:" + typeId; // S304-004 (v0.5.312): 素の "cow" でも一致させる
     for (const e of entities) {
-      if (!e || e.typeId !== typeId || !e.location) continue;
+      if (!e || (e.typeId !== typeId && e.typeId !== want) || !e.location) continue;
       const dx = e.location.x - selfPos.x, dy = e.location.y - selfPos.y, dz = e.location.z - selfPos.z;
       const d = dx * dx + dy * dy + dz * dz;
       if (d < bestD) { bestD = d; best = e; }

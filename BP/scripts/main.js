@@ -689,7 +689,7 @@ function buildContext(bot, owner) {
       if (vis && (e.typeId === "minecraft:lightning_bolt" || e.typeId === "minecraft:tnt")) { flinchCand.push({ id: e.id, typeId: e.typeId, horizDist: Math.hypot(e.location.x - bot.location.x, e.location.z - bot.location.z) }); } // 0-P S7 (cyc2488 A08): 表示層も壁越しに拾わない。候補化は LOS 通過分だけ (演出の発火条件は不変)
       if (vis && e.typeId === "minecraft:xp_orb") { if (!xpOrbCand || d < xpOrbCand.d) xpOrbCand = { id: e.id, d, loc: { x: e.location.x, y: e.location.y, z: e.location.z } }; } // 0-P S7: 同上 (経験値オーブの方向も見えている分だけ)
       if (e.typeId.includes("villager")) { if (d > dangerR) continue; if (vis) { c.x.nearVillage = true; c.x.villagerDist = Math.min(c.x.villagerDist ?? 999, d); if (!e.typeId.includes("zombie") && (!villagerCand || d < villagerCand.d)) villagerCand = { id: e.id, d, loc: { x: e.location.x, y: e.location.y, z: e.location.z } }; } continue; } // 0-P S5: 村の存在・村人候補も LOS 通過分だけ登録する
-      if (["minecraft:sheep", "minecraft:cow", "minecraft:pig", "minecraft:chicken"].includes(e.typeId)) { if (vis) { scan.animals.push(e); scan.opportunities.push({ kind: "entity", typeId: e.typeId, pos: { x: e.location.x, y: e.location.y, z: e.location.z }, id: e.id }); } continue; } // 0-P S5: 家畜の目標化は LOS 通過分だけ
+      if (["minecraft:sheep", "minecraft:cow", "minecraft:pig", "minecraft:chicken"].includes(e.typeId)) { if (!vis) { try { if (d <= 16 && entityVisible(bot, e, { noFov: true })) (scan.animalsLos || (scan.animalsLos = [])).push(e); } catch {} } /* S304-004 (v0.5.312): 正面視野の外でも視線の通る近くの家畜を別枠で持つ (309 の振り向きは scan.animals=視野内しか見ておらず届かなかった) */ if (vis) { scan.animals.push(e); scan.opportunities.push({ kind: "entity", typeId: e.typeId, pos: { x: e.location.x, y: e.location.y, z: e.location.z }, id: e.id }); } continue; } // 0-P S5: 家畜の目標化は LOS 通過分だけ
       const isHostile = GVC_HOSTILE_SET.has(e.typeId) || (() => { try { return e.getComponent("minecraft:type_family")?.hasTypeFamily("monster"); } catch { return false; } })();
       if (isHostile) {
         if (d > dangerR) continue; // v0.4.66: 危険判定は従来距離
@@ -705,7 +705,7 @@ function buildContext(bot, owner) {
       }
       // HUNT-SCAN-BUCKET-01 (cyc2385): 非敵対の entity 供給源 (ウサギ/鱈/鮭/イカ/馬/ムーシュルーム等) の受け皿。
       // 家畜4種は上の分岐で処理済み。供給源集合に無い実体は保持しない (走査コストと機会提示の膨張防止)。
-      if (!isHostile && entitySourceIdSet().has(e.typeId)) { if (vis) { scan.animals.push(e); scan.opportunities.push({ kind: "entity", typeId: e.typeId, pos: { x: e.location.x, y: e.location.y, z: e.location.z }, id: e.id }); } continue; } // 0-P S5: 供給源の目標化も LOS 通過分だけ
+      if (!isHostile && entitySourceIdSet().has(e.typeId)) { if (!vis) { try { if (d <= 16 && entityVisible(bot, e, { noFov: true })) (scan.animalsLos || (scan.animalsLos = [])).push(e); } catch {} } if (vis) { scan.animals.push(e); scan.opportunities.push({ kind: "entity", typeId: e.typeId, pos: { x: e.location.x, y: e.location.y, z: e.location.z }, id: e.id }); } continue; } // 0-P S5: 供給源の目標化も LOS 通過分だけ
     }
   } catch (err) { scanOk = false; noteFail(bot, "entityScan", err); }
   // POLISH-ANIM-CATCHSIGHT-01 (cycle2200): 既存走査の id 差分でアイテム出現の辺を作る (表示層のみ・実機確認待ち)。
@@ -3379,7 +3379,7 @@ function findMissionTarget(bot, r, scan, step, scanUnknown = false) {
   const target = step.target;
   if (step.type === "hunt_entity") {
     let e = null;
-    if (target && target !== "hostile") { const pool = [...(scan?.hostiles || []), ...(scan?.animals || [])].filter((x) => x && !isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), x?.id)); e = nearestEntityOfType(pool.filter((x) => entityVisible(bot, x)), target, bot.location); if (!e) { const near = nearestEntityOfType(pool.filter((x) => { try { return dist(bot.location, x.location) <= HUNT_TURN_RADIUS && entityVisible(bot, x, { noFov: true }); } catch { return false; } }), target, bot.location); if (near) { e = near; try { const dx0 = near.location.x - bot.location.x, dz0 = near.location.z - bot.location.z; bot.setRotation?.({ x: 0, y: Math.atan2(-dx0, dz0) * 180 / Math.PI }); } catch {} if (!r.huntTurnNoted || Date.now() - r.huntTurnNoted > 10000) { r.huntTurnNoted = Date.now(); try { noteFail(bot, "hunt:engage_near", new Error(`${near.typeId} d=${dist(bot.location, near.location).toFixed(1)}`)); } catch {} } } } } // S304-004 (v0.5.309): 正面視野の外でも、視線の通る近く (16ブロック以内) の対象は振り向いて狙う。従来は背後の囲いの牛を見ずに広域探索へ出ていた // 0-P S5: 狩猟選出は選出時点で LOS を再判定する (scan 時点の losIds は移動で古びるため) // HUNT-NEAREST-01/HUNT-BAN-CELL-01 (cyc2385): 最寄り選択＋実体ban除外 (従来は走査順 .find)
+    if (target && target !== "hostile") { const pool = [...(scan?.hostiles || []), ...(scan?.animals || []), ...(scan?.animalsLos || [])].filter((x) => x && !isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), x?.id)); e = nearestEntityOfType(pool.filter((x) => entityVisible(bot, x)), target, bot.location); if (!e) { const near = nearestEntityOfType(pool.filter((x) => { try { return dist(bot.location, x.location) <= HUNT_TURN_RADIUS && entityVisible(bot, x, { noFov: true }); } catch { return false; } }), target, bot.location); if (near) { e = near; try { const dx0 = near.location.x - bot.location.x, dz0 = near.location.z - bot.location.z; bot.setRotation?.({ x: 0, y: Math.atan2(-dx0, dz0) * 180 / Math.PI }); } catch {} if (!r.huntTurnNoted || Date.now() - r.huntTurnNoted > 10000) { r.huntTurnNoted = Date.now(); try { noteFail(bot, "hunt:engage_near", new Error(`${near.typeId} d=${dist(bot.location, near.location).toFixed(1)}`)); } catch {} } } } } // S304-004 (v0.5.309): 正面視野の外でも、視線の通る近く (16ブロック以内) の対象は振り向いて狙う。従来は背後の囲いの牛を見ずに広域探索へ出ていた // 0-P S5: 狩猟選出は選出時点で LOS を再判定する (scan 時点の losIds は移動で古びるため) // HUNT-NEAREST-01/HUNT-BAN-CELL-01 (cyc2385): 最寄り選択＋実体ban除外 (従来は走査順 .find)
     else { const nh = scan?.nearestVisibleHostile || null; e = (nh && isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), nh.id)) ? ([...(scan?.hostiles || [])].filter((x) => x && x.location && entityVisible(bot, x) && !isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), x?.id)).sort((a, b) => dist(bot.location, a.location) - dist(bot.location, b.location))[0] || null) : nh; } // 0-P S5: 再選出も LOS 通過分だけ // LOG-SCAN R-alpha (cyc2466): 汎用 hunt も実体 ban を選出段で除外 (2608 と同方針) // HUNT-SUBST-01 (cyc2364): 種別指定時は別種への代替をしない。最寄り敵へのフォールバックは汎用指定 "hostile" のときだけ
     return e ? { found: true, kind: "entity", loc: { ...e.location }, typeId: e.typeId, entity: e } : (scanUnknown ? { found: false, detail: { state: "unknown" } } : { found: false }); // typeId は実体の種別を正とする (依頼種別で名乗らない)
   }
@@ -3387,7 +3387,7 @@ function findMissionTarget(bot, r, scan, step, scanUnknown = false) {
   const tail = String(target || "").split(":").pop();
   if ((step.type === "gather_block" || step.type === "side_collect") && (tail === "log" || tail.endsWith("_log"))) {
     const ids = allowedLogIds(target, LOG_BLOCK_IDS);
-    try { if (Array.isArray(r.treeCands) && r.treeCands.length) { const liveT = []; for (const c of r.treeCands) { let t = null; try { t = bot.dimension.getBlock(c.loc)?.typeId || null; } catch {} if (t && t === c.typeId && ids.includes(t)) liveT.push({ loc: c.loc, typeId: t }); else if (!t) liveT.push(c); } const liveTB = filterBanned(liveT, r.mBanKey, r.mBanUntil, Date.now()); const liveReadable = liveTB.filter((c) => { try { return !!bot.dimension.getBlock(c.loc)?.typeId; } catch { return true; } }); r.treeCands = liveReadable; const treeSel = r.workBan ? filterWorkBanned(liveReadable, r.workBan, Date.now()) : liveReadable; const tp = veinPickNearest(treeSel, bot.location); if (tp) return { found: true, kind: "block", loc: tp.loc, typeId: tp.typeId, detail: { state: "present", via: "tree" } }; } } catch {} // 0-D3 R1 + LOG-SCAN-BAN-SHADOW-01 (cyc2456): 鉱脈型ガードつき workBan で選定
+    try { if (Array.isArray(r.treeCands) && r.treeCands.length) { const liveT = []; for (const c of r.treeCands) { let t = null; try { t = bot.dimension.getBlock(c.loc)?.typeId || null; } catch {} if (t && t === c.typeId && ids.includes(t)) liveT.push({ loc: c.loc, typeId: t }); else if (!t) liveT.push(c); } const liveTB = filterBanned(liveT, r.mBanKey, r.mBanUntil, Date.now()); const liveReadable = liveTB.filter((c) => { try { return !!bot.dimension.getBlock(c.loc)?.typeId; } catch { return true; } }); r.treeCands = liveReadable; const treeSel = r.workBan ? filterWorkBanned(liveReadable, r.workBan, Date.now()) : liveReadable; const tp = veinPickNearest(treeSel, bot.location); if (tp) { try { const nb = (typeof nearerVisibleLog === "function") ? nearerVisibleLog(bot, r, ids, tp) : null; if (nb) return nb; } catch {} return { found: true, kind: "block", loc: tp.loc, typeId: tp.typeId, detail: { state: "present", via: "tree" } }; } } } catch {} /* S304-015 (v0.5.312): 既知の木 (treeCands) が先に返り、走査で見えている近い木 (途中で植えた木) を比べていなかった */ // 0-D3 R1 + LOG-SCAN-BAN-SHADOW-01 (cyc2456): 鉱脈型ガードつき workBan で選定
     // v0.4.64: 全樹種を1回の走査で確定させる (scanBlocksNear)。どれか1種でも stale なら一括走査し、
     // 全種の状態が必ず揃うため pending は発生しない。unknown (走査失敗過半) の扱いは従来どおり。
     if (ids.some((id) => scanCachePeek(r, id).state === "stale")) scanBlocksNear(bot, r, ids);
@@ -3595,7 +3595,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
     const h = mo.constraints?.hostiles;
     const ht = h === "ignore" ? "敵は無視して進みます。" : h === "fight" ? "敵は倒しながら行きます。" : "敵は避けて通ります。";
     const sides = (mo.sideTasks || []).map((s) => nameOfItem(s.target)).join("、");
-    let line = (mo.kind === "goto" && mo.area) ? `承知しました。座標（${mo.area.x}, ${mo.area.y}, ${mo.area.z}）へ向かいます。` : `承知しました。${nameOfItem(mo.target)}を${mo.amount}個、集めます。${ht}${sides ? `途中で${sides}も集めながら行きます。` : ""}${mo.returnTo === "home" ? "集めたら拠点へ入庫します。" : ""}`;
+    let line = (mo.kind === "goto" && mo.area) ? `承知しました。座標（${mo.area.x}, ${mo.area.y}, ${mo.area.z}）へ向かいます。` : (mo.kind === "hunt" ? `承知しました。${nameOfItem(mo.target)}${mo.amount > 1 ? `を${mo.amount}頭` : "を"}、倒しに行きます。` : `承知しました。${nameOfItem(mo.target)}を${mo.amount}個、集めます。${ht}`) + `${sides ? `途中で${sides}も集めながら行きます。` : ""}${mo.returnTo === "home" ? "集めたら拠点へ入庫します。" : ""}`;
     if (r.toolUseNote) { line += r.toolUseNote; r.toolUseNote = null; } // R-C4-1: 指定道具を装備できた場合のみ受理発話へ足す
     if (r.amountCapNote) { line += `上限は10,000個です。${nameOfItem(mo.target)}は10,000個で受けます。`; r.amountCapNote = null; }     if (mo.shearHonest) line += SHEAR_DISCLOSURE_NOTE; // SHEAR-HONEST-01 (0-N5, cyc2452): 毛刈りでなく討伐方式であることを受理時に明示する
     if (plan?.support === "gather_only") line += "精錬の工程は未対応です。原料の回収まで行います。";
@@ -4033,21 +4033,21 @@ function tickBranchMine(bot, owner, r, ctx) {
     // 幾何は spiral.js (純粋)、掘削は digAt (skipAccess→gateVia "tunnel" で掘削ゲート＋self_support免除)、
     // 移動は tunnelGateDest 経由で、段列を tunnelPath へ積むため帰路は exitTunnelIfNeeded がそのまま使える。
     const sKey = `${leg.item || ""}@${leg.depth ?? ""}`;
-    let st = r.spiral;
+    let st = r.spiral; if ((!st || st.key !== sKey) && typeof reuseKnownShaft === "function") { const ru = reuseKnownShaft(bot, r, pos, targetY, sKey); if (ru === "walk") return; if (ru) st = r.spiral = ru; } // SHAFT-REUSE-01 (v0.5.311): 前に掘った螺旋が近くにあれば、新しく掘らずにそれを通る
     if (!st || st.key !== sKey) {
       const wantDir = r.mineDir ? [r.mineDir.x, r.mineDir.z] : (() => { const hd = surveyHintDir(); return hd ? [hd.x, hd.z] : [1, 0]; })(); // キュー7 (cycle1443): 螺旋の出口方向を survey ヒントへ寄せる
       const v = chooseSpiralVariant({ y0: Math.floor(pos.y), targetY, wantDir });
-      st = r.spiral = { ...createSpiral({ x: Math.floor(pos.x), z: Math.floor(pos.z), y: Math.floor(pos.y), targetY, chirality: v.chirality, phase: v.phase }), key: sKey };
+      st = r.spiral = { ...createSpiral({ x: Math.floor(pos.x), z: Math.floor(pos.z), y: Math.floor(pos.y), targetY, chirality: v.chirality, phase: v.phase }), key: sKey }; try { rememberShaft(bot, r, st); } catch {}
     } else {
       const lk = spiralLocateK(st, pos);
-      if (lk == null) { // 螺旋の外に出ている: 現在セルで再アンカー (交差セルは「既に空＝開通済み」で吸収)
+      const ru2 = (lk == null && !st.reused && typeof reuseKnownShaft === "function") ? (() => { const keep = r.knownShafts; return reuseKnownShaft(bot, r, pos, targetY, sKey); })() : null; if (ru2 === "walk") return; if (ru2) { st = r.spiral = ru2; } else if (lk == null) { // 螺旋の外に出ている (SHAFT-REUSE-01 v0.5.311: 先に既知の螺旋を探す): 現在セルで再アンカー (交差セルは「既に空＝開通済み」で吸収)
         const wantDir = r.mineDir ? [r.mineDir.x, r.mineDir.z] : (() => { const hd = surveyHintDir(); return hd ? [hd.x, hd.z] : [1, 0]; })(); // キュー7 (cycle1443): 螺旋の出口方向を survey ヒントへ寄せる
         const v = chooseSpiralVariant({ y0: Math.floor(pos.y), targetY, wantDir });
-        st = r.spiral = { ...createSpiral({ x: Math.floor(pos.x), z: Math.floor(pos.z), y: Math.floor(pos.y), targetY, chirality: v.chirality, phase: v.phase }), key: sKey };
-      } else st.k = lk;
+        st = r.spiral = { ...createSpiral({ x: Math.floor(pos.x), z: Math.floor(pos.z), y: Math.floor(pos.y), targetY, chirality: v.chirality, phase: v.phase }), key: sKey }; try { rememberShaft(bot, r, st); } catch {}
+      } else if (!ru2) st.k = lk;
     }
     const total = spiralStepsTotal(st);
-    if (st.k >= total) { const h = spiralHeading(st, total); r.mineDir = { x: h[0], z: h[1] }; r.spiral = null; applyReSteer(); /* 到達: この tick は前方掘りへ落とす */ }
+    if (st.k >= total) { try { shaftNoteBottom(bot, r, st, st.targetY); } catch {} const h = spiralHeading(st, total); r.mineDir = { x: h[0], z: h[1] }; r.spiral = null; applyReSteer(); /* 到達: この tick は前方掘りへ落とす */ }
     else {
       for (const c of spiralDigCells(st, st.k + 1)) { // 頭上→足元の順 (順序がゲート成立の要)
         if (lavaNear(dim, c)) { if (!(typeof retryMineLeg === "function" && retryMineLeg(bot, r, leg, "spiral_lava"))) r.mineLeg = null; r.spiral = null; if (!r.mineLeg || !r.mineRelocTo) r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // KEEP-AT-IT-01 (v0.5.308): 溶岩に当たったら場所を変えて掘り直す (即座に畳まない)
@@ -5120,7 +5120,7 @@ function tickMission(bot, owner, ctx, scan) {
     }
   }
   try { if (ft && ft.found && r.mTargetLoc && ft.loc === r.mTargetLoc) ft = preemptNearTarget(bot, r, scan, step, ft); } catch {} // TARGET-PREEMPT-NEAR-01: 固定目標のときだけ (固定区間の外で適用する)
-  r.mFound = !!ft.found;
+  try { if (typeof mineFoundGate === "function") ft = mineFoundGate(bot, owner, r, step, ft); } catch {} r.mFound = !!ft.found; // MINE-FOUND-GATE-01 (v0.5.310): 洞窟の近くで見えている石・鉱石へ近づけず止まる時は、その場で掘り下げる
   try { r.mTargetState = { state: ft.found ? "present" : (ft.detail?.state || "absent"), typeId: step?.target || null, at: Date.now() }; } catch {} // Phase2 INSPECT Step 3a (v0.4.11): 対象状態の記録のみ (分岐は変えない、読み手移行は Step 3b)
   // Phase3 GOAP-lite 影評価 (v0.4.12→v0.4.14): gather ステップについて代替調達＋CRAFT/PLACE 計画を 5 秒間引きで計算し r.lastPlan へ記録するだけ (実行・分岐は変えない、Phase 4 の読み手用)。state は goap_state が三状態で構築する (99 番兵は廃止: near は存在=1、chest は中身実測の合算のみ)
   try {
@@ -6688,7 +6688,7 @@ function parserOrderToMission(o) {
   // (調達・装備・「ハサミでやります」を出さない)、方式明示の印だけを mission へ保持する。
   const shearDisc = shearDisclosureFor({ tool: o.tool, target: t.item || t.block || null, raw: o.raw, kind: o.kind });
   const mo = { kind: o.kind === "hunt" ? "hunt" : o.kind === "goto" ? "goto" : "gather", give: o.kind === "give", target: t.item || t.block || t.entity || null, amount: orderAmountOrDefault(o), constraints: { hostiles, forbiddenTargets, caps: Array.isArray(o.caps) ? o.caps : [], window: o.constraints?.window ? { raw: o.constraints.window.raw || "", kind: o.constraints.window.kind || "" } : null, allowOnly: aoId ? { target: aoId, verb: o.allowOnly.verb ?? null } : null }, sideTasks, returnTo: o.returnTo === "home" ? "home" : "owner", name: t.name || null, tool: shearDisc ? null : (o.tool ?? null), shearHonest: !!shearDisc, placement: o.placement ?? null, gearSet: Array.isArray(o.gearSet) ? o.gearSet : null, area: (o.area && Number.isFinite(o.area.x) && Number.isFinite(o.area.y) && Number.isFinite(o.area.z)) ? { x: o.area.x, y: o.area.y, z: o.area.z, dim: o.area.dim ?? null } : null }; // 0-C2 (cycle1215): caps を mission 制約へ同梱 (保持のみ)。0-C4 (cycle1321): 道具と設置位置も保持する。R-C2-4 (cyc2380): window 写しも保持する。R-C2-6 U6-2 (cyc2384): 注文自身の allowOnly も写す (永続化はしない)
-  try { mo.dual = makeOrderGoal(o, mo); } catch { mo.dual = null; } // R02 U4: 言語由来 Goal の影同伴 (記録のみ・読み手なし。mission への保持は mission.js の order 写しが担う)
+  if (mo.kind === "hunt" && typeof mo.target === "string" && mo.target && !mo.target.includes(":")) mo.target = "minecraft:" + mo.target; if (mo.kind === "hunt" && !(typeof o.amount === "number") && /(攻撃|倒し|倒せ|やっつけ|殴っ|叩い|仕留め)/.test(String(o.raw || ""))) mo.amount = 1; /* S304-004 (v0.5.312): 討伐の対象 ID を名前空間つきに (素の "cow" は実体 "minecraft:cow" と一致せず、彼女は一度も対象を見つけていなかった)。「攻撃して/倒して」の個数省略はその1頭 (旧既定32は「狩って」等のまま) */ try { mo.dual = makeOrderGoal(o, mo); } catch { mo.dual = null; } // R02 U4: 言語由来 Goal の影同伴 (記録のみ・読み手なし。mission への保持は mission.js の order 写しが担う)
   return mo;
 }
 
@@ -7290,6 +7290,7 @@ function handleChatMessage(p, rawIn) {
       r.lastTopic = winner.category; r.lastTopicAt = Date.now();
       return;
     }
+    if (winner.category === "rei_home_register" && typeof chatHomeRegister === "function") { const hr = chatHomeRegister(p, bot, r, raw); if (hr === false) { winner.text = "帰る場所を登録できませんでした。チェストのそばで、もう一度言ってください"; } } // S304-017 (v0.5.312): 会話の「拠点、登録完了」は発話だけで cb_home を書いていなかった
     if (winner.text) say(p, bot, winner.text, true);
     applyChatAct(p, bot, r, winner.act);
     try { conv.hear(raw, winner.category); conv.noteBot(winner.category, winner.category); } catch {}
@@ -7503,27 +7504,33 @@ function toolKindForBlock(typeId) {
 }
 function wearToolFor(bot, owner, r, blockTypeId) {
   const kind = toolKindForBlock(blockTypeId); if (!kind) return false;
-  const c = invOf(bot); if (!c) return false;
+  const c = invOf(bot);
   let best = null;
-  for (let i = 0; i < c.size; i++) {
+  for (let i = 0; c && i < c.size; i++) {
     let it = null; try { it = c.getItem(i); } catch {} if (!it || !String(it.typeId).endsWith("_" + kind)) continue;
     const mat = String(it.typeId).replace(/^minecraft:/, "").split("_")[0]; const tier = TOOL_TIER[mat] ?? 0;
     if (!best || tier > best.tier) best = { i, it, tier };
   }
+  // TOOL-WEAR-01 拡張 (v0.5.312, ゲート第2便 §5): 手に持っている (装備欄 Mainhand の) 道具も対象にする。持続露天掘りでは
+  // ツルハシが持ち物でなく手に移っていて、持ち物だけを見る従来の実装では一切減っていなかった。
+  let eq = null, mh = null;
+  try { eq = bot.getComponent?.("minecraft:equippable"); mh = eq?.getEquipment?.(EquipmentSlot.Mainhand) || null; } catch {}
+  if (mh && String(mh.typeId).endsWith("_" + kind)) { const t = TOOL_TIER[String(mh.typeId).replace(/^minecraft:/, "").split("_")[0]] ?? 0; if (!best || t >= best.tier) best = { i: -1, it: mh, tier: t, hand: true }; }
   if (!best) return false;
+  const put = (v) => { if (best.hand) eq.setEquipment(EquipmentSlot.Mainhand, v); else c.setItem(best.i, v); };
   const it = best.it; let d = null; try { d = it.getComponent("minecraft:durability"); } catch {}
   if (!d || !Number.isFinite(d.maxDurability ?? d.maxDamage)) return false;
   let unb = 0; try { const ec = it.getComponent("minecraft:enchantable"); const e = ec?.getEnchantment?.("unbreaking"); if (e && Number.isFinite(e.level)) unb = e.level; } catch {}
   if (unb > 0 && Math.random() >= 1 / (unb + 1)) return true;
   const max = d.maxDurability ?? d.maxDamage;
   if ((d.damage || 0) + 1 >= max) {
-    try { c.setItem(best.i, undefined); } catch { return false; }
+    try { put(undefined); } catch { return false; }
     try { bot.dimension.playSound?.("random.break", bot.location); } catch {}
     try { noteFail(bot, "tool:broken", new Error(it.typeId)); } catch {}
     try { if (owner && (!r.toolBrokeSayAt || Date.now() - r.toolBrokeSayAt > 30000)) { r.toolBrokeSayAt = Date.now(); say(owner, bot, `${nameOfItem(it.typeId)}が壊れました`, true); } } catch {}
     return true;
   }
-  try { d.damage = (d.damage || 0) + 1; c.setItem(best.i, it); } catch { return false; }
+  try { d.damage = (d.damage || 0) + 1; put(it); } catch { return false; }
   return true;
 }
 // S304-001/69 (v0.5.305): 鉱石 leg の地表探索の時間上限。対象が見つからない (unknown は「未発見」の常態で、不在は確定しない設計) まま
@@ -7532,6 +7539,7 @@ const MINE_SURFACE_SEARCH_MS = 30000, MINE_SURFACE_SEARCH_DEEP_MS = 5000; // v0.
 function mineSurfaceTimedOut(bot, r, step) {
   const now = Date.now(), key = `${bot.dimension.id}|${step.target}|${r.mission?.id ?? ""}`;
   const w = r.mineSurface;
+  if (r.mineDigNow === key) return true; // MINE-FOUND-GATE-01 (v0.5.310)
   if (w && w.key === key && w.fired) return true; // 一度地下へ渡したらこのミッション中は戻さない (1個採るたびに地表探索へ戻って水平移動していた)
   if (!w || w.key !== key || (step.have || 0) !== w.have) { r.mineSurface = { key, have: step.have || 0, at: now }; return false; }
   const deep = r.mineLeg && Number.isFinite(r.mineLeg.depth) && bot.location.y > r.mineLeg.depth + 10;
@@ -7628,3 +7636,109 @@ function legPickReq(r) {
   return lv;
 }
 const HUNT_TURN_RADIUS = 16; // S304-004 (v0.5.309)
+// MINE-FOUND-GATE-01 (v0.5.310): 洞窟の近くで「周りは石なのに丸石・石炭・鉄を掘らない」実機報告。
+// 洞窟は壁の石や鉱石が遠くまで見える (可視窓・光線走査) ため、潜行 leg でも「見えている遠い対象」へ向かう採取が
+// 優先され、洞窟の床や壁の足場が取れずに接近が止まり、潜行 (平原では動いた) へ渡らなかった。
+//   - 石・丸石: 手の届く範囲 (4.5) より遠い石は使わず、その場で掘り下げる (どこを掘っても石は出る)
+//   - 鉱石: 見えている対象に 20 秒寄っても作業が始まらなければ、その対象を外して掘り下げへ渡す (告知1回)
+const MINE_FOUND_STALL_MS = 20000, MINE_STONE_REACH = 4.5;
+function mineFoundGate(bot, owner, r, step, ft) {
+  if (!ft || !ft.found || ft.kind !== "block" || !step || step.type !== "gather_block" || !r.mineLeg || r.work) { if (!ft?.found || r.work) r.mineFoundWatch = null; return ft; }
+  const tid = String(step.target || ""), cell = String(ft.typeId || "");
+  const stoneLike = /(cobble|(^|:)stone$|deepslate$|cobbled_deepslate|group:stone)/.test(tid) || /(^|:)(stone|deepslate|granite|diorite|andesite|tuff)$/.test(cell);
+  const ore = /_ore$|ancient_debris/.test(cell);
+  if (!stoneLike && !ore) return ft;
+  const key = `${bot.dimension.id}|${step.target}|${r.mission?.id ?? ""}`, now = Date.now();
+  const d = Math.hypot(ft.loc.x + 0.5 - bot.location.x, ft.loc.y + 0.5 - bot.location.y, ft.loc.z + 0.5 - bot.location.z);
+  const toDig = () => { r.mineDigNow = key; r.mTargetLoc = null; r.mTargetKey = null; r.mineFoundWatch = null; return { found: false, detail: { state: "unknown", via: "mine_found_gate" } }; };
+  if (stoneLike && !ore && d > MINE_STONE_REACH) { if (r.mineDigNow !== key) { try { noteFail(bot, "mission:mine_dig_here", new Error(`${cell} d=${d.toFixed(1)}`)); } catch {} } return toDig(); }
+  const fk = `${ft.loc.x},${ft.loc.y},${ft.loc.z}`;
+  if (r.mineFoundSkip && r.mineFoundSkip[fk] > now) return toDig();
+  const w = r.mineFoundWatch;
+  if (!w || w.fk !== fk) { r.mineFoundWatch = { fk, at: now, best: d }; return ft; }
+  if (d < w.best - 1) { w.best = d; w.at = now; return ft; }
+  if (now - w.at < MINE_FOUND_STALL_MS) return ft;
+  if (!r.mineFoundSkip) r.mineFoundSkip = {}; r.mineFoundSkip[fk] = now + 300000;
+  try { noteFail(bot, "mission:mine_found_unreachable", new Error(`${cell} ${fk} d=${d.toFixed(1)}`)); } catch {}
+  try { if (owner && (!r.mineFoundSayAt || now - r.mineFoundSayAt > 60000)) { r.mineFoundSayAt = now; say(owner, bot, "見えている鉱石に近づけないので、ここから掘り進めます", true); } } catch {}
+  return toDig();
+}
+// SHAFT-REUSE-01 (v0.5.311): 掘った螺旋階段を覚えて、潜り直す時はそれを通る (実機報告: 道具が壊れて地上で作り直した後、
+// 今いる場所を起点に向きの違う螺旋を作り、既存の螺旋に重ねて掘り返していた → 道具の耐久と時間の無駄)。
+// 既存の螺旋のセルは空気なので、同じ幾何で辿れば digAt は "clear" を返し何も掘らない (耐久を使わない)。
+// 底へ着いた後の前方掘りは同じ螺旋の出口方向になるため、前の坑道もそのまま通って先端から掘り足す。
+const SHAFT_REUSE_RADIUS = 32, SHAFT_MAX = 8;
+function shaftStoreKey(bot) { return "cb_shafts"; }
+function loadShafts(bot, r) {
+  if (Array.isArray(r.knownShafts)) return r.knownShafts;
+  let a = []; try { const raw = bot.getDynamicProperty?.(shaftStoreKey(bot)); if (typeof raw === "string") a = JSON.parse(raw); } catch {}
+  r.knownShafts = Array.isArray(a) ? a.filter((s) => s && Number.isFinite(s.x0) && Number.isFinite(s.y0)) : [];
+  return r.knownShafts;
+}
+function rememberShaft(bot, r, st) {
+  const list = loadShafts(bot, r); const dim = bot.dimension.id;
+  const rec = { dim, x0: st.x0, z0: st.z0, y0: st.y0, chirality: st.chirality, phase: st.phase, bottom: st.targetY, at: Date.now() };
+  const i = list.findIndex((s) => s.dim === dim && s.x0 === rec.x0 && s.z0 === rec.z0 && s.y0 === rec.y0 && s.chirality === rec.chirality && s.phase === rec.phase);
+  if (i >= 0) { list[i].bottom = Math.min(list[i].bottom, rec.bottom); list[i].at = rec.at; } else { list.push(rec); while (list.length > SHAFT_MAX) list.shift(); }
+  try { bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } catch {}
+}
+function shaftNoteBottom(bot, r, st, y) { try { const list = loadShafts(bot, r); const s = list.find((x) => x.dim === bot.dimension.id && x.x0 === st.x0 && x.z0 === st.z0 && x.y0 === st.y0 && x.chirality === st.chirality && x.phase === st.phase); if (s && y < s.bottom) { s.bottom = y; bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } } catch {} }
+// 戻り値: 螺旋状態 (この場で既存の螺旋に乗っている) / "walk" (既存の螺旋の入口へ移動中) / null (近くに無い)
+function reuseKnownShaft(bot, r, pos, targetY, sKey) {
+  const list = loadShafts(bot, r); if (!list.length) return null;
+  const dim = bot.dimension.id, py = Math.floor(pos.y);
+  let best = null;
+  for (const s of list) {
+    if (s.dim !== dim || s.y0 < py - 1) continue; // 今の高さより上から始まる螺旋だけ (下にある螺旋へは入れない)
+    const d = Math.hypot(pos.x - (s.x0 + 1), pos.z - (s.z0 + 1)); if (d > SHAFT_REUSE_RADIUS) continue;
+    if (!best || d < best.d) best = { s, d };
+  }
+  if (!best) return null;
+  const s = best.s;
+  const st = { ...createSpiral({ x: 0, z: 0, y: s.y0, targetY: Math.min(targetY, s.y0 - 1), chirality: s.chirality, phase: s.phase }), x0: s.x0, z0: s.z0, key: sKey, reused: true };
+  const lk = spiralLocateK(st, pos);
+  if (lk != null) { st.k = lk; if (!r.shaftReuseNoted || r.shaftReuseNoted !== `${s.x0},${s.z0},${s.y0}`) { r.shaftReuseNoted = `${s.x0},${s.z0},${s.y0}`; try { noteFail(bot, "branchmine:shaft_reuse", new Error(`${s.x0},${s.y0},${s.z0} k=${lk} bottom=${s.bottom}`)); } catch {} } rememberShaft(bot, r, st); return st; }
+  // 入口 (今の高さに一番近い段) へ移動する。上の段から入れば空いた段を降りるだけになる
+  const kEntry = Math.max(0, Math.min(s.y0 - py, s.y0 - s.bottom));
+  const c = spiralStepCell(st, kEntry);
+  const ent = { x: c.x + 0.5, y: c.y, z: c.z + 0.5 };
+  if (!r.shaftWalk || r.shaftWalk.k !== `${s.x0},${s.z0},${s.y0}`) r.shaftWalk = { k: `${s.x0},${s.z0},${s.y0}`, at: Date.now() };
+  if (Date.now() - r.shaftWalk.at > 60000) { // 1分着けなければ諦めて忘れる (塞がれた・崩れた)
+    const i = list.indexOf(s); if (i >= 0) list.splice(i, 1); try { bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } catch {}
+    try { noteFail(bot, "branchmine:shaft_forget", new Error(`${s.x0},${s.y0},${s.z0}`)); } catch {}
+    r.shaftWalk = null; return null;
+  }
+  r.target = ent;
+  return "walk";
+}
+// S304-017 (v0.5.312): 会話経路の拠点登録。chat_rei の rei_home_register は「拠点、登録完了」と話すだけで (act は patrol_home=
+// 作業モード切替)、実際の登録 (cb_home) はリモコンのフォーム経路にしか無かった。直後の「雨が止んだら拠点に戻って」が
+// homeOf() で登録なし扱いになっていた。登録の意図がはっきりした発話だけ、フォームと同じ形 (近くのコンテナ優先、無ければ主人の足元) で登録する。
+const HOME_REGISTER_RE = /((ここ|この場所|そこ)(を|が)?(拠点|家|ホーム|帰る場所))|(拠点|家|ホーム|帰る場所)(を|に)?(登録|設定|にして|にする|だ$|です)|ここが家/;
+function chatHomeRegister(p, bot, r, raw) {
+  const t = String(raw || "");
+  if (!HOME_REGISTER_RE.test(t) || /(戻|帰って|帰れ|行って|どこ|[?？])/.test(t)) return null; // 帰還・質問は登録ではない
+  let loc = null;
+  try { const vb = p.getBlockFromViewDirection?.({ maxDistance: 10 }); if (vb && isContainerBlock(vb.block.typeId)) loc = vb.block.location; } catch {}
+  if (!loc) { outer: for (let x = -4; x <= 4; x++) for (let y = -2; y <= 2; y++) for (let z = -4; z <= 4; z++) { try { const b = p.dimension.getBlock({ x: Math.floor(p.location.x) + x, y: Math.floor(p.location.y) + y, z: Math.floor(p.location.z) + z }); if (b && isContainerBlock(b.typeId)) { loc = b.location; break outer; } } catch {} } }
+  if (!loc) { try { loc = { x: Math.floor(p.location.x), y: Math.floor(p.location.y), z: Math.floor(p.location.z) }; } catch { return false; } }
+  try {
+    dps(bot, "cb_home", JSON.stringify(stampPersistVersion({ x: loc.x, y: loc.y, z: loc.z, dim: p.dimension.id })));
+    const ok = !!homeOf(bot);
+    try { noteFail(bot, ok ? "home:registered" : "home:register_failed", new Error(`${loc.x},${loc.y},${loc.z} via=chat`)); } catch {}
+    return ok;
+  } catch { return false; }
+}
+// S304-015 (v0.5.312): 原木選択の既知の木 (知覚で積んだ treeCands) 経路は走査より前に return しており、309 の
+// recheckKnownScan 側の修正 (近い方を採る) に届いていなかった (項目71: 植えた木 3 マスより既存の木 7 マスを選択)。
+// 既知の木を返す前に、可視走査の結果で 1.5 ブロック以上近い木があればそちらを選ぶ。乗り換え (preemptNearTarget) も
+// findMissionTarget を通るため、作業の合間に近い木が見えれば固定目標から乗り換わる。
+function nearerVisibleLog(bot, r, ids, tp) {
+  if (ids.some((id) => scanCachePeek(r, id).state === "stale")) scanBlocksNear(bot, r, ids);
+  const dTp = dist(bot.location, tp.loc); let best = null;
+  for (const id of ids) { const pk = scanCachePeek(r, id); if (pk.state !== "hit" || !pk.loc) continue; if (scanBanned(r, pk.loc, id, Date.now())) continue; if (r.workBan && isWorkBanned(r.workBan, pk.loc, id, Date.now())) continue; const d = dist(bot.location, pk.loc); if (!best || d < best.d) best = { loc: pk.loc, typeId: id, d }; }
+  if (!best || best.d + 1.5 > dTp) return null;
+  const k = `${best.loc.x},${best.loc.y},${best.loc.z}`;
+  if (r.nearLogNoted !== k) { r.nearLogNoted = k; try { noteFail(bot, "mission:target_select_near", new Error(`${best.typeId} d=${best.d.toFixed(1)} < known ${dTp.toFixed(1)}`)); } catch {} }
+  return { found: true, kind: "block", loc: best.loc, typeId: best.typeId, detail: { state: "present", via: "near_scan" } };
+}
