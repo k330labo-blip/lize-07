@@ -6191,7 +6191,7 @@ system.runInterval(() => {
     }
     if (liqEsc && r.liquidEscape?.dest) { r.excavationMove = null; r.target = { ...r.liquidEscape.dest }; consumed = true; } // LIQUID-STAND-ESCAPE-01: 退避中は退避先へ固定
     if (!consumed && r.buildPlan && r.buildPlan.stage === "build") consumed = tickBuild(bot, p, r, ctx);
-    try { if (typeof tickAffect === "function") tickAffect(bot, p, r, ctx, scan); } catch {} /* AFFECT-01: 内部状態の更新と感情由来の発話 (行動は変えない) */ if (!consumed && !liqEsc && (!(move && (move.p || 0) >= 500) || (typeof homeCareOverride === "function" && homeCareOverride(bot, r, ctx, move))) && typeof tickInitiative === "function") { try { if (tickInitiative(bot, p, r, ctx, scan, mode)) consumed = true; } catch {} } if (!consumed) { /* INITIATIVE-01 (v0.5.314): 指示が無い間の自発行動 */
+    try { if (typeof tickAffect === "function") tickAffect(bot, p, r, ctx, scan); } catch {} if (!consumed && typeof tickAdvisorAction === "function") { try { if (tickAdvisorAction(bot, p, r, ctx, scan)) consumed = true; } catch {} } /* v0.5.323: 確認済みの行動案を実行 */ /* AFFECT-01: 内部状態の更新と感情由来の発話 (行動は変えない) */ if (!consumed && !liqEsc && (!(move && (move.p || 0) >= 500) || (typeof homeCareOverride === "function" && homeCareOverride(bot, r, ctx, move))) && typeof tickInitiative === "function") { try { if (tickInitiative(bot, p, r, ctx, scan, mode)) consumed = true; } catch {} } if (!consumed) { /* INITIATIVE-01 (v0.5.314): 指示が無い間の自発行動 */
       const effRaw = move || { act: mode === "stay" ? "stay_anchor" : "follow", id: "default" };
       const eff0 = mode === "stay" && effRaw.act === "idle_hover" ? { ...effRaw, act: "stay_anchor", id: "stay_anchor_override" } : effRaw; // stay時は気分アイドルよりアンカー維持を優先
       // ヒステリシス（非ミッション分岐のみ）: 前回行動を最低2サイクル保持し閾値振動を断つ。生命危機への切替は即時
@@ -7127,7 +7127,7 @@ function handleChatMessage(p, rawIn) {
   let langIR = null; try { langIR = buildLangIR(und); } catch { langIR = null; } // R01 U1
   if (und?.features?.praise) r.lastPraiseAt = now;
   const ctx = r.lastCtx || buildContext(bot, p).ctx;
-
+  if (handleLocalAdvisor(p, bot, r, raw, now)) return;
   // GATE-CANCEL-3STATE-01 (cyc2620): 中止は mission の状態でなく「畳む対象があるか」で届ける。従来の3分岐は longtask との組合せで届かない・残る欠陥があったため統一する
   if ((r.mission || r.longtask || r.pendingConditionOrder || (r.sustain && r.sustain.phase !== "suspended")) && gateCancel(und?.normalized || raw).fire) {
     const hadMission = !!r.mission, hadLongtask = !!r.longtask, hadPending = !!r.pendingConditionOrder;
@@ -7375,8 +7375,8 @@ function handleChatMessage(p, rawIn) {
   }
   const chat = matchCat(CHAT_ALL, msg, false, r, conv);
   if (chat) { const prop = adaptChat(chat.cat, { text: pick(chat.cat.replies || []), keyLen: chat.keyLen }); if (prop) proposals.push(prop); }
-
   let winner = null; try { winner = arbitrate(proposals.filter(Boolean), conv.getContext()); } catch {}
+  if (!winner && !parsed) winner = replyToUnclassifiedInput(p, raw, ctx, r);
   system.run(() => {
     if (!winner) {
       r.fallbackStreak = (r.fallbackStreak || 0) + 1;
@@ -8345,4 +8345,188 @@ function stallNoProgressCheck(bot, r, have, step) {
   try { noteFail(bot, "work:stall_no_progress", new Error(`${step.target || "?"} have=${have} ${Math.round((now - S.since) / 1000)}s target=${tgt} relocated=${relocated}`)); } catch {}
   r.mStall = { have, step, since: now, pos: { x: pos.x, y: pos.y, z: pos.z } }; r.mStallTrips = (r.mStallTrips || 0) + 1;
   return true;
+}
+// Diagnostic-only recorder for input that fell through the existing chat routing.
+import { createIntentDiagnostics, probeIntents } from "./intent_vector.js";
+import { answerConversationHelp } from "./conversation_help.js";
+import { chooseIntentReply, prepareIntentReply } from "./intent_reply.js";
+import { INTENT_MODEL } from "./intent_vector_model.js";
+
+const highResolutionClock = typeof globalThis.performance?.now === "function";
+const intentClock = highResolutionClock ? () => globalThis.performance.now() : Date.now;
+const intentDiagnostics = createIntentDiagnostics(INTENT_MODEL, {
+  clock: intentClock,
+  clockSource: highResolutionClock ? "performance.now" : "Date.now",
+  log: (entry) => console.warn(entry),
+});
+
+system.afterEvents.scriptEventReceive.subscribe(({ id, message, sourceType }) => {
+  if (id === "lize:intent_probe" && sourceType === "Server") intentDiagnostics.configure(message.trim());
+});
+
+function replyToUnclassifiedInput(player, raw, ctx, state) {
+  try {
+    const started = intentClock();
+    const safeToTalk = !(ctx.danger?.safetyCount > 0);
+    const help = safeToTalk ? answerConversationHelp(raw, ctx, state) : null;
+    const cue = safeToTalk && !help ? prepareIntentReply(raw) : null;
+    const prediction = cue ? probeIntents(raw, INTENT_MODEL, intentClock) : null;
+    const reply = help || chooseIntentReply(cue, prediction, ctx.flags?.bond ?? 0, raw);
+    intentDiagnostics.observe(player, raw, null, null, prediction, reply, Math.max(0, intentClock() - started));
+    return reply;
+  } catch {
+    return null;
+  }
+}
+
+import { makeLocalAdvice } from "./local_advisor.js";
+import { buildLocalActionProposal, reviewLocalActionProposal } from "./local_action_proposal.js";
+
+let localAdvisorTiming = false;
+let localAdvisorSerial = 0;
+system.afterEvents.scriptEventReceive.subscribe(({ id, message, sourceType }) => {
+  if (id !== "lize:advisor_timing" || sourceType !== "Server") return;
+  if (message.trim() === "on") localAdvisorTiming = true;
+  if (message.trim() === "off") localAdvisorTiming = false;
+});
+
+const localAdvisorActionLabels = {
+  inspect_surroundings: "周囲を確認", inspect_route: "経路を確認",
+  inspect_inventory: "持ち物を確認", inspect_workstation: "装置や作業場所を確認",
+};
+
+function handleLocalAdvisor(player, bot, state, raw, now) {
+  if (r_cancelAdvisor(player, bot, state, raw)) return true;
+  const exec = /^(?:提案実行|行動案実行)(?:[：:\s]+(\S+))?$/u.exec(raw.trim());
+  if (exec) { startAdvisorRun(player, bot, state, exec[1] || state.localAdviceProposal?.id || "", now); return true; }
+  const match = /^(相談|提案|提案確認)[：:\s]+([\s\S]+)$/u.exec(raw.trim());
+  if (!match) return false;
+  const [, mode, question] = match;
+  try {
+    const binding = { ownerId: player.id, botId: bot.id, dimensionId: bot.dimension.id };
+    if (player.dimension.id !== binding.dimensionId) {
+      say(player, bot, "今いる場所が別の次元です。同じ次元で周囲を確認してから相談してください。", true);
+      return true;
+    }
+    if (mode === "提案確認") {
+      const proposal = reviewLocalActionProposal(state.localAdviceProposal, { ...binding, id: question.trim(), now });
+      const actions = proposal?.actions.map(({ kind }) => localAdvisorActionLabels[kind]).join("、");
+      say(player, bot, actions ? `提案 ${proposal.id} は確認待ちです。${actions}。実行するなら「提案実行: ${proposal.id}」と言ってください。` :
+        "その番号の有効な提案はありません。必要ならもう一度、提案を頼んでください。", true);
+      return true;
+    }
+    state.localAdviceProposal = null;
+    const started = intentClock();
+    const snapshot = buildContext(bot, player).ctx;
+    const observed = intentClock();
+    const prior = state.localAdviceMemory;
+    const priorTopics = prior && prior.dimensionId === binding.dimensionId &&
+      now >= prior.at && now - prior.at < 120_000 ? prior.topics : [];
+    const advice = makeLocalAdvice(question, snapshot, state, priorTopics);
+    const completed = intentClock();
+    state.localAdviceMemory = advice.topics.length ? { topics: advice.topics, at: now, dimensionId: binding.dimensionId } : null;
+    let text = advice.text;
+    if (mode === "提案" && advice.actionKinds.length) {
+      const id = `${now.toString(36)}-${(++localAdvisorSerial).toString(36)}`;
+      const proposal = buildLocalActionProposal({ ...binding, id, now, actionKinds: advice.actionKinds });
+      state.localAdviceProposal = proposal;
+      text += ` 行動案 ${id}（確認待ち: ${proposal.actions.map(({ kind }) => localAdvisorActionLabels[kind]).join("、")}）を用意しました。実行するなら「提案実行」と言ってください（1分以内）。`;
+    }
+    say(player, bot, text, true);
+    if (localAdvisorTiming) {
+      const ms = (a, b) => Math.max(0, a - b).toFixed(2);
+      player.sendMessage(`[LIZE ローカル相談] 観測 ${ms(observed, started)} ms / 相談処理 ${ms(completed, observed)} ms / 合計 ${ms(completed, started)} ms`);
+    }
+  } catch {
+    say(player, bot, "いまの状況を読み取れませんでした。場所や困っていることを言い直してもらえますか？", true);
+  }
+  return true;
+}
+
+// ---- v0.5.323: 行動案の実行 (所有者の明示確認・最新の観測での安全判断・既存タスクとの調停・身体の地表移動) ----
+import { ADVISOR_RUN, patrolPoints, summarizeSurroundings, diagnoseFurnace, diagnoseHopper, inventorySummary, advisorSafety } from "./advisor_action.js";
+const ADVISOR_MOB_JP = { "minecraft:zombie": "ゾンビ", "minecraft:skeleton": "スケルトン", "minecraft:creeper": "クリーパー", "minecraft:spider": "クモ", "minecraft:enderman": "エンダーマン", "minecraft:witch": "ウィッチ", "minecraft:husk": "ハスク", "minecraft:drowned": "ドラウンド", "minecraft:stray": "ストレイ", "minecraft:phantom": "ファントム", "minecraft:slime": "スライム", "minecraft:pillager": "ピリジャー" };
+function advisorBusy(r) { return (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) || r.longtask || r.buildPlan || (r.sustain && r.sustain.phase !== "suspended") || r.pendingConditionOrder; }
+function r_cancelAdvisor(player, bot, state, raw) {
+  if (!state.advisorRun || !/^(やめて|ストップ|止まって|中止|もういい)/u.test(String(raw).trim())) return false;
+  state.advisorRun = null; say(player, bot, "確認をやめました。", true); try { noteFail(bot, "advisor:run_cancelled", new Error("owner")); } catch {} return true;
+}
+function startAdvisorRun(player, bot, state, id, now) {
+  const proposal = reviewLocalActionProposal(state.localAdviceProposal, { ownerId: player.id, botId: bot.id, dimensionId: bot.dimension.id, id, now });
+  if (!proposal) { say(player, bot, "実行できる行動案がありません（1分の期限切れか、番号が違います）。もう一度「提案: …」で頼んでください。", true); return; }
+  if (player.dimension.id !== bot.dimension.id) { say(player, bot, "別の次元にいるので、今は確認に行けません。", true); return; }
+  if (advisorBusy(state)) { say(player, bot, "今の指示の途中なので、確認には行けません。先に「やめて」と言ってから、もう一度どうぞ。", true); return; }
+  const ctx = buildContext(bot, player).ctx; const unsafe = advisorSafety(ctx);
+  if (unsafe) { say(player, bot, `${unsafe}、今は確認に行きません。落ち着いてから、もう一度「提案実行」と言ってください。`, true); try { noteFail(bot, "advisor:run_refused_unsafe", new Error(unsafe)); } catch {} return; }
+  state.localAdviceProposal = { ...state.localAdviceProposal, status: "executing" };
+  state.advisorRun = { id: proposal.id, ownerId: player.id, kinds: proposal.actions.map((a) => a.kind), i: 0, step: null, startedAt: now, reports: [] };
+  try { noteFail(bot, "advisor:run_start", new Error(`${proposal.id} ${state.advisorRun.kinds.join(",")}`)); } catch {}
+  say(player, bot, `分かりました。${state.advisorRun.kinds.map((k) => localAdvisorActionLabels[k]).join("、")}をします。止めるときは「やめて」です。`, true);
+}
+function advisorFinish(bot, owner, r, text) {
+  const run = r.advisorRun; r.advisorRun = null; if (r.localAdviceProposal?.id === run?.id) r.localAdviceProposal = null;
+  if (text) say(owner, bot, text, true);
+  try { noteFail(bot, "advisor:run_done", new Error(`${run?.id} ${run?.kinds?.join(",")}`)); } catch {}
+  return true;
+}
+// 移動ループから毎 tick。行動中は true を返して脳の移動意見より優先する (consumed)。
+function tickAdvisorAction(bot, owner, r, ctx, scan) {
+  const run = r.advisorRun; if (!run) return false;
+  const now = Date.now();
+  if (owner.id !== run.ownerId) return false;
+  if (advisorBusy(r)) { r.advisorRun = null; return false; } // 新しい指示が入った: 行動案はそこで終わり (指示が優先)
+  const unsafe = advisorSafety(ctx);
+  if (unsafe) return advisorFinish(bot, owner, r, `${unsafe}、確認を中断しました。${run.reports.join(" ")}`);
+  if (now - run.startedAt > ADVISOR_RUN.MAX_MS) return advisorFinish(bot, owner, r, `時間がかかりすぎたので、確認はここまでです。${run.reports.join(" ")}`);
+  const kind = run.kinds[run.i];
+  if (!kind) return advisorFinish(bot, owner, r, run.reports.join(" ") || "確認しました。");
+  const next = (report) => { if (report) run.reports.push(report); run.i++; run.step = null; return true; };
+  const at = (p) => Math.hypot(bot.location.x - p.x, bot.location.z - p.z) <= ADVISOR_RUN.ARRIVE;
+  if (kind === "inspect_surroundings") {
+    const st = run.step ??= { pts: patrolPoints({ x: owner.location.x, y: owner.location.y, z: owner.location.z }), k: 0, since: now, obs: { hostiles: {}, lava: false, lavaSides: new Set(), points: 0, planned: 4 } };
+    const pt = st.pts[st.k];
+    if (!pt) return next(summarizeSurroundings(st.obs, (id) => ADVISOR_MOB_JP[id] || null));
+    try { const e = scan?.nearestVisibleHostile; if (e) { const h = st.obs.hostiles[e.typeId] ??= { sides: new Set() }; h.sides.add(pt.name); } } catch {}
+    if (ctx?.danger?.lavaNear) { st.obs.lava = true; st.obs.lavaSides.add(pt.name); }
+    if (at(pt) || now - st.since > ADVISOR_RUN.POINT_MS) { if (at(pt)) st.obs.points++; st.k++; st.since = now; }
+    r.target = { x: pt.x, y: pt.y, z: pt.z }; r.moveAct = "follow";
+    return true;
+  }
+  if (kind === "inspect_route") {
+    const st = run.step ??= { since: now, mode: r.tunnelPath?.length ? "tunnel" : "home" };
+    if (st.mode === "tunnel") {
+      if (!r.tunnelPath?.length) return next("坑道の出口まで戻りました。ここから地上へ出られます。");
+      r.tunnelExiting = true; return false; // 帰り道は既存の坑道の帰還 (身体が歩く) に任せる
+    }
+    const h = homeOf(bot); const ep = h && h.dim === bot.dimension.id ? homeEntryPoint(bot, h) : null;
+    if (!ep) return next("帰る場所が登録されていないので、帰り道は案内できません。「ここを拠点にして」で登録できます。");
+    const dHome = Math.hypot(bot.location.x - ep.x, bot.location.z - ep.z);
+    if (dHome <= 3) return next("拠点に着きました。ここが帰り道の終点です。");
+    const dOwner = Math.hypot(bot.location.x - owner.location.x, bot.location.z - owner.location.z);
+    if (dOwner > ADVISOR_RUN.LEAD_WAIT) { r.target = { x: bot.location.x, y: bot.location.y, z: bot.location.z }; if (!st.waitSaid) { st.waitSaid = true; say(owner, bot, "ついてきてください。ここで待っています。", true); } return true; } // 主人を置いていかない
+    st.waitSaid = false; r.target = { x: ep.x, y: ep.y, z: ep.z }; r.moveAct = "follow";
+    if (now - run.startedAt > ADVISOR_RUN.MAX_MS - 2000) return next(`拠点まであと${Math.round(dHome)}ブロックです。方角はこのまま、私の進んだ方です。`);
+    return true;
+  }
+  if (kind === "inspect_inventory") {
+    const ofCont = (c, ent) => { if (!c) return null; const worn = []; for (let i = 0; i < c.size; i++) { const it = c.getItem(i); if (!it) continue; try { const d = it.getComponent("minecraft:durability"); const max = d?.maxDurability; if (max) { const pct = Math.round(100 * (1 - (d.damage || 0) / max)); if (pct <= 20) worn.push({ name: nameOfItem(it.typeId), pct }); } } catch {} } return { free: c.emptySlotsCount ?? 0, worn, home: !!homeOf(ent) }; };
+    return next(inventorySummary(ofCont(invOf(bot), bot), ofCont(invOf(owner), bot)));
+  }
+  if (kind === "inspect_workstation") {
+    const st = run.step ??= (() => {
+      const dim = bot.dimension, o = owner.location; let best = null;
+      for (let x = -ADVISOR_RUN.SEARCH_R; x <= ADVISOR_RUN.SEARCH_R; x++) for (let y = -2; y <= 3; y++) for (let z = -ADVISOR_RUN.SEARCH_R; z <= ADVISOR_RUN.SEARCH_R; z++) {
+        let b = null; try { b = dim.getBlock({ x: Math.floor(o.x) + x, y: Math.floor(o.y) + y, z: Math.floor(o.z) + z }); } catch {}
+        if (!b || !/(^|:)(furnace|blast_furnace|smoker|lit_furnace|lit_blast_furnace|lit_smoker|hopper)$/.test(b.typeId)) continue;
+        const d = Math.hypot(x, y, z); if (!best || d < best.d) best = { d, loc: { ...b.location }, typeId: b.typeId };
+      }
+      return { dev: best, since: now };
+    })();
+    if (!st.dev) return next("あなたの近く（6ブロック以内）に、かまど・溶鉱炉・燻製器・ホッパーは見つかりませんでした。");
+    const stand = { x: st.dev.loc.x + 0.5, y: st.dev.loc.y, z: st.dev.loc.z + 0.5 };
+    if (Math.hypot(bot.location.x - stand.x, bot.location.y - stand.y, bot.location.z - stand.z) > 3.5 && now - st.since < ADVISOR_RUN.POINT_MS) { r.target = stand; r.moveAct = "follow"; return true; }
+    let slots = []; try { const c = bot.dimension.getBlock(st.dev.loc)?.getComponent("minecraft:inventory")?.container; if (c) for (let i = 0; i < c.size; i++) { const it = c.getItem(i); slots.push(it ? { typeId: it.typeId, amount: it.amount, maxAmount: it.maxAmount, name: nameOfItem(it.typeId) } : null); } } catch {}
+    return next(/hopper$/.test(st.dev.typeId) ? diagnoseHopper(slots) : diagnoseFurnace(st.dev.typeId, slots));
+  }
+  return next(null);
 }
