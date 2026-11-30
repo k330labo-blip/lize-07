@@ -3137,12 +3137,12 @@ function lookupSurvey(bot, ids, banKey = null, skipFn = null) { // LOG-SCAN-BAN-
   return null;
 }
 // 探索: 中心区画から近い順に、まだ調べ終えていない区画を返す。全部調べ終えていれば null
-function nextExploreRegion(dimId, center, from) {
-  const c = regionOf(center.x, center.z);
+function nextExploreRegion(dimId, center, from, skip) {
+  const c = regionOf(center.x, center.z); const nowS = Date.now();
   const list = [];
   for (let dx = -EXPLORE_MAX_RING; dx <= EXPLORE_MAX_RING; dx++) for (let dz = -EXPLORE_MAX_RING; dz <= EXPLORE_MAX_RING; dz++) {
     const rx = c.rx + dx, rz = c.rz + dz;
-    if (surveyDone(surveys.get(surveyKeyOf(dimId, rx, rz)))) continue;
+    if (surveyDone(surveys.get(surveyKeyOf(dimId, rx, rz)))) continue; if (skip && skip[`${dimId}:${rx},${rz}`] > nowS) continue; // S304-001 (v0.5.305): 近づけなかった区画は一定時間候補から外す
     const mx = rx * REGION_SIZE + REGION_SIZE / 2, mz = rz * REGION_SIZE + REGION_SIZE / 2;
     const ring = Math.max(Math.abs(dx), Math.abs(dz));
     list.push({ rx, rz, x: mx, z: mz, ring, d: Math.hypot(mx - from.x, mz - from.z) });
@@ -4856,7 +4856,7 @@ function applyDirective(bot, owner, r, ctx, scan, d) {
       let tgt = null; const t = d.target;
       if (t === "owner") tgt = behindOf(owner, 2);
       else if (t === "home") { const h = homeOf(bot); tgt = h ? { x: h.x + 0.5, y: h.y + 1, z: h.z + 0.5 } : behindOf(owner, 2); }
-      else if (t && t.type === "search" && t.regionMode) { const c = t.center || bot.location; const nr = nextExploreRegion(bot.dimension.id, c, bot.location); tgt = nr ? { x: nr.x, y: bot.location.y, z: nr.z } : { ...bot.location }; r.exploreRegion = nr; } // v0.4.66: まだ調べていない区画の中心へ
+      else if (t && t.type === "search" && t.regionMode) { const c = t.center || bot.location; const nr = pickExploreRegion(bot, owner, r, c); tgt = nr ? { x: nr.x, y: bot.location.y, z: nr.z } : { ...bot.location }; r.exploreRegion = nr; } // v0.4.66: まだ調べていない区画の中心へ
       else if (t && t.type === "search") { if (t.wp) { tgt = { x: t.wp.x, y: bot.location.y, z: t.wp.z }; } else { const c = t.center || bot.location; const ang = ((r.mission?.obsCount || 0) % 8) * (Math.PI / 4); const rad = Math.min(t.radius || 8, 24); tgt = { x: c.x + Math.cos(ang) * rad, y: c.y, z: c.z + Math.sin(ang) * rad }; } } // v0.4.64: 巡回点 wp があればそこへ直行する (旧来の毎秒45°回転は円運動の原因だったため wp 無しの後方互換としてのみ残す)
       else if (t && typeof t === "object" && typeof t.x === "number") tgt = { x: t.x, y: t.y, z: t.z };
       else tgt = behindOf(owner, 2);
@@ -4913,18 +4913,18 @@ function biomeIdAt(dim, loc) { try { const bt = dim.getBiome(loc); return String
 function tickBiomeEscape(bot, owner, r, m, step, ft) {
   const isLog = step && (step.type === "gather_block" || step.type === "side_collect") && /(^|:)([a-z_]*_)?log$/.test(String(step.target || ""));
   if (!isLog || ft?.found || r.work || r.tunnel || !String(bot.dimension?.id || "").includes("overworld")) { if (r.biomeEscape && !isLog) r.biomeEscape = null; return false; }
-  const dim = bot.dimension, pos = bot.location, now = Date.now();
+  const dim = bot.dimension, pos = bot.location, now = Date.now(); if (r.biomeEscapeOffUntil && now < r.biomeEscapeOffUntil) return false; // S304-001 B (v0.5.305): 打ち切り後はしばらく通常探索に任せる (判定の揺れで再開しない)
   const here = biomeIdAt(dim, pos) || r.biomeId || "";
   const e = r.biomeEscape;
   if (!TREELESS_BIOME_RE.test(here)) {
-    if (e) { // 抜けた: 通常探索をここから始め直す
+    if (e && now - (e.start || now) >= 10000) { // S304-001 B (v0.5.305): 開始10秒以内の判定の揺れでは解除しない (解除→再開のたびに発話していた) // 抜けた: 通常探索をここから始め直す
       r.biomeEscape = null;
       try { for (const k of ["searchStage", "searchWp", "wpObs", "unknownObs", "regionObs", "stallObs"]) if (k in step) step[k] = 0; step.searchCenter = null; } catch {}
       noteFail(bot, "mission:biome_escape_done", new Error(here));
     }
     return false;
   }
-  if (e && (e.given || now - e.start > 360000 || Math.hypot(pos.x - e.sx, pos.z - e.sz) > 640)) { e.given = true; return false; } // 6分/640ブロック移動しても抜けなければ通常探索へ任せる
+  if (e && (e.given || now - e.start > 360000 || Math.hypot(pos.x - e.sx, pos.z - e.sz) > 640)) { e.given = true; r.biomeEscape = null; r.biomeEscapeOffUntil = now + 600000; return false; } if (e) { if (!e.prog) e.prog = { x: pos.x, z: pos.z, at: now, n: 0 }; else if (Math.hypot(pos.x - e.prog.x, pos.z - e.prog.z) >= 3) { e.prog.x = pos.x; e.prog.z = pos.z; e.prog.at = now; e.prog.n = 0; } else if (now - e.prog.at > 20000) { e.prog.n++; e.prog.at = now; if (e.prog.n >= 3) { r.biomeEscape = null; r.biomeEscapeOffUntil = now + 600000; noteFail(bot, "mission:biome_escape_stuck", new Error(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`)); try { say(owner, bot, "移動できないので、この近くを探し直します", true); } catch {} return false; } const a = Math.atan2(e.dir.z, e.dir.x) + Math.PI / 2 * (e.prog.n % 2 ? 1 : -1) * e.prog.n; e.dir = { x: Math.cos(a), z: Math.sin(a) }; e.planAt = now; } /* S304-001 B (v0.5.305): 退避中は advance() を通らず停滞出口が止まるため、20秒で3ブロック未満なら方角を変え、3回続いたら退避を打ち切って通常探索へ戻す */ } // 6分/640ブロック移動しても抜けなければ通常探索へ任せる
   if (!e || now - (e.planAt || 0) > 8000) {
     let best = null;
     for (const dd of [64, 128, 192]) {
@@ -4937,7 +4937,7 @@ function tickBiomeEscape(bot, owner, r, m, step, ft) {
       if (best) break;
     }
     const dir = best?.dir || e?.dir || (() => { const a = Math.random() * Math.PI * 2; return { x: Math.cos(a), z: Math.sin(a) }; })();
-    if (!e) { r.biomeEscape = { start: now, sx: pos.x, sz: pos.z, dir, planAt: now }; noteFail(bot, "mission:biome_escape", new Error(`${here} -> ${best?.id || "unknown"}`)); try { say(owner, bot, "ここは木が生えない土地です。木のある所まで移動します", true); } catch {} }
+    if (!e) { r.biomeEscape = { start: now, sx: pos.x, sz: pos.z, dir, planAt: now }; noteFail(bot, "mission:biome_escape", new Error(`${here} -> ${best?.id || "unknown"}`)); try { if (!r.biomeEscapeSayAt || now - r.biomeEscapeSayAt > 120000) { r.biomeEscapeSayAt = now; say(owner, bot, "ここは木が生えない土地です。木のある所まで移動します", true); } } catch {} }
     else { e.dir = dir; e.planAt = now; }
   }
   const d = r.biomeEscape.dir;
@@ -5313,8 +5313,8 @@ function tickMission(bot, owner, ctx, scan) {
           const sr = regionOf(sc.x, sc.z);
           searchExhausted = surveyDone(surveys.get(surveyKeyOf(bot.dimension.id, sr.rx, sr.rz)));
         } else {
-          searchExhausted = !nextExploreRegion(bot.dimension.id, step.searchCenter || bot.location, bot.location);
-        }
+          searchExhausted = !nextExploreRegion(bot.dimension.id, step.searchCenter || bot.location, bot.location, r.exploreSkip);
+        } if (!searchExhausted) searchExhausted = searchStuck(bot, r, step); // S304-001 (v0.5.305): 区画探索の停滞監視 (所持が増えず起点16ブロック圏から出られないまま150秒→探し尽くした扱いで既存出口へ。観測数上限1900/20000はベンチ1本に届かない)
       }
     }
   } catch {}
@@ -7330,3 +7330,37 @@ try {
     });
   }
 } catch (err) { console.warn(`[LIZE] startup subscribe failed: ${err}`); }
+// S304-001 (v0.5.305): 区画探索の行き先を「今いる場所から最寄り」で毎tick選び直すと、回り道のたびに
+// 最寄りが入れ替わって2点間を往復していた。選んだ区画には近づけている間は固定し、30秒縮まなければ
+// その区画を5分外して次へ (告知つき)。
+const EXPLORE_COMMIT_STALL_MS = 30000, EXPLORE_SKIP_MS = 300000;
+function pickExploreRegion(bot, owner, r, center) {
+  const dimId = bot.dimension.id, pos = bot.location, now = Date.now();
+  if (!r.exploreSkip) r.exploreSkip = {};
+  const ex = r.exploreRegion;
+  if (ex && ex.dimId === dimId && !surveyDone(surveys.get(surveyKeyOf(dimId, ex.rx, ex.rz))) && !(r.exploreSkip[`${dimId}:${ex.rx},${ex.rz}`] > now)) {
+    const key = `${dimId}:${ex.rx},${ex.rz}`, dh = Math.hypot(pos.x - ex.x, pos.z - ex.z);
+    const pg = r.exploreProg;
+    if (!pg || pg.key !== key) r.exploreProg = { key, best: dh, at: now };
+    else if (dh < pg.best - 2) { pg.best = dh; pg.at = now; }
+    else if (dh >= 12 && now - pg.at > EXPLORE_COMMIT_STALL_MS) {
+      r.exploreSkip[key] = now + EXPLORE_SKIP_MS; r.exploreProg = null;
+      try { noteFail(bot, "survey:region_unreachable", new Error(`${ex.rx},${ex.rz} d=${dh.toFixed(1)}`)); } catch {}
+      try { if (!r.exploreSkipSayAt || now - r.exploreSkipSayAt > 60000) { r.exploreSkipSayAt = now; if (owner) say(owner, bot, "この先へは進めませんでした。別の方角を探します", true); } } catch {}
+      return withDim(nextExploreRegion(dimId, center, pos, r.exploreSkip), dimId);
+    }
+    return ex;
+  }
+  return withDim(nextExploreRegion(dimId, center, pos, r.exploreSkip), dimId);
+}
+const SEARCH_STUCK_MS = 150000, SEARCH_STUCK_RADIUS = 16;
+function searchStuck(bot, r, step) {
+  const now = Date.now(), pos = bot.location, have = step.have || 0, key = `${bot.dimension.id}|${step.type}|${step.target}`;
+  const w = r.searchWatch;
+  if (!w || w.key !== key || have !== w.have || Math.hypot(pos.x - w.x, pos.z - w.z) > SEARCH_STUCK_RADIUS) { r.searchWatch = { key, have, x: pos.x, z: pos.z, at: now }; return false; }
+  if (now - w.at <= SEARCH_STUCK_MS) return false;
+  r.searchWatch = null;
+  try { noteFail(bot, "mission:search_stuck", new Error(`${step.target} ${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`)); } catch {}
+  return true;
+}
+function withDim(nr, dimId) { return nr ? { ...nr, dimId } : null; }
