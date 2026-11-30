@@ -1262,6 +1262,8 @@ function gearEnumCountOf(text, fromIndex) {
 //  - S304-011: 「<作業>、<条件>たら戻って」は作業を今始め、帰還に条件を付ける (returnCondition)
 const BARE_ATTACK_RE = /^(?:あいつを|そいつを|あれを|それを|近くの(?:やつ|奴|敵|動物|モブ)を)?(?:攻撃して|攻撃しろ|倒して|倒せ|狩って|狩れ|やっつけて|やっつけろ)(?:ください|下さい|きて|こい)?(?:よ|ね)?[。！!]?$/;
 const FILL_WORD_RE = /^(水|溶岩|マグマ)を(?:バケツ(?:で|に)?)?(?:(\d+|[一二三四五六七八九十]+)\s*(?:個|杯|つ)\s*)?(?:汲んで|くんで|すくって|掬って|汲んできて|入れて|ください)(?:ください|下さい|きて)?[。！!]?$/;
+// S304-016 (v0.5.309): 代名詞だけの注文「アレを4個集めて」は null で素通りし、聞き返しが出なかった。
+const PRONOUN_ORDER_RE = /^(?:アレ|あれ|ソレ|それ|コレ|これ|アイツ|あいつ|例のやつ|例の(?:アレ|あれ)|あのやつ|あの(?:アイテム|素材))\s*を?\s*(?:(\d+|[一二三四五六七八九十]+)\s*(?:個|つ|本|枚|体|匹)\s*)?(集めて|取って|とって|掘って|持ってきて|もってきて|作って|つくって|ちょうだい|ください|狩って|倒して)/;
 const TRAIL_RETURN_RE = /^(.+?)[、,。]\s*([^、。]{2,16}?(?:なったら|になったら|降ったら|やんだら|止んだら|たら))\s*((?:(?:拠点|家)に)?(?:戻って|帰って|帰還して|戻ってきて|帰ってきて)(?:ください|下さい)?)(?:ね|よ)?[。！!]?$/;
 export function parseOrder(input, opts = null) {
   try {
@@ -1273,6 +1275,12 @@ export function parseOrder(input, opts = null) {
       const n = fm[2] ? (parseNumberToken(fm[2]) ?? 1) : null;
       if (n === 0) return { kind: "clarify", target: null, amount: null, constraints: { hostiles: "default" }, sideTasks: [], negations: [], unresolved: [{ slot: "amount", reason: "zero_amount" }], caps: [], returnTo: "owner", raw: raw0 };
       return { kind: "gather", target: { item, block: null, entity: null, name: item === "water_bucket" ? "水入りバケツ" : "溶岩バケツ" }, allowOnly: null, amount: n, amountMeta: n ? { perRun: n, repeats: null, relative: false, corrected: false } : null, constraints: { hostiles: "default" }, sideTasks: [], negations: [], unresolved: [], caps: [], tool: null, placement: null, returnTo: "owner", raw: raw0 };
+    }
+    const pm = raw0.match(PRONOUN_ORDER_RE);
+    if (pm) {
+      const n = pm[1] ? (parseNumberToken(pm[1]) ?? null) : null;
+      const verb = /作って|つくって/.test(pm[2]) ? "build" : /狩って|倒して/.test(pm[2]) ? "hunt" : "gather";
+      return { kind: "clarify", target: null, amount: n, constraints: { hostiles: "default" }, sideTasks: [], negations: [], unresolved: [{ slot: "target", reason: "reference_unresolved", pronoun: true, verb, amount: n }], caps: [], returnTo: "owner", raw: raw0 };
     }
     const tr = raw0.match(TRAIL_RETURN_RE);
     if (tr && !/[？?]/.test(raw0)) {
@@ -1958,7 +1966,7 @@ export function resumeClarifyOrder(pc, text, ir = null) { void ir;
       const ca = amtFor({ target: tg });
       if (ca?.zero) return { action: "unmatched" };
       return { action: "order", reason: "answered", order: {
-        kind: tg.entity ? "hunt" : "gather", target: tg, amount: ca ? ca.amount : amtInText, amountMeta: ca?.amountMeta ?? null,
+        kind: tg.entity ? "hunt" : (pc.known?.verb === "build" ? "build" : "gather"), target: tg, amount: ca ? ca.amount : (amtInText ?? pc.known?.amount ?? null), amountMeta: ca?.amountMeta ?? null, // S304-016 (v0.5.309): 代名詞注文の聞き返しは元の個数・動詞を引き継ぐ
         constraints: pc.known?.constraints || { hostiles: "default" }, sideTasks: [],
         negations: pc.negations || [], unresolved: [], returnTo: pc.known?.returnTo || "owner", raw: t,
       } };

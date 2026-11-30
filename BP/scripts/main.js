@@ -648,7 +648,7 @@ function buildContext(bot, owner) {
   c.owner.idleSec = ort.lastMoveAt ? (Date.now() - ort.lastMoveAt) / 1000 : 0;
   const tod = world.getTimeOfDay();
   c.env.isNight = tod >= 13000 && tod <= 23000; c.env.isDawn = tod >= 23000 || tod < 1000; c.env.isDusk = tod >= 11000 && tod < 13000;
-  try { const w = dim.getWeather?.(); if (typeof w === "string") { c.env.isRaining = w === "Rain" || w === "Thunder"; c.env.isThundering = w === "Thunder"; } } catch {} if (typeof c.env.isRaining !== "boolean") { const wc = weatherCacheFor(dim.id); if (wc) { c.env.isRaining = wc === "Rain" || wc === "Thunder"; c.env.isThundering = wc === "Thunder"; } } /* S304-012 (v0.5.305): getWeather は 2.0.0 正式版に無く常に未観測だった。weatherChange イベントの記録で補う */ // PENDING-ENV-UNKNOWN-RAINEND-01: 取得失敗・未対応では触らず undefined (未観測) のままにする
+  try { const w = dim.getWeather?.(); if (typeof w === "string") { c.env.isRaining = w === "Rain" || w === "Thunder"; c.env.isThundering = w === "Thunder"; } } catch {} if (typeof c.env.isRaining !== "boolean") { const wc = weatherCacheFor(dim.id); if (wc) { c.env.isRaining = wc === "Rain" || wc === "Thunder"; c.env.isThundering = wc === "Thunder"; if (r.weatherSeen !== wc) { r.weatherSeen = wc; try { noteFail(bot, "weather:observed", new Error(wc)); } catch {} } } } /* S304-012 (v0.5.305): getWeather は 2.0.0 正式版に無く常に未観測だった。weatherChange イベントの記録で補う */ // PENDING-ENV-UNKNOWN-RAINEND-01: 取得失敗・未対応では触らず undefined (未観測) のままにする
   // 走査: 敵・ドロップ・他プレイヤー
   const radius = mode === "work" ? 20 : mode === "stay" ? 10 : 14;
   // v0.4.66: 見える範囲を拡大。指示・長期タスク中はドロップ品も遠くまで拾いに行く。
@@ -1420,7 +1420,7 @@ function tickWork(bot, owner, r, ctx) {
   const reqLv = requiredPickLevel(w.typeId);
   if (reqLv > 0 && bestPickLevel(bot) < reqLv) {
     r.lastBreak = { act: "BREAK", ok: false, reason: "TOOL_INSUFFICIENT", item: w.typeId, at: Date.now() }; commitLastAction(r, r.lastBreak);
-    if (!r.toolNeed || r.toolNeed.reqLv !== reqLv || r.toolNeed.item !== w.typeId) r.toolNeed = { reqLv, item: w.typeId, at: Date.now() }; // TOOLPROMOTE-SIDEGATE-01 (cyc2443): 同一不足では初回のみ打刻し鮮度300秒を機能させる
+    const needLv = Math.max(reqLv, (typeof legPickReq === "function") ? legPickReq(r) : 0); if (!r.toolNeed || r.toolNeed.reqLv !== needLv || r.toolNeed.item !== w.typeId) { r.toolNeed = { reqLv: needLv, item: w.typeId, at: Date.now() }; try { noteFail(bot, "tool:remake_level", new Error(`${w.typeId} block=${reqLv} leg=${needLv}`)); } catch {} } // TOOL-REMAKE-LEVEL-01 (v0.5.309): 作り直す等級は今の工程の目的 (鉄なら石以上) で決める。掘りかけの石の等級 (木) で作ると鉄を掘れない // TOOLPROMOTE-SIDEGATE-01 (cyc2443): 同一不足では初回のみ打刻し鮮度300秒を機能させる
     if (!r.toolWarnAt || Date.now() - r.toolWarnAt > 60000) { r.toolWarnAt = Date.now(); try { say(owner, bot, `${nameOfItem(w.typeId)}を掘るには、もっと良いツルハシが必要です`, true); } catch {} }
     r.work = null; return false;
   }
@@ -2799,7 +2799,7 @@ const SCAN_OBS_MAX_DIST = 64;
 function scanObsProvider(bot){ const dim=bot?.dimension; return (x,y,z)=>{ try{ const b=dim?.getBlock({x,y,z}); return b?(b.typeId??null):null; }catch{ return null; } }; }
 function scanObsEye(bot){ const l=bot?.location; return l?{x:l.x,y:l.y+1.6,z:l.z}:null; }
 // 0-P S5 (cyc2487): エンティティ知覚のゲート接続。provider/eye は S2 着地の scanObsProvider/scanObsEye を再利用する (同契約の別系統を作らない)。FOV は cyc2491 第1単位で entityVisible が現在の顔の向きを yawDeg として供給し必須化した (安全反応の Tier1 は従来どおり無条件)。見回し feeder の main 接続とブロック側5経路への必須化は第2単位 (BLOCKER 継続)。範囲明記: 距離上限64はゲート上限であり、列挙は現行走査半径 (ENTITY_SCAN_R=32、敵対は dangerR) に閉じる。
-function entityVisible(bot, e, opts = {}) { try { if (!bot || !e || !e.location) return false; const eye = scanObsEye(bot); if (!eye) return false; const pt = { x: e.location.x, y: e.location.y + 1.0, z: e.location.z }; const o2 = { ...opts }; if (!Number.isFinite(o2.yawDeg)) { try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) o2.yawDeg = ry; } catch {} } return canObserveEntity(scanObsProvider(bot), eye, pt, o2); } catch { return false; } } // 横断基盤 FOV 第1単位 (cyc2491): 現在の顔の向きを yawDeg として供給し正面視野を必須化する (向きが取れない場合は従来どおり LOS のみ)
+function entityVisible(bot, e, opts = {}) { try { if (!bot || !e || !e.location) return false; const eye = scanObsEye(bot); if (!eye) return false; const pt = { x: e.location.x, y: e.location.y + 1.0, z: e.location.z }; const o2 = { ...opts }; const noFov = !!o2.noFov; delete o2.noFov; if (!noFov && !Number.isFinite(o2.yawDeg)) { try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) o2.yawDeg = ry; } catch {} } return canObserveEntity(scanObsProvider(bot), eye, pt, o2); } catch { return false; } } // 横断基盤 FOV 第1単位 (cyc2491): 現在の顔の向きを yawDeg として供給し正面視野を必須化する (向きが取れない場合は従来どおり LOS のみ)
 function gateFirstObserved(bot, raw){ try{ const eye=scanObsEye(bot); if(!eye||!Array.isArray(raw)) return null; let _yaw; try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) _yaw = ry; } catch {} const passed=gateScanResults(scanObsProvider(bot), eye, raw, {maxDist:SCAN_OBS_MAX_DIST, method:"seen", at:Date.now(), yawDeg:_yaw}); /* FOV第2単位 (cyc2492): scan/wide ゲートへ yaw 供給 */ return passed.length?passed[0].cell:null; }catch{ return null; } }
 // (旧 SCAN_SPECIES_PER_TICK は v0.4.64 で廃止: 樹種別分割走査が pending 固着の原因だったため一括走査へ)
 function scanCachePeek(r, typeId) {
@@ -2853,7 +2853,7 @@ function recheckKnownScan(bot, r, typeId, ttlJitter = 0) {
     if (!cropCellMature(b, typeId)) continue;
     raw.push({ x: b.location.x, y: b.location.y, z: b.location.z, _dd: Math.hypot(b.location.x - bot.location.x, b.location.y - bot.location.y, b.location.z - bot.location.z) });
   }
-  let gated = gateFirstObserved(bot, raw.sort((a, b) => a._dd - b._dd)); if (!gated) { try { gated = visibleWindowHit(bot, r, typeId); } catch {} } // S304-007/001 (v0.5.305): 既知候補に無ければ、近傍窓のうち見えている (露出+視線+視野) セルだけを探す
+  let gated = gateFirstObserved(bot, raw.sort((a, b) => a._dd - b._dd)); try { const vw = visibleWindowHit(bot, r, typeId); const bl0 = bot.location; if (vw && (!gated || Math.hypot(vw.x - bl0.x, vw.y - bl0.y, vw.z - bl0.z) + 0.01 < Math.hypot(gated.x - bl0.x, gated.y - bl0.y, gated.z - bl0.z))) gated = vw; } catch {} // S304-015 (v0.5.309): 既知候補 (遠い木) が通っても、近傍に見えている同種があれば近い方を採る (従来は既知候補が優先で、途中で生えた/植えた近くの木を選ばなかった) // S304-007/001 (v0.5.305): 既知候補に無ければ、近傍窓のうち見えている (露出+視線+視野) セルだけを探す
   r.mScanMap[typeId] = { at: now, ttl: SCAN_TTL_MS + ttlJitter, loc: gated, checkedCells, totalCells: checkedCells, obs: gated ? { state: "observed", method: "seen", at: now } : null, obsState: gated ? "observed" : "unknown" };
   try { r.lastBlockScan = { typeId, checkedCells, totalCells: checkedCells, at: now }; } catch {}
   return gated;
@@ -3379,7 +3379,7 @@ function findMissionTarget(bot, r, scan, step, scanUnknown = false) {
   const target = step.target;
   if (step.type === "hunt_entity") {
     let e = null;
-    if (target && target !== "hostile") e = nearestEntityOfType([...(scan?.hostiles || []), ...(scan?.animals || [])].filter((x) => x && entityVisible(bot, x) && !isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), x?.id)), target, bot.location); // 0-P S5: 狩猟選出は選出時点で LOS を再判定する (scan 時点の losIds は移動で古びるため) // HUNT-NEAREST-01/HUNT-BAN-CELL-01 (cyc2385): 最寄り選択＋実体ban除外 (従来は走査順 .find)
+    if (target && target !== "hostile") { const pool = [...(scan?.hostiles || []), ...(scan?.animals || [])].filter((x) => x && !isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), x?.id)); e = nearestEntityOfType(pool.filter((x) => entityVisible(bot, x)), target, bot.location); if (!e) { const near = nearestEntityOfType(pool.filter((x) => { try { return dist(bot.location, x.location) <= HUNT_TURN_RADIUS && entityVisible(bot, x, { noFov: true }); } catch { return false; } }), target, bot.location); if (near) { e = near; try { const dx0 = near.location.x - bot.location.x, dz0 = near.location.z - bot.location.z; bot.setRotation?.({ x: 0, y: Math.atan2(-dx0, dz0) * 180 / Math.PI }); } catch {} if (!r.huntTurnNoted || Date.now() - r.huntTurnNoted > 10000) { r.huntTurnNoted = Date.now(); try { noteFail(bot, "hunt:engage_near", new Error(`${near.typeId} d=${dist(bot.location, near.location).toFixed(1)}`)); } catch {} } } } } // S304-004 (v0.5.309): 正面視野の外でも、視線の通る近く (16ブロック以内) の対象は振り向いて狙う。従来は背後の囲いの牛を見ずに広域探索へ出ていた // 0-P S5: 狩猟選出は選出時点で LOS を再判定する (scan 時点の losIds は移動で古びるため) // HUNT-NEAREST-01/HUNT-BAN-CELL-01 (cyc2385): 最寄り選択＋実体ban除外 (従来は走査順 .find)
     else { const nh = scan?.nearestVisibleHostile || null; e = (nh && isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), nh.id)) ? ([...(scan?.hostiles || [])].filter((x) => x && x.location && entityVisible(bot, x) && !isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), x?.id)).sort((a, b) => dist(bot.location, a.location) - dist(bot.location, b.location))[0] || null) : nh; } // 0-P S5: 再選出も LOS 通過分だけ // LOG-SCAN R-alpha (cyc2466): 汎用 hunt も実体 ban を選出段で除外 (2608 と同方針) // HUNT-SUBST-01 (cyc2364): 種別指定時は別種への代替をしない。最寄り敵へのフォールバックは汎用指定 "hostile" のときだけ
     return e ? { found: true, kind: "entity", loc: { ...e.location }, typeId: e.typeId, entity: e } : (scanUnknown ? { found: false, detail: { state: "unknown" } } : { found: false }); // typeId は実体の種別を正とする (依頼種別で名乗らない)
   }
@@ -4897,11 +4897,11 @@ function preemptNearTarget(bot, r, scan, step, ft) {
       if (ft && ft.found && ft.kind === "block" && ft.loc && step && step.type === "gather_block" && !r.work && !r.tunnel && Date.now() - (r.preemptAt || 0) > 3000) {
         r.preemptAt = Date.now();
         const dOld = dist(bot.location, { x: ft.loc.x + 0.5, y: ft.loc.y + 0.5, z: ft.loc.z + 0.5 });
-        if (dOld > 10) {
+        if (dOld > 4) { // S304-015 (v0.5.309): 10 → 4 (近い候補への乗り換え範囲を広げる)
           const alt = findMissionTarget(bot, r, scan, step, false);
           if (alt && alt.found && alt.kind === "block" && alt.loc && !isBanned(alt.loc, alt.typeId, r.mBanKey, r.mBanUntil, Date.now())) {
             const dNew = dist(bot.location, { x: alt.loc.x + 0.5, y: alt.loc.y + 0.5, z: alt.loc.z + 0.5 });
-            if (dNew <= 8 && dNew < dOld * 0.5) { noteFail(bot, "mission:target_preempt", new Error(`${ft.loc.x},${ft.loc.y},${ft.loc.z} d=${dOld.toFixed(1)} -> ${alt.loc.x},${alt.loc.y},${alt.loc.z} d=${dNew.toFixed(1)} via=${alt.detail?.via || "scan"}`)); ft = alt; r.mTargetLoc = null; r.mTargetKey = ""; }
+            if (dNew <= 8 && dNew < dOld * 0.6) { noteFail(bot, "mission:target_preempt", new Error(`${ft.loc.x},${ft.loc.y},${ft.loc.z} d=${dOld.toFixed(1)} -> ${alt.loc.x},${alt.loc.y},${alt.loc.z} d=${dNew.toFixed(1)} via=${alt.detail?.via || "scan"}`)); ft = alt; r.mTargetLoc = null; r.mTargetKey = ""; }
           }
         }
       }
@@ -4985,7 +4985,7 @@ function tickPendingCondition(bot, owner, r, ctx) {
     // condition は従来どおり null に潰し再保留ループを防ぐ。start 形では window を付けない。
     const isWindow = conditionRole(cond) === "window";
     const fireOrder = { ...o, constraints: { ...(o.constraints || {}), condition: null, ...(isWindow ? { window: { raw: cond.raw || "", kind: cond.kind } } : {}) } };
-    try { say(owner, bot, o.kind === "return_home" ? "条件が来ました。拠点へ戻ります" : `条件が来ました。${o.target?.name || "その対象"}の指示を始めます`, true); } catch {}
+    try { say(owner, bot, o.kind === "return_home" ? "条件が来ました。拠点へ戻ります" : `条件が来ました。${o.target?.name || "その対象"}の指示を始めます`, true); } catch {} try { noteFail(bot, "condition:fire", new Error(`${cond.kind} ${o.kind}`)); } catch {} // S304-012 (v0.5.309): 発火を記録 (ベンチの台帳キー)
     startOrderFromParser(owner, bot, r, fireOrder);
     return true;
   } catch { return false; }
@@ -6742,8 +6742,8 @@ function releaseRestrictions(bot, r, o) {
 function applyMissionCorrection(p, bot, r, o) {
   const corr = o.correctionOfMission;
   const old = r.mission;
-  if (!old || (old.status !== "active" && old.status !== "suspended")) return false;
-  if (r.ltLegActive || r.pendingAfterTool || r.longtask) return applyLongTaskCorrection(p, bot, r, o); // S304-008 (v0.5.305): 長期タスク中の訂正は工程を組み直して反映 (従来は拒否)
+  if (r.ltLegActive || r.pendingAfterTool || r.longtask) return applyLongTaskCorrection(p, bot, r, o); // S304-008 (v0.5.309): 長期タスクは mission の有無 (工程の合間・クラフト中) に関係なく先に受ける。従来は合間だと下の行で無言 false だった
+  if (!old || (old.status !== "active" && old.status !== "suspended")) return false; // S304-008 (v0.5.305): 長期タスク中の訂正は工程を組み直して反映 (従来は拒否)
   const bo = old.order || {};
   const oldMain = (old.steps || []).find((s) => s && (s.type === "gather_block" || s.type === "hunt_entity"));
   const mo = { kind: bo.kind || "gather", give: !!bo.give, dual: bo.dual ?? null, target: bo.target ?? null, amount: bo.amount ?? null, constraints: bo.constraints || { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: Array.isArray(bo.sideTasks) ? bo.sideTasks : [], returnTo: bo.returnTo || "owner", name: bo.name ?? null, tool: bo.tool ?? null, placement: bo.placement ?? null, gearSet: Array.isArray(bo.gearSet) ? bo.gearSet : null };
@@ -6787,7 +6787,7 @@ function startOrderFromParser(p, bot, r, o) { if (o && o.target && o.target.enti
     if (o.kind === "return_home") say(p, bot, `分かりました。${replacedPending ? "前の条件の指示は置き換えます。" : ""}${o.constraints.condition.raw}、拠点へ戻ります。それまでは保留します`, true);
     else if (conditionRole(o.constraints.condition) === "window") say(p, bot, `分かりました。${replacedPending ? "前の条件の指示は置き換えます。" : ""}${o.constraints.condition.raw}だけ、${o.target?.name || "その対象"}${o.amount ? o.amount + "個" : ""}の指示をします。その間が終わったら止めます`, true);
     else say(p, bot, `分かりました。${replacedPending ? "前の条件の指示は置き換えます。" : ""}${o.constraints.condition.raw}、${o.target?.name || "その対象"}${o.amount ? o.amount + "個" : ""}の指示を始めます。それまでは保留します`, true);
-    return;
+    try { weatherUnknownNotice(p, bot, o.constraints.condition); } catch {} return;
   }
   // 0-C2 (cycle1215): 上限だけの発話 (kind:"cap") は禁止として記録せず、上限として保持する。
   if (o.kind === "cap") {
@@ -6852,7 +6852,7 @@ function startOrderFromParser(p, bot, r, o) { if (o && o.target && o.target.enti
         negations: o.negations || [],
         retainedCandidates: cands,
         candidates: cands.map((c) => { const tg = c?.target || {}; return { id: tg.item || tg.block || tg.entity || null, label: tg.name || "", kind: tg.entity ? "entity" : "item" }; }),
-        known: { constraints: o.constraints || null, returnTo: o.returnTo || "owner", raw: o.raw || null },
+        known: { constraints: o.constraints || null, returnTo: o.returnTo || "owner", raw: o.raw || null, amount: o.unresolved?.[0]?.amount ?? o.amount ?? null, verb: o.unresolved?.[0]?.verb ?? null }, // S304-016 (v0.5.309): 代名詞注文の個数・動詞を回答へ引き継ぐ
         lastClarifyText: null,
       });
     } catch {}
@@ -6865,7 +6865,7 @@ function startOrderFromParser(p, bot, r, o) { if (o && o.target && o.target.enti
     else if (reason === "netherite_upgrade_only") say(p, bot, "ネザライト防具は、直接は作れません。ダイヤ防具を鍛冶で強化する形です。ダイヤの部位で言ってください", true); // 0-F R-5 (cyc2392)
     else if (reason === "armor_part_without_material") say(p, bot, "どの素材か分かりません。ダイヤや鉄など、素材と部位を一緒に言ってください", true); // 0-F R-5 (cyc2392)
     else if (reason === "condition_sequence_unsupported") say(p, bot, "条件の前の行動と、条件が来てからの行動を続けて行う形は、まだできません。分けて頼んでください。この指示は受けていません", true); // P5-R05 形S
-    else say(p, bot, "何を指しているか分かりませんでした。名前で教えてください", true);
+    else if (o.unresolved?.[0]?.pronoun) { const u0 = o.unresolved[0]; let recent = []; try { recent = (r.recentTargets || []).slice(-3).map((id) => nameOfItem(id)).filter(Boolean); } catch {} const ex = recent.length ? recent.join("、") : "原木、丸石、鉄"; say(p, bot, `「${String(o.raw || "").match(/^(アレ|あれ|ソレ|それ|コレ|これ|アイツ|あいつ|例のやつ|例の(?:アレ|あれ)|あのやつ|あの(?:アイテム|素材))/)?.[1] || "それ"}」は何のことですか？ たとえば${ex}など、名前で教えてください${u0.amount ? `（${u0.amount}個${u0.verb === "build" ? "作ります" : u0.verb === "hunt" ? "狩ります" : "集めます"}）` : ""}`, true); try { noteFail(bot, "clarify:pronoun", new Error(String(o.raw || ""))); } catch {} } else say(p, bot, "何を指しているか分かりませんでした。名前で教えてください", true); // S304-016 (v0.5.309)
     return;
   }
 
@@ -7391,7 +7391,7 @@ function armReturnCondition(p, bot, r, cond) {
     if (!isEvaluableCondition(cond)) { say(p, bot, `「${cond.raw || "その条件"}」は私では判定できないので、帰還の条件は受けていません。作業だけ進めます`, true); return; }
     const order = { kind: "return_home", target: null, amount: null, constraints: { hostiles: "default", condition: cond }, sideTasks: [], negations: [], unresolved: [], returnTo: "home", raw: cond.raw || "", interruptWork: true };
     setPendingCondition(bot, r, { order, at: Date.now(), ownerId: p?.id ?? null });
-    say(p, bot, `${cond.raw}、作業を切り上げて拠点へ戻ります`, true);
+    say(p, bot, `${cond.raw}、作業を切り上げて拠点へ戻ります`, true); try { weatherUnknownNotice(p, bot, cond); } catch {}
   } catch {}
 }
 function interruptWorkForReturn(bot, owner, r) {
@@ -7412,16 +7412,26 @@ function applyLongTaskCorrection(p, bot, r, o) {
   if (corr.type === "target") { const nm = parserOrderToMission(o); if (!nm.target) return false; target = nm.target; name = nm.name ?? null; if (typeof o.amount === "number" && o.amount > 0) amount = o.amount; }
   else if (corr.type === "amount") { if (corr.amountOp === "scale") amount = Math.max(1, Math.ceil((lt.amount ?? 1) * (corr.scale || 1))); else if (typeof corr.amount === "number" && corr.amount > 0) amount = corr.amount; else return false; }
   else return false;
+  if (corr.type === "amount") { // S304-008 (v0.5.309): 数量訂正の到達済み判定
+    let have = 0; try { have = countOfGroup(countInv(bot), target); } catch {}
+    try { noteFail(bot, "correction:amount", new Error(`${lt.amount}->${amount} have=${have}`)); } catch {}
+    if (have >= amount) { abortLongTask(bot, null, r); say(p, bot, `分かりました。${amount}個なら、もう${have}個そろっています。作業はここまでにします`, true); return true; }
+  } else { try { noteFail(bot, "correction:target", new Error(`${lt.target}->${target}`)); } catch {} }
   const mo = { kind: "gather", give: false, target, amount, constraints: { hostiles: lt.hostiles || "avoid", forbiddenTargets: Array.isArray(lt.forbiddenTargets) ? lt.forbiddenTargets : [], caps: [], window: null }, sideTasks: [], returnTo: lt.returnTo || "owner", name };
   abortLongTask(bot, null, r);
-  say(p, bot, corr.type === "target" ? `分かりました。${name || nameOfItem(target)}に変えます。工程を組み直します` : `分かりました。${amount}個に変えます。工程を組み直します`, true);
+  say(p, bot, corr.type === "target" ? `分かりました。${name || nameOfItem(target)}に変えます。工程を組み直します` : `分かりました。${amount}個に変えます（${(lt.amount ?? amount) < amount ? "増やします" : "減らします"}）。工程を組み直します`, true);
   startMission(bot, p, r, mo);
   return true;
 }
 // S304-012: 天気の記録 (dimension.getWeather は 2.0.0 正式版に無い)
-const WEATHER_CACHE = {};
-function weatherCacheFor(dimId) { const e = WEATHER_CACHE[dimId] || WEATHER_CACHE["minecraft:overworld"]; return (e && typeof e.w === "string") ? e.w : null; }
-try { world.afterEvents?.weatherChange?.subscribe((ev) => { try { const d = typeof ev?.dimension === "string" ? ev.dimension : (ev?.dimension?.id || "minecraft:overworld"); const w = typeof ev?.newWeather === "string" ? ev.newWeather : String(ev?.newWeather ?? ""); if (w) WEATHER_CACHE[d] = { w, at: Date.now() }; } catch {} }); } catch {}
+const WEATHER_CACHE = {}; let WEATHER_LAST = null;
+// S304-012 (v0.5.309): 306 実走でも発火しなかった。イベントの dimension は "overworld" のような接頭辞なしの文字列で来ることがあり、
+// 記録は "overworld"、参照は "minecraft:overworld" で常に食い違っていた。キーを正規化し、どの次元の記録も無ければ最新の記録を使う。
+function weatherDimKey(d) { const s = typeof d === "string" ? d : (d?.id || "minecraft:overworld"); return s.includes(":") ? s : "minecraft:" + s; }
+function weatherCacheFor(dimId) { const e = WEATHER_CACHE[weatherDimKey(dimId)] || WEATHER_CACHE["minecraft:overworld"] || WEATHER_LAST; return (e && typeof e.w === "string") ? e.w : null; }
+function weatherNoteChange(dimension, newWeather) { const w = typeof newWeather === "string" ? newWeather : String(newWeather ?? ""); if (!w) return; const e = { w, at: Date.now() }; WEATHER_CACHE[weatherDimKey(dimension)] = e; WEATHER_LAST = e; }
+function weatherUnknownNotice(p, bot, cond) { if (!cond || (cond.kind !== "rain" && cond.kind !== "rain_end")) return; let known = false; try { known = typeof bot.dimension.getWeather?.() === "string"; } catch {} if (!known && !weatherCacheFor(bot.dimension.id)) say(p, bot, "今の天気は、天気が切り替わるまで私には分かりません。切り替わった時点で判定します", true); }
+try { world.afterEvents?.weatherChange?.subscribe((ev) => { try { weatherNoteChange(ev?.dimension, ev?.newWeather); } catch {} }); } catch {}
 // S304-007/001: 近傍窓の可視走査。X線にならないよう、読んだセルは gateFirstObserved (露出+視線+視野) を通った分だけ使う
 const VW_SCAN_TTL_MS = 3000, VW_R = 8, VW_DY_MIN = -4, VW_DY_MAX = 5;
 function visibleWindowScan(bot, r, typeIds) {
@@ -7603,3 +7613,18 @@ function mineLegNoGain(bot, r, leg) {
     return true;
   } catch { return false; }
 }
+// TOOL-REMAKE-LEVEL-01 (v0.5.309): 現在の採掘工程が最終的に要求するツルハシ等級 (requiredPickLevel と同じ尺度)。
+// 潜行 leg の対象、無ければ実行中ミッションの採取対象から決める。製錬後の名前 (iron_ingot / raw_iron) も鉱石として読む。
+function legPickReq(r) {
+  const ids = [r.mineLeg?.item, (r.mission?.steps || []).find((s) => s && s.type === "gather_block" && s.status === "active")?.target];
+  let lv = 0;
+  for (const id0 of ids) {
+    const id = String(id0 || "");
+    if (!id) continue;
+    if (/ancient_debris|netherite|obsidian/.test(id)) lv = Math.max(lv, 4);
+    else if (/diamond|emerald|redstone|gold/.test(id)) lv = Math.max(lv, 3);
+    else if (/iron|lapis/.test(id)) lv = Math.max(lv, 2);
+  }
+  return lv;
+}
+const HUNT_TURN_RADIUS = 16; // S304-004 (v0.5.309)
