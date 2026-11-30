@@ -3892,9 +3892,9 @@ function tickBranchMine(bot, owner, r, ctx) {
     } catch {}
   };
   const pos = bot.location, dim = bot.dimension;
-  const targetY = leg.depth;
+  const targetY = Number.isFinite(leg.depth) ? leg.depth + ((r.mineDepthShift && r.mineDepthShift.key === `${leg.item || ""}`) ? r.mineDepthShift.dy : 0) : leg.depth; // MINE-RELOCATE-01 (v0.5.316): 場所替えで深さも少しずらす
   // LIQUID-STAND-ESCAPE-01: 液体の上/中から潜り始めない。乾いた立ち位置へ移ってから起点を作る
-  try { if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = findDryStand(dim, pos, 10); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {} if (typeof mineLegNoGain === "function" && mineLegNoGain(bot, r, leg)) { try { say(owner, bot, `${({ "group:cobble": "丸石", "group:logs": "原木", "group:planks": "板材" })[leg.item] || nameOfItem(leg.item) || "目当ての鉱石"}を探して15分掘り続けましたが、見つかりませんでした。作業を中止します`, true); } catch {} r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; try { if (r.longtask) abortLongTask(bot, null, r); else cancelMission(bot, owner, r, true); } catch {} return; } if (r.mineRelocTo) { const rl = r.mineRelocTo; if (Math.hypot(pos.x - rl.x, pos.z - rl.z) > 1.5 && Math.abs(pos.y - rl.y) < 6 && Date.now() - (r.mineRelocAt || (r.mineRelocAt = Date.now())) < 20000) { r.target = rl; return; } r.mineRelocTo = null; r.mineRelocAt = 0; } // KEEP-AT-IT-01 (v0.5.308): 掘り直しの場所へ移ってから再開 (20秒で着かなければその場で再開)
+  try { if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = findDryStand(dim, pos, 10); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {} { const ng = (typeof mineLegNoGain === "function") ? mineLegNoGain(bot, r, leg) : false; if (ng === "relocate") { try { relocateMineLeg(bot, owner, r, leg); } catch {} return; } if (ng === true) { try { say(owner, bot, `${({ "group:cobble": "丸石", "group:logs": "原木", "group:planks": "板材" })[leg.item] || nameOfItem(leg.item) || "目当ての鉱石"}を探して45分、場所も変えながら掘り続けましたが、見つかりませんでした。作業を中止します`, true); } catch {} r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; try { if (r.longtask) abortLongTask(bot, null, r); else cancelMission(bot, owner, r, true); } catch {} return; } } if (r.mineRelocTo) { const rl = r.mineRelocTo; if (Math.hypot(pos.x - rl.x, pos.z - rl.z) > 1.5 && Math.abs(pos.y - rl.y) < 6 && Date.now() - (r.mineRelocAt || (r.mineRelocAt = Date.now())) < 20000) { r.target = rl; return; } r.mineRelocTo = null; r.mineRelocAt = 0; } // KEEP-AT-IT-01 (v0.5.308): 掘り直しの場所へ移ってから再開 (20秒で着かなければその場で再開)
   const digAt = (x, y, z) => {
     let b = null; try { b = dim.getBlock({ x, y, z }); } catch {}
     // INSPECT P0 (v0.4.19): 未読セル (!b / 読み取り例外) は空洞ではない。"unknown" として区別し、降下・前進・掘削の根拠にしない
@@ -7612,12 +7612,15 @@ function retryMineLeg(bot, r, leg, why) {
 }
 // KEEP-AT-IT-01 (v0.5.308): 潜行 leg の上限は「掘れている間は続ける、ただし対象が1個も増えないまま15分」。
 // 掘削の成功は進捗に数えるため (F1)、レアな鉱石 (古代の残骸など) でも途中で投げ出さないが、永久には掘らない。
-const MINE_LEG_NO_GAIN_MS = 900000;
+const MINE_LEG_NO_GAIN_MS = 2700000; // v0.5.316: 15分 → 45分 (その間に6分ごとの場所替えを最大6回挟む)
+const MINE_RELOCATE_MS = 360000, MINE_RELOCATE_MAX = 6;
 function mineLegNoGain(bot, r, leg) {
   try {
     const key = `${leg?.item || ""}#${r.longtask ? r.longtask.legIdx : (r.mission?.id ?? "")}`, now = Date.now(), cnt = countOfGroup(countInv(bot), leg?.item); // 深度違いで作り直されても同じ leg として数える
     const g = r.mineGain;
-    if (!g || g.key !== key || cnt > g.cnt) { r.mineGain = { key, cnt, at: now }; return false; }
+    if (!g || g.key !== key || cnt > g.cnt) { r.mineGain = { key, cnt, at: now, relocs: (g && g.key === key && cnt > g.cnt) ? 0 : (g?.key === key ? g.relocs || 0 : 0), lastAt: now }; return false; }
+    // MINE-RELOCATE-01 (v0.5.316, 項目39 フォローアップ): 無収量で中止する前に、場所を変えて掘り直す。採れたら回数を戻す。
+    if (now - (g.lastAt || g.at) >= MINE_RELOCATE_MS && (g.relocs || 0) < MINE_RELOCATE_MAX) { g.relocs = (g.relocs || 0) + 1; g.lastAt = now; return "relocate"; }
     if (now - g.at < MINE_LEG_NO_GAIN_MS) return false;
     r.mineGain = null; r.mineNoGainFor = key; noteFail(bot, "branchmine:no_gain_15min", new Error(key));
     return true;
@@ -8019,4 +8022,16 @@ function tickCare(bot, owner, r, ctx) {
     case "deposit_home": { const n = depositToHome(bot, r); if (n) say(owner, bot, `${dec.say}（${n}個）`, false); return n > 0; }
   }
   return false;
+}
+// MINE-RELOCATE-01 (v0.5.316, 項目39 フォローアップ): 潜行 leg で 6 分採れなければ、その周辺は掘り尽くした/外れと見て場所を変える (新しい向きの坑道で未踏の岩へ進む)。
+// 直交方向へ向きを変え (毎回交互)、深さを 0 → -3 → +2 → -5 → +4 → -2 の順にずらす
+// (見えている鉱石は従来どおり拾う)。ダイヤは塊の偏りが大きく、13 個採れた後の同じ周辺で 15 分空振りして全体中止になっていた。
+const RELOCATE_DY = [0, -3, 2, -5, 4, -2];
+function relocateMineLeg(bot, owner, r, leg) {
+  const g = r.mineGain; const n = g?.relocs || 1;
+  const d0 = r.mineDir || { x: 1, z: 0 }; const nd = n % 2 ? { x: -d0.z, z: d0.x } : { x: d0.z, z: -d0.x };
+  r.mineDir = nd; r.spiral = null;
+  r.mineDepthShift = { key: `${leg.item || ""}`, dy: RELOCATE_DY[(n - 1) % RELOCATE_DY.length] };
+  try { noteFail(bot, "branchmine:relocate", new Error(`${leg.item} #${n} dir=${nd.x},${nd.z} dy=${r.mineDepthShift.dy} have=${g?.cnt ?? "?"}`)); } catch {}
+  try { if (owner && (!r.relocSayAt || Date.now() - r.relocSayAt > 120000)) { r.relocSayAt = Date.now(); say(owner, bot, `この辺りでは${nameOfItem(leg.item) || "鉱石"}が見つかりません。場所を変えて掘り進めます（${n}回目）`, true); } } catch {}
 }
