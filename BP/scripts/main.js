@@ -4860,7 +4860,7 @@ function applyDirective(bot, owner, r, ctx, scan, d) {
       else if (t && t.type === "search") { if (t.wp) { tgt = { x: t.wp.x, y: bot.location.y, z: t.wp.z }; } else { const c = t.center || bot.location; const ang = ((r.mission?.obsCount || 0) % 8) * (Math.PI / 4); const rad = Math.min(t.radius || 8, 24); tgt = { x: c.x + Math.cos(ang) * rad, y: c.y, z: c.z + Math.sin(ang) * rad }; } } // v0.4.64: 巡回点 wp があればそこへ直行する (旧来の毎秒45°回転は円運動の原因だったため wp 無しの後方互換としてのみ残す)
       else if (t && typeof t === "object" && typeof t.x === "number") tgt = { x: t.x, y: t.y, z: t.z };
       else tgt = behindOf(owner, 2);
-      r.target = tgt; r.moveAct = "follow";
+      if (t && t.type === "search") { try { const sx = surfaceExitTarget(bot, owner, r); if (sx) tgt = sx; } catch {} } r.target = tgt; r.moveAct = "follow"; // S304-014 (v0.5.306): 地下 (縦坑の底・洞窟) で地表の素材を探す時は、まず地上へ出る
       break;
     }
     case "work": {
@@ -7502,4 +7502,42 @@ function mineSurfaceTimedOut(bot, r, step) {
   if (now - w.at < (deep ? MINE_SURFACE_SEARCH_DEEP_MS : MINE_SURFACE_SEARCH_MS)) return false;
   if (!w.noted) { w.noted = true; try { noteFail(bot, "mission:surface_search_timeout", new Error(`${step.target} y=${Math.floor(bot.location.y)}`)); } catch {} }
   return true;
+}
+// S304-014 (v0.5.306): 地下からの地上復帰。探索の行き先は「今の高さのまま水平」(y = bot.location.y) で作られ、
+// 自分で掘った道 (tunnelPath) が無い地下 (既存の縦坑の底・洞窟) では、行き先へ向けて同じ深さで横に掘り進み続けていた。
+// 地表の素材を探す間 (鉱石・石の潜行 leg は除く) は、周囲の地表より十分低ければ先に地上へ出る:
+//   真上が空へ抜けていれば (縦坑) 縁の地表セルへ飛んで上がる / 近くに空へ抜ける柱があればそこへ / 無ければ真上へ掘る。
+// 60秒高さが上がらなければ告知して中止する (無言で掘り続けない)。
+const SURFACE_EXIT_STALL_MS = 60000;
+function surfaceExitTarget(bot, owner, r) {
+  const step = r.mission?.steps?.[r.mission?.currentStep] || null;
+  if (!step || (step.type !== "gather_block" && step.type !== "side_collect" && step.type !== "hunt_entity")) { r.surfaceExit = null; return null; }
+  if (r.mineLeg || r.sustain) { r.surfaceExit = null; return null; } // 地中素材は潜行側の担当
+  const tid = String(step.target || "");
+  if (/(_ore|ancient_debris|stone|deepslate|cobble|granite|diorite|andesite|tuff|coal|iron|gold|diamond|emerald|lapis|redstone|copper|quartz|obsidian|amethyst)/.test(tid)) { r.surfaceExit = null; return null; }
+  const dim = bot.dimension, p = bot.location, bx = Math.floor(p.x), by = Math.floor(p.y), bz = Math.floor(p.z);
+  const topAt = (x, z) => { try { const t = dim.getTopmostBlock({ x, z }); if (!t) return null; let y = t.location.y; for (let k = 0; k < 16; k++) { const b = dim.getBlock({ x, y, z }); if (b && /(leaves|_log|_wood|_stem|vine|grass$|fern|flower|snow_layer|mushroom|bush|azalea|bamboo|sugar_cane|cactus)/.test(b.typeId)) y--; else break; } return y; } catch { return null; } }; // 木・葉・草は地表に数えない (森の中で地下と誤認しない)
+  const ring = []; for (const rad of [5, 9]) for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4; const ty = topAt(bx + Math.round(Math.cos(a) * rad), bz + Math.round(Math.sin(a) * rad)); if (ty !== null) ring.push(ty); }
+  if (ring.length < 4) return null;
+  ring.sort((a, b) => a - b); const surf = ring[Math.floor(ring.length / 2)];
+  if (r.surfaceExit && r.surfaceExit.mid === (r.mission?.id ?? "") ? surf < by : surf <= by + 3) { if (r.surfaceExit) { try { noteFail(bot, "mission:surface_exit_done", new Error(`y=${by}`)); } catch {} } r.surfaceExit = null; return null; } // 地上 (または浅い窪み) にいる
+  const now = Date.now(), mid = r.mission?.id ?? "";
+  if (r.surfaceExitGaveUp === mid) return null;
+  let e = r.surfaceExit;
+  if (!e || e.mid !== mid) { e = r.surfaceExit = { mid, at: now, bestY: by }; try { noteFail(bot, "mission:surface_exit", new Error(`y=${by} surf=${surf}`)); } catch {} }
+  else if (by > e.bestY) { e.bestY = by; e.at = now; }
+  else if (now - e.at > SURFACE_EXIT_STALL_MS) {
+    r.surfaceExitGaveUp = mid; r.surfaceExit = null;
+    try { noteFail(bot, "mission:surface_exit_stuck", new Error(`y=${by} surf=${surf}`)); } catch {}
+    try { if (owner) say(owner, bot, "地下から地上へ出られませんでした。この指示は中止します。地上で、もう一度頼んでください", true); } catch {}
+    try { if (r.longtask) abortLongTask(bot, null, r); else cancelMission(bot, owner, r, true); } catch {} // 長期タスクの leg だけ畳むと次の leg へ進んでしまうため全体を止める
+    return null;
+  }
+  const selfTop = topAt(bx, bz);
+  const open = selfTop !== null && selfTop < by; // 真上が空まで抜けている (縦坑の中)
+  if (open) return { x: p.x, y: surf + 2, z: p.z }; // 縦坑: 真上へ上がる (地表より上に出れば通常の探索へ戻る)
+  let col = null;
+  for (let dx = -6; dx <= 6; dx++) for (let dz = -6; dz <= 6; dz++) { const ty = topAt(bx + dx, bz + dz); if (ty === null || ty >= by) continue; const d = Math.hypot(dx, dz); if (!col || d < col.d) col = { x: bx + dx, z: bz + dz, d }; }
+  if (col) return { x: col.x + 0.5, y: p.y, z: col.z + 0.5 }; // 空へ抜ける柱の真下へ (着けば次の判断で上がる)
+  return { x: p.x, y: surf + 2, z: p.z }; // 抜け道なし: 真上へ (clearPathAhead が真上を掘る)
 }
