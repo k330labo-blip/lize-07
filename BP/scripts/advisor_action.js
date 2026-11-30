@@ -19,7 +19,7 @@ export function summarizeSurroundings(obs, names = (id) => null) {
   if (seen.length) parts.push(`見えた敵は、${seen.map(([id, v]) => `${names(id) || id.replace(/^minecraft:/, "")}（${[...v.sides].join("・")}側）`).join("、")}です。`);
   else parts.push("見える範囲に敵はいませんでした。");
   if (obs.lava) parts.push(`溶岩が${[...obs.lavaSides].join("・") || "近く"}にあります。近づかないでください。`);
-  if (obs.points < obs.planned) parts.push(`${obs.planned}か所のうち${obs.points}か所まで回りました。`);
+  if (obs.points < obs.planned) parts.push(`${obs.planned}か所のうち${obs.points}か所まで回りました${obs.lavaSkipped && obs.lavaSkipped.size ? `（${[...obs.lavaSkipped].join("・")}側は溶岩があるので近づいていません）` : ""}。`);
   parts.push("明るさは私には測れないので、暗い所は目で確かめてください。");
   return parts.join(" ");
 }
@@ -57,4 +57,12 @@ export function advisorSafety(ctx) {
   if (d.lavaNear || d.ownerLavaNear) return "近くに溶岩があるので";
   if (Number.isFinite(ctx?.self?.hpPct) && ctx.self.hpPct < 0.35) return "私の体力が少ないので";
   return null;
+}
+
+// v0.5.325 (323 ベンチ備考: 溶岩リングで溶岩が報告に出ない): 溶岩を「主人から見てどの方角か」で表す。
+//   旧形は身体の足元近く (lavaNear) にある時だけ記録していたため、巡回点が溶岩の向こうで届かないと一度も記録されなかった。
+export function compassOf(from, to) {
+  const dx = to.x - from.x, dz = to.z - from.z;
+  if (Math.abs(dx) < 0.5 && Math.abs(dz) < 0.5) return null;
+  return Math.abs(dx) >= Math.abs(dz) ? (dx > 0 ? "東" : "西") : (dz > 0 ? "南" : "北");
 }

@@ -163,28 +163,45 @@ export function createBodyManager(gt, mc, hooks) {
     }
 
     const key = cellKey(goal);
+    // v0.5.325 §5 (A3 の残件): 見切りは時間で解かない。見切った目標 (2.5 以内) を、見切った場所 (2 以内) から追い続ける間は保持する。
+    //   旧形は 600 tick で解け、追従の再発行で同じ見切りを繰り返していた (2,200 tick で3回)。主人が動く・身体が動けば数え直す。
+    body.goalPos = { x: goal.x, y: goal.y, z: goal.z };
+    const gu = body.gaveUp; const held = !!gu && distance(goal, gu.goal) <= 2.5 && distance(pos, gu.pos) <= 2;
+    if (gu && !held) { body.gaveUp = null; traceSim(r, now, { ev: "give_up_released", goal: key, moved: round(pos) }); }
     if (body.goalKey !== key) {
       stop(body);
       body.goalKey = key;
       body.retryAt = now;
       body.failStreak = 0; body.gaveUpUntil = 0; body.blockedSince = null;
     }
+    if (held) { r.simMove = { status: "blocked", reason: "unreachable" }; return "blocked"; }
     if (now < (body.gaveUpUntil || 0)) { r.simMove = { status: "blocked", reason: "unreachable" }; return "blocked"; }
 
     if (body.waypoint) {
       const remaining = distance(pos, body.waypoint);
       if (remaining <= 0.85) {
         body.waypoint = null; body.failStreak = 0; body.blockedSince = null;
-        traceSim(r, now, { ev: "waypoint_reached", pos: round(pos), wet: !!sim.isInWater });
+        traceSim(r, now, { ev: "waypoint_reached", pos: round(pos), wet: !!sim.isInWater, straight: !!body.straight });
+        body.straight = false;
       } else {
         if (remaining < body.best - 0.2) {
           body.best = remaining;
           body.progressAt = now;
         }
+        // v0.5.325 §4 (A2/A4): 水の中では経路歩行が沈んだまま進まない。中継点へ向かっている間は泳ぎ上がる (jump は水中で浮上)
+        if (sim.isInWater && typeof sim.jump === "function") { try { sim.jump(); } catch {} }
         if (now - body.progressAt < BODY.NO_PROGRESS_TICKS) return "moving";
+        // v0.5.325 §4: 完全経路が返っているのに手前で止まった (水・崖の縁)。見切る前に1回だけ中継点へ直線で進み直す
+        if (!body.straight && typeof sim.moveToLocation === "function") {
+          body.straight = true; body.best = remaining; body.progressAt = now;
+          const st = r.simMoveStats ??= { attempts: 0, fullPaths: 0, maxFullPathDistance: 0, errors: 0 }; st.straightFallback = (st.straightFallback || 0) + 1;
+          try { sim.stopMoving(); sim.moveToLocation(body.waypoint); } catch {}
+          traceSim(r, now, { ev: "straight_fallback", pos: round(pos), wp: round(body.waypoint), best: Math.round(remaining * 100) / 100, wet: !!sim.isInWater, ground: sim.isOnGround !== false });
+          return "moving";
+        }
         sim.stopMoving();
-        traceSim(r, now, { ev: "no_progress", pos: round(pos), wp: round(body.waypoint), best: Math.round(body.best * 100) / 100, wet: !!sim.isInWater, ground: sim.isOnGround !== false, goal: round(goal) });
-        body.waypoint = null;
+        traceSim(r, now, { ev: "no_progress", pos: round(pos), wp: round(body.waypoint), best: Math.round(body.best * 100) / 100, wet: !!sim.isInWater, ground: sim.isOnGround !== false, goal: round(goal), straight: !!body.straight });
+        body.waypoint = null; body.straight = false;
         return failWithBackoff(bot, r, body, "no_progress", new Error(key), now);
       }
     }
@@ -202,7 +219,7 @@ export function createBodyManager(gt, mc, hooks) {
       if (res?.isFullPath !== true) continue;
       stats.fullPaths++;
       stats.maxFullPathDistance = Math.max(stats.maxFullPathDistance, distance(pos, dest));
-      body.waypoint = dest;
+      body.waypoint = dest; body.straight = false;
       body.best = distance(pos, dest);
       body.progressAt = now;
       return "moving";
@@ -219,7 +236,7 @@ export function createBodyManager(gt, mc, hooks) {
     body.retryAt = now + Math.min(BODY.MAX_BACKOFF_TICKS, BODY.RETRY_TICKS * 2 ** (body.failStreak - 1));
     if (body.blockedSince == null) body.blockedSince = now;
     if (body.failStreak >= BODY.GIVEUP_FAILS) {
-      body.gaveUpUntil = now + BODY.GIVEUP_HOLD_TICKS;
+      body.gaveUpUntil = now + BODY.GIVEUP_HOLD_TICKS; try { if (body.goalPos) body.gaveUp = { goal: { ...body.goalPos }, pos: { ...body.sim.location } }; } catch {}
       stats.giveUps = (stats.giveUps || 0) + 1;
       traceSim(r, now, { ev: "give_up", reason, streak: body.failStreak, goal: body.goalKey });
       fail(bot, r, "unreachable", new Error(`${body.goalKey} after ${body.failStreak} x ${reason}`), now);

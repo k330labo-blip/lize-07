@@ -2235,7 +2235,7 @@ system.runInterval(() => {
     try { if (!r.breathColdState) r.breathColdState = { lastFiredAtMs: null, nextDueAtMs: null, coldSinceMs: null, fireCount: 0, wasEligible: false }; const bx = r.lastCtx?.x; const firedB = noteBreathCold(r.breathColdState, { cold: bx?.biome === "snow", inPowderSnow: bx?.selfFreezing === true, inWater: !!bot.isInWater, dimension: (() => { try { return bot.dimension.id; } catch { return null; } })(), danger: !!((r.lastCtx?.danger?.safetyCount ?? 0) > 0), falling: r.selfFalling === true, nowMs: Date.now() }); if (firedB) r.lastBreathCold = { at: Date.now(), count: r.breathColdState.fireCount }; } catch {} // POLISH-FX-BREATHCOLD-01 (cycle1343): 寒冷地で約4秒周期に発火を記録のみ (粒子ID未照合のため spawnParticle は呼ばない、ENVRESIDUE と同方式・実機確認待ち)
     try { const fallingNow = !!(r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFalling); if (fallingNow) { if (typeof r.selfFallPeakY === "number") r._landPeakY = r.selfFallPeakY; } else if (r._landFalling) { const peak = (typeof r._landPeakY === "number") ? r._landPeakY : bot.location.y; if (peak - bot.location.y >= 2) { const below2 = bot.dimension.getBlock({ x: Math.floor(bot.location.x), y: Math.floor(bot.location.y - 0.5), z: Math.floor(bot.location.z) }); if (below2 && solidOfTypeId(below2.typeId)) { try { sfxLand(bot.dimension, bot.location, below2.typeId); } catch {} } } r._landPeakY = null; } r._landFalling = fallingNow; } catch {}
     const excavation = r.excavationMove || (r.tunnelExiting ? "tunnel_return" : null); if (r.bodyBreak) { try { bodies.superviseBreak(bot, r, { now: system.currentTick, container: invOf(bot), typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, wanted: (l) => (typeof bodyBreakWanted === "function") && bodyBreakWanted(r, l) }); } catch {} } /* v0.5.322: 破壊の完了・時間切れ・置き去りを移動の経路に依らず毎回判定 */ if (r.excWalk && typeof tickExcWalk === "function") { let consumedW = false; try { consumedW = tickExcWalk(bot, r); } catch {} if (consumedW) continue; }
-    if (!excavation || (typeof excavationByBody === "function" && excavationByBody(r))) { // B1 (v0.5.320 後半): 掘削・坑道中の移動も身体が歩く
+    if ((!excavation || (typeof excavationByBody === "function" && excavationByBody(r))) && !(typeof simLegacyHold === "function" && simLegacyHold(bot, r))) { // v0.5.325 §6: 身体が作れない間は旧経路で動く / B1 (v0.5.320 後半): 掘削・坑道中の移動も身体が歩く
       const previous = r.simMove?.status;
       let status = "blocked";
       try {
@@ -2253,7 +2253,7 @@ system.runInterval(() => {
       }
       r.flyMode = "ground";
       r.navMode = "sim";
-      r.navPartial = status === "blocked"; if (status === "blocked" && r.simMove?.reason === "unreachable") { try { if (excavation) { r.excBodyOffUntil = system.currentTick + 600; noteFail(bot, "excavation:legacy_fallback", new Error(`${excavation} unreachable`)); } else simGiveUpSay(bot, r); } catch {} } // A3 (v0.5.320): 見切りは理由を述べる
+      if (typeof noteSimHealth === "function") noteSimHealth(bot, r, status); r.navPartial = status === "blocked"; if (status === "blocked" && r.simMove?.reason === "unreachable") { try { if (excavation) { r.excBodyOffUntil = system.currentTick + 600; noteFail(bot, "excavation:legacy_fallback", new Error(`${excavation} unreachable`)); } else simGiveUpSay(bot, r); } catch {} } // A3 (v0.5.320): 見切りは理由を述べる
       r.stuckSec = r.navPartial ? (r.stuckSec || 0) + 0.1 : 0;
       r.lastPos = { ...bot.location };
       if (status === "arrived" && previous !== "arrived") recordMoveExp(r, { ok: true }, "sim");
@@ -3734,7 +3734,7 @@ function finishMission(bot, owner, r) {
   } catch {}
   try { if (r.mineLeg?.plain) { r.mineLeg = null; r.spiral = null; } r.plainDigMission = null; r.plainDigFoldedFor = null; } catch {} // PLAIN-DIG-DOWN-01: 単発の潜行 leg を畳む (次の指示は startMission 側でも掃除する)
   persistMission(bot, r, true);
-  dps(bot, "cb_order", "");
+  dps(bot, "cb_order", ""); if (typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, !finishedLegOnly && !r.longtask, true, "mission", ""); // v0.5.325 §2: 製作の終わりを見張りへ渡す
   if (r.buildPlan && r.buildPlan.stage === "gather") advanceBuildGather(bot, owner, r);
 }
 // BLD1621-04 (cycle1640): gather 中の集めミッションが完了以外の形で消えた時に buildPlan を畳む (孤児化防止)。同一性確認つき。
@@ -3795,7 +3795,7 @@ function startLongTask(bot, owner, r, mo, plan, announce = true) {
   if (announce) { const tn = r.toolUseNote || ""; r.toolUseNote = null; const cn = r.amountCapNote || null; r.amountCapNote = null; say(owner, bot, `承知しました。${ltName}を${plan.target.count}個ですね。手段は私が組み立てます。全${plan.legs.length}工程、まず「${legLabel(plan.legs[0], lname)}」から始めます。遠くへ行くかもしれませんが、呼び戻せば戻ります${tn ? `。${tn}` : ""}${mo.shearHonest ? `。${SHEAR_DISCLOSURE_NOTE}` : ""}${cn ? `。上限は10,000個です。${ltName}は10,000個で受けます` : ""}`, true); } // SHEAR-HONEST-01 (0-N5, cyc2452): 長期タスク経路でも方式を明示する / O5-CAP-NOTICE-01: 長期タスク経路でも丸めを明示する
 }
 function completeLongTask(bot, owner, r, ok = true, note = "", msg = null) {
-  const lt = r.longtask;
+  const lt = r.longtask; if (typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, lt && !lt.initiative, ok, "longtask", note); // v0.5.325 §2: 製作の終わりを見張りへ明示的に渡す
   const prevWin = lt?.window || null; // WINDOW-END-CHAINPHASE-SCOPE-01 (cyc2432): longtask を畳む前に window を捕捉し、次部位へ継承する
   if (msg) say(owner, bot, msg, true);
   else if (ok) say(owner, bot, `長期タスク、完了しました。${lt.name}を${lt.amount}個、${lt.returnTo === "home" ? "拠点へ入庫しました" : "お渡ししました"}${note}`, true);
@@ -4497,7 +4497,7 @@ function ltInvestFallback(bot, owner, r) {
   } catch { return false; }
 }
 function abortLongTask(bot, owner, r) {
-  const _pt = r.pendingAfterTool || null;
+  const _pt = r.pendingAfterTool || null; if (typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, r.longtask && !r.longtask.initiative, false, "longtask_abort", r.lastSay || ""); // v0.5.325 §2
   if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); }
   r.ltLegActive = false; r.mineLeg = null; r.spiral = null; r.longtask = null;
   clearPendingTool(bot, r); clearPendingGearSet(bot, r);
@@ -4526,7 +4526,7 @@ function cancelMission(bot, owner, r, silent = false) {
   r.buildPlan = null;
   r.buildStallKey = null; r.buildStallSince = 0; r.buildStallBest = null; r.buildDangerSince = null; r.buildDangerNoted = false; r.buildProgressAt = null; r.buildProgressIdx = null; r.buildProgressPlaced = null; // 基礎 R-3 (v0.4.81, cycle0417-a04): 中止した建築の stall/危険時計を残さない + BUILD-HOLD-NOEXIT (cycle1343)
   clearPendingGearSet(bot, r); // 0-F R-2 (cyc2379): 中止は一式の残り部位も畳む (残すと次ミッション完了時に未依頼部位が開始する)
-  if (!silent) say(owner, bot, "指示、中止しました。……今の作業はここまでです", true);
+  if (!silent) say(owner, bot, "指示、中止しました。……今の作業はここまでです", true); if (!silent && typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, true, false, "cancelled", "中止の指示"); // v0.5.325 §2
 }
 const SUSPEND_JP = { target_not_found: "対象が見つかりませんでした", no_progress: "進捗が止まってしまいました", cannot_reach_area: "指定の場所へ辿り着けませんでした", cannot_return: "帰還できませんでした", cannot_recover: "体力が回復しませんでした", unknown_step: "手順が読み取れませんでした", inv_unreadable: "持ち物が読み取れませんでした", hostile_stuck: "敵に阻まれて進めなくなりました" }; // cannot_recover は cycle0731 / hostile_stuck は cycle0606 で追加 (欠落していた表示漏れ)
 function handleMissionSay(bot, owner, r, d) {
@@ -6176,7 +6176,7 @@ system.runInterval(() => {
     // キュー0副次 R1 (cycle1421): 単発ミッションの toolNeed は昇格接続が消費の入口になる (実装は tickLongTask 内の1か所のまま)
     if (!consumed && !r.longtask && r.toolNeed && tickToolPrepPromote(bot, p, r)) consumed = true;
     tickConditionWindow(bot, p, r, ctx); // R-C2-4 (cyc2380): window 終了監視は mission 稼働中にも評価する (保留側ガードの外)
-    if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; if (!consumed && r.whAfterCraft && typeof tickWarehouseAfterCraft === "function" && tickWarehouseAfterCraft(bot, p, r)) consumed = true; // WH-AUTO-01: チェストを作り終えたら置いて整理し直す // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
+    if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; if (!consumed && r.whAfterCraft && typeof tickWarehouseAfterCraft === "function" && tickWarehouseAfterCraft(bot, p, r)) consumed = true; if (r.capStall && typeof tickCapStall === "function") { try { if (tickCapStall(bot, p, r)) consumed = true; } catch {} } /* v0.5.325 §3 */ // WH-AUTO-01: チェストを作り終えたら置いて整理し直す // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
     let liqEsc = false; try { liqEsc = tickLiquidEscape(bot, p, r); } catch {} // LIQUID-STAND-ESCAPE-01
     if (!liqEsc && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
     if (!liqEsc && !consumed && tickSustainDescent(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-b: 持続採掘の降下駆動 (mission/longtask 稼働中は decide 側で譲るため、ここでは consumed のみを見る)
@@ -7902,7 +7902,7 @@ function runAutoWarehouse(p, bot, r, opts = {}) {
 }
 function startWarehouseChestCraft(p, bot, r, n, center) {
   const have = countInv(bot)["minecraft:chest"] || 0;
-  r.whAfterCraft = { need: n, ownerId: p?.id ?? null, center, at: Date.now() };
+  r.whAfterCraft = { need: n, ownerId: p?.id ?? null, center, at: Date.now() }; r.whCraftEnd = null;
   try { noteFail(bot, "warehouse:chest_shortage", new Error(`need=${n} have=${have}`)); } catch {}
   if (have >= n) { say(p, bot, `箱が${n}個足りません。手持ちのチェストを置いて、整理し直します`, true); return; }
   if (r.longtask || (r.mission && r.mission.status === "active")) { say(p, bot, `箱が${n}個足りません。今の作業が終わったらチェストを作ります`, true); r.whAfterCraft.deferred = true; return; }
@@ -7931,7 +7931,7 @@ function tickWarehouseAfterCraft(bot, p, r) {
   if (w.deferred) { w.deferred = false; startWarehouseChestCraft(p, bot, r, w.need, w.center); return true; }
   const cont = invOf(bot); const have = countInv(bot)["minecraft:chest"] || 0;
   if (!have) {
-    if (w.activeAt || Date.now() - w.at > 60000) { /* A8: 製作が終わった (または始まらないまま 60 秒) のにチェストが無い = 製作の失敗に連動して出す */ r.whAfterCraft = null; say(p, bot, "チェストを用意できませんでした。整理は今ある箱の分だけです", true); try { noteFail(bot, "warehouse:chest_craft_failed", new Error(`need=${w.need}`)); } catch {} }
+    { const v = (typeof whCraftVerdict === "function") ? whCraftVerdict(w, r.whCraftEnd, Date.now()) : null; if (v) { r.whAfterCraft = null; r.whCraftEnd = null; say(p, bot, `チェストを用意できませんでした（${v.say}）。整理は今ある箱の分だけです`, true); try { noteFail(bot, "warehouse:chest_craft_failed", new Error(`need=${w.need} why=${v.why}`)); } catch {} } } /* v0.5.325 §2 (A8 S313-001): 失敗は「製作の終わりを受け取った」か「タスクが無い状態が 60 秒続いた」時だけ。タスクが一瞬消えた (工程の切り替え等) だけでは失敗にしない */
     return false;
   }
   let placed = 0;
@@ -7999,7 +7999,7 @@ function tickAssist(bot, owner, r, mode) {
   a.at = Math.max(a.at, Date.now() - 5000); // 戦っている間は覚え続ける (最大で最後の攻撃から10秒)
   return true;
 }
-function initiativeBusy(r) { return !!((r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) || r.longtask || (r.sustain && r.sustain.phase !== "suspended") || r.buildPlan || r.pendingConditionOrder || r.whAfterCraft || r.work); }
+function initiativeBusy(r) { return !!(r.advisorRun || (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) || r.longtask || (r.sustain && r.sustain.phase !== "suspended") || r.buildPlan || r.pendingConditionOrder || r.whAfterCraft || r.work); }
 function tickInitiative(bot, owner, r, ctx, scan, mode) {
   if (!owner) return false;
   const en = initiativeEnabled(bot);
@@ -8021,7 +8021,7 @@ function tickInitiative(bot, owner, r, ctx, scan, mode) {
   const dec = decideInitiative({ mode, enabled: en, busy, idleMs: now - r.idleSince, ownerPresent: true, ownerDist, danger: !!(ctx?.danger?.safetyNearestDist < 7 || ctx?.x?.bossNear), night: !!ctx?.env?.isNight, ownerHpPct, inv, seen, cool: r.initCool || {}, now });
   if (!dec) return false;
   r.initCool = { ...(r.initCool || {}), [dec.act]: now + (INIT_COOL_MS[dec.act] || 300000) };
-  try { noteFail(bot, "initiative:" + dec.act, new Error(dec.reason)); } catch {}
+  try { noteFail(bot, "initiative:" + dec.act, new Error(dec.reason)); } catch {} r.initLastAct = dec.act; // v0.5.325 §1: 提案実行で後回しにした時の再開用
   const mk = (kind, target, amount, name) => ({ kind, give: false, target, amount, keepResult: true, initiative: true, constraints: { hostiles: "avoid", forbiddenTargets: [], caps: [], window: null }, sideTasks: [], returnTo: "owner", name });
   switch (dec.act) {
     case "feed_owner": {
@@ -8248,12 +8248,12 @@ function checkLegPeak(bot, leg) {
 // liquid:stand_escape は対象を複数保持の ban (10 分) に入れて同じ場所へ戻らないようにし、10 分で 6 回を超えたら記録して知らせる。
 function biomeEscapeCapped(bot, r, now) {
   const a = (r.biomeEscStarts || []).filter((t) => now - t < 600000);
-  if (a.length >= 3) { r.biomeEscStarts = a; r.biomeEscapeOffUntil = now + 600000; try { noteFail(bot, "mission:biome_escape_cap", new Error(`${a.length} in 10min`)); } catch {} return true; }
+  if (a.length >= 3) { r.biomeEscStarts = a; r.biomeEscapeOffUntil = now + 600000; try { noteFail(bot, "mission:biome_escape_cap", new Error(`${a.length} in 10min`)); } catch {} if (typeof armCapStall === "function") armCapStall(bot, r, "biome", now); return true; }
   a.push(now); r.biomeEscStarts = a; return false;
 }
 function noteLiquidEscape(bot, r, pos, now) {
   const a = (r.liquidEscLog || []).filter((e) => now - e.at < 600000); a.push({ at: now, x: Math.floor(pos.x), z: Math.floor(pos.z) }); r.liquidEscLog = a;
-  if (a.length > 6 && !(r.liquidCapNoted > now - 600000)) { r.liquidCapNoted = now; try { noteFail(bot, "liquid:escape_cap", new Error(`${a.length} in 10min`)); } catch {} }
+  if (a.length > 6 && !(r.liquidCapNoted > now - 600000)) { r.liquidCapNoted = now; try { noteFail(bot, "liquid:escape_cap", new Error(`${a.length} in 10min`)); } catch {} if (typeof armCapStall === "function") armCapStall(bot, r, "liquid", now); }
 }
 // A9 S315-001 (v0.5.320): チャットで拠点登録すると act=patrol_home で作業モードになり、優先度 500 以上の移動意見が続く間は
 // INITIATIVE/CARE が評価されなかった (「ついてきて」で追随に戻るまで拠点のかまど世話が届かない)。
@@ -8401,7 +8401,7 @@ function handleLocalAdvisor(player, bot, state, raw, now) {
   if (exec) { startAdvisorRun(player, bot, state, exec[1] || state.localAdviceProposal?.id || "", now); return true; }
   const match = /^(相談|提案|提案確認)[：:\s]+([\s\S]+)$/u.exec(raw.trim());
   if (!match) return false;
-  const [, mode, question] = match;
+  const [, mode, question] = match; if (mode === "提案" && advisorBusy(state)) { say(player, bot, "今は指示の途中で手が離せません。終わってから、もう一度「提案: …」と言ってください。急ぐなら先に「やめて」をどうぞ。", true); try { noteFail(bot, "advisor:propose_busy", new Error("owner_task")); } catch {} return true; } // v0.5.325 §1: 主人のタスク中の提案は無言で流さない
   try {
     const binding = { ownerId: player.id, botId: bot.id, dimensionId: bot.dimension.id };
     if (player.dimension.id !== binding.dimensionId) {
@@ -8444,9 +8444,9 @@ function handleLocalAdvisor(player, bot, state, raw, now) {
 }
 
 // ---- v0.5.323: 行動案の実行 (所有者の明示確認・最新の観測での安全判断・既存タスクとの調停・身体の地表移動) ----
-import { ADVISOR_RUN, patrolPoints, summarizeSurroundings, diagnoseFurnace, diagnoseHopper, inventorySummary, advisorSafety } from "./advisor_action.js";
+import { ADVISOR_RUN, patrolPoints, summarizeSurroundings, diagnoseFurnace, diagnoseHopper, inventorySummary, advisorSafety, compassOf } from "./advisor_action.js";
 const ADVISOR_MOB_JP = { "minecraft:zombie": "ゾンビ", "minecraft:skeleton": "スケルトン", "minecraft:creeper": "クリーパー", "minecraft:spider": "クモ", "minecraft:enderman": "エンダーマン", "minecraft:witch": "ウィッチ", "minecraft:husk": "ハスク", "minecraft:drowned": "ドラウンド", "minecraft:stray": "ストレイ", "minecraft:phantom": "ファントム", "minecraft:slime": "スライム", "minecraft:pillager": "ピリジャー" };
-function advisorBusy(r) { return (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) || r.longtask || r.buildPlan || (r.sustain && r.sustain.phase !== "suspended") || r.pendingConditionOrder; }
+function advisorBusy(r) { return (r.mission && !r.mission.order?.initiative && (r.mission.status === "active" || r.mission.status === "suspended")) || (r.longtask && !r.longtask.initiative) || r.buildPlan || (r.sustain && r.sustain.phase !== "suspended") || r.pendingConditionOrder; }
 function r_cancelAdvisor(player, bot, state, raw) {
   if (!state.advisorRun || !/^(やめて|ストップ|止まって|中止|もういい)/u.test(String(raw).trim())) return false;
   state.advisorRun = null; say(player, bot, "確認をやめました。", true); try { noteFail(bot, "advisor:run_cancelled", new Error("owner")); } catch {} return true;
@@ -8455,7 +8455,7 @@ function startAdvisorRun(player, bot, state, id, now) {
   const proposal = reviewLocalActionProposal(state.localAdviceProposal, { ownerId: player.id, botId: bot.id, dimensionId: bot.dimension.id, id, now });
   if (!proposal) { say(player, bot, "実行できる行動案がありません（1分の期限切れか、番号が違います）。もう一度「提案: …」で頼んでください。", true); return; }
   if (player.dimension.id !== bot.dimension.id) { say(player, bot, "別の次元にいるので、今は確認に行けません。", true); return; }
-  if (advisorBusy(state)) { say(player, bot, "今の指示の途中なので、確認には行けません。先に「やめて」と言ってから、もう一度どうぞ。", true); return; }
+  if (!advisorBusy(state) && typeof yieldInitiativeForAdvisor === "function") yieldInitiativeForAdvisor(player, bot, state); /* v0.5.325 §1: 自発作業は主人の指示ではない。提案実行を優先して後回しにする */ if (advisorBusy(state)) { say(player, bot, "今の指示の途中なので、確認には行けません。先に「やめて」と言ってから、もう一度どうぞ。", true); return; }
   const ctx = buildContext(bot, player).ctx; const unsafe = advisorSafety(ctx);
   if (unsafe) { say(player, bot, `${unsafe}、今は確認に行きません。落ち着いてから、もう一度「提案実行」と言ってください。`, true); try { noteFail(bot, "advisor:run_refused_unsafe", new Error(unsafe)); } catch {} return; }
   state.localAdviceProposal = { ...state.localAdviceProposal, status: "executing" };
@@ -8464,7 +8464,7 @@ function startAdvisorRun(player, bot, state, id, now) {
   say(player, bot, `分かりました。${state.advisorRun.kinds.map((k) => localAdvisorActionLabels[k]).join("、")}をします。止めるときは「やめて」です。`, true);
 }
 function advisorFinish(bot, owner, r, text) {
-  const run = r.advisorRun; r.advisorRun = null; if (r.localAdviceProposal?.id === run?.id) r.localAdviceProposal = null;
+  const run = r.advisorRun; r.advisorRun = null; if (r.localAdviceProposal?.id === run?.id) r.localAdviceProposal = null; if (r.initYieldedAct) { try { const c = { ...(r.initCool || {}) }; delete c[r.initYieldedAct]; r.initCool = c; r.initLastAt = 0; } catch {} r.initYieldedAct = null; } // v0.5.325 §1: 後回しにした自発作業は冷却を外し、暇になれば判断し直して再開する
   if (text) say(owner, bot, text, true);
   try { noteFail(bot, "advisor:run_done", new Error(`${run?.id} ${run?.kinds?.join(",")}`)); } catch {}
   return true;
@@ -8487,7 +8487,7 @@ function tickAdvisorAction(bot, owner, r, ctx, scan) {
     const pt = st.pts[st.k];
     if (!pt) return next(summarizeSurroundings(st.obs, (id) => ADVISOR_MOB_JP[id] || null));
     try { const e = scan?.nearestVisibleHostile; if (e) { const h = st.obs.hostiles[e.typeId] ??= { sides: new Set() }; h.sides.add(pt.name); } } catch {}
-    if (ctx?.danger?.lavaNear) { st.obs.lava = true; st.obs.lavaSides.add(pt.name); }
+    if (ctx?.danger?.lavaNear) { st.obs.lava = true; st.obs.lavaSides.add(pt.name); } if (typeof advisorLavaScan === "function" && st.scanK !== st.k) { st.scanK = st.k; advisorLavaScan(bot, owner, st); } if (st.obs.lavaSides.has(pt.name) && !at(pt)) { (st.obs.lavaSkipped ??= new Set()).add(pt.name); st.k++; st.since = now; return true; } /* v0.5.325: 見えた溶岩を方角つきで記録し、溶岩の側の巡回点へは行かない */
     if (at(pt) || now - st.since > ADVISOR_RUN.POINT_MS) { if (at(pt)) st.obs.points++; st.k++; st.since = now; }
     r.target = { x: pt.x, y: pt.y, z: pt.z }; r.moveAct = "follow";
     return true;
@@ -8538,4 +8538,88 @@ function bodyBreakWanted(r, l) {
   if (r.work && same(r.work.loc)) return true;
   const h = r.lastDigHold; if (h && h.why === "body_breaking" && same(h.loc) && Date.now() - (h.at || 0) <= 2000) return true;
   return false;
+}
+// v0.5.325 §1: 提案実行が来たら自発作業 (INITIATIVE) を後回しにする。主人の指示・長期タスクは対象外 (従来どおり断る)。
+//   自発作業は「暇なとき」の活動なので畳んでよい。何をしていたかは r.initYieldedAct に残し、実行が終わったら冷却を外して再開できるようにする。
+function yieldInitiativeForAdvisor(player, bot, r) {
+  const mi = !!(r.mission && r.mission.order?.initiative && (r.mission.status === "active" || r.mission.status === "suspended"));
+  const li = !!(r.longtask && r.longtask.initiative);
+  if (!mi && !li) return false;
+  try { if (li && typeof abortLongTask === "function") abortLongTask(bot, null, r); } catch {}
+  try { if (r.mission && r.mission.order?.initiative) cancelMission(bot, player, r, true); } catch {}
+  r.initYieldedAct = r.initLastAct || null;
+  try { noteFail(bot, "advisor:initiative_yield", new Error(String(r.initYieldedAct || "?"))); } catch {}
+  return true;
+}
+// v0.5.325 §2 (A8 S313-001): 製作の見張り。
+//   旧形は「長期タスク・ミッションが見えない tick が1回でもあれば、その時点で失敗」だった。製作の途中でタスクが
+//   一瞬見えなくなる経路 (工程の切り替え・差し替え) があると、製作の長さによらず早い時点で失敗が出る。
+//   新形は、製作の終わり (完了・中断・取り消し) を終了側から明示的に受け取り、それを根拠に判定する。終わりが届かないまま
+//   タスクが見えない状態が 60 秒続いた時だけ「途切れた」とする。完了の直後は手元へ入るまで 5 秒待つ。
+function noteWhCraftEnd(r, relevant, ok, kind, why) {
+  try { if (!r || !r.whAfterCraft || !relevant) return; r.whCraftEnd = { ok: !!ok, kind, why: String(why || "").slice(0, 60), at: Date.now() }; } catch {}
+}
+function whCraftVerdict(w, end, now) {
+  const e = end && end.at >= (w.at || 0) ? end : null;
+  if (e && e.ok) { if (now - e.at < 5000) return null; return { why: `done_but_missing:${e.kind}`, say: "作り終えたはずのチェストが手元にありません" }; }
+  if (e) return { why: `${e.kind}`, say: e.kind === "cancelled" ? "中止の指示がありました" : `製作が止まりました${e.why ? "：" + e.why.replace(/^長期タスクを中断しました。?/, "") : ""}` };
+  const gap = now - (w.activeAt || w.at || now);
+  if (gap > 60000) return w.activeAt ? { why: "lost_60s", say: "製作が途切れたまま1分たちました" } : { why: "not_started_60s", say: "製作を始められませんでした" };
+  return null;
+}
+// v0.5.325 §3 (A6 §2 の残り): 脱出の上限に達した後の次の一手。
+//   旧形は上限で脱出を止めるだけで、その後は動かずに待機し続けていた (ironset seed 1618033988749894848 で停滞 96.9%)。
+//   上限に達した時点の手持ち数を控え、60 秒たっても今の工程の数が増えなければ、理由を言ってタスクを終える。
+//   数が増えれば (近くで見つかった) 見張りを解いて続ける。
+const CAP_STALL_MS = 60000;
+function capStallHave(bot, r) {
+  try {
+    const lt = r.longtask; const leg = lt && Array.isArray(lt.legs) ? lt.legs[lt.legIdx] : null;
+    const item = leg ? leg.item : r.mission?.order?.target; if (!item) return 0;
+    return countOfGroup(countInv(bot), item);
+  } catch { return 0; }
+}
+function armCapStall(bot, r, kind, now) {
+  try { if (r.capStall || !(r.longtask || (r.mission && r.mission.status === "active"))) return; r.capStall = { kind, at: now, have: capStallHave(bot, r) }; } catch {}
+}
+function tickCapStall(bot, owner, r) {
+  const c = r.capStall; if (!c) return false;
+  if (!(r.longtask || r.mission)) { r.capStall = null; return false; }
+  const have = capStallHave(bot, r);
+  if (have > c.have) { r.capStall = null; try { noteFail(bot, "longtask:cap_recovered", new Error(`${c.kind} have=${have}`)); } catch {} return false; }
+  if (Date.now() - c.at < CAP_STALL_MS) return false;
+  r.capStall = null;
+  const why = c.kind === "liquid" ? "水辺から抜け出せず" : "近くに木が見つからず、遠くへ探しに出るのも上限に達したので";
+  try { say(owner, bot, `${why}、これ以上進められません。この作業は中断します`, true); } catch {}
+  try { noteFail(bot, "longtask:stuck_after_cap", new Error(`${c.kind} have=${have}`)); } catch {}
+  if (r.longtask) abortLongTask(bot, owner, r); else cancelMission(bot, owner, r, true);
+  return true;
+}
+// v0.5.325 §6 (ex_ret320: モデル位置が全サンプルで固定): 身体 (SimulatedPlayer) が作れない・API が例外を出し続ける間、
+//   身体の経路は毎回 blocked を返して continue し、旧経路の移動にも落ちないため、モデルはその場から一歩も動かなかった
+//   (発話は別経路なので続く)。作れない状態が 3 回続いたら 30 秒は旧経路で動き、その後もう一度身体を試す。
+function noteSimHealth(bot, r, status) {
+  const why = r.simMove?.reason;
+  if (status === "blocked" && (why === "body_unavailable" || why === "api_error" || why === "api_unavailable")) {
+    r.simBodyFails = (r.simBodyFails || 0) + 1;
+    if (r.simBodyFails >= 3) {
+      r.simBodyFails = 0; r.simLegacyUntil = system.currentTick + 600;
+      const st = r.simMoveStats ??= { attempts: 0, fullPaths: 0, maxFullPathDistance: 0, errors: 0 }; st.legacyHold = (st.legacyHold || 0) + 1;
+      try { noteFail(bot, "simmove:legacy_hold", new Error(String(why))); } catch {}
+    }
+  } else if (status !== "blocked") r.simBodyFails = 0;
+}
+function simLegacyHold(bot, r) { return (r.simLegacyUntil || 0) > system.currentTick; }
+// v0.5.325: 巡回中に見えた溶岩 (上が開いている溶岩の面) を、主人から見た方角で記録する。半径 8・高さ -3〜+2。
+//   見えていない物は使わない: 上が塞がれた (地中の) 溶岩は数えない。
+function advisorLavaScan(bot, owner, st) {
+  try {
+    const dim = bot.dimension, b = bot.location, o = owner.location; const R = 8;
+    for (let x = -R; x <= R; x++) for (let z = -R; z <= R; z++) for (let y = -3; y <= 2; y++) {
+      const c = { x: Math.floor(b.x) + x, y: Math.floor(b.y) + y, z: Math.floor(b.z) + z };
+      let id = null; try { id = dim.getBlock(c)?.typeId; } catch {} if (id !== "minecraft:lava" && id !== "minecraft:flowing_lava") continue;
+      let up = null; try { up = dim.getBlock({ x: c.x, y: c.y + 1, z: c.z })?.typeId; } catch {} if (up && up !== "minecraft:air" && !/lava/.test(up)) continue;
+      const side = compassOf(o, { x: c.x + 0.5, y: c.y, z: c.z + 0.5 }); st.obs.lava = true; if (side) st.obs.lavaSides.add(side);
+    }
+  } catch {}
 }
