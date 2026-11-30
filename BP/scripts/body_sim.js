@@ -14,7 +14,16 @@ export const BODY = {
   // A1 (v0.5.320): 止まって 60 tick 経ち、目標が上 (1.5 以上) か四方を塞がれていれば、階段を1段ずつ掘る
   PIT_STUCK_TICKS: 60,
   TRACE_MAX: 160,
+  // B1 (v0.5.320 後半): 身体の実動作。破壊の待ち上限・掘削歩行の到着判定と停滞上限
+  BREAK_TIMEOUT_TICKS: 200, BREAK_SUSPECT_LIMIT: 3, WALK_ARRIVE_H: 0.4, WALK_ARRIVE_V: 0.6, WALK_NO_PROGRESS_TICKS: 60,
 };
+// B1: 身体 API の実在確認 (推測で呼ばない。無ければ理由つきで旧経路へ倒し、記録する)
+export const ACTION_METHODS = Object.freeze({ break: ["breakBlock"], attack: ["attackEntity"], walk: ["navigateToLocation"], straight: ["moveToLocation"] });
+export function actionProbe(sim) {
+  const out = {};
+  for (const [k, ms] of Object.entries(ACTION_METHODS)) { let ok = false; try { ok = ms.every((m) => typeof sim?.[m] === "function"); } catch {} out[k] = ok; }
+  return out;
+}
 // A2/A4 (v0.5.320): 原因特定用の記録。実測 (水辺で往復・崖で主人の手前で停止) の原因は BDS でしか確定できないため、
 // 判断ごとに位置・水中/接地・目標・中継点・経路結果・状態を残し、/scriptevent lize:simmove_trace で出す。
 export function traceSim(r, now, ev) {
@@ -74,6 +83,8 @@ export function createBodyManager(gt, mc, hooks) {
 
   function dispose(sim) {
     try { sim?.stopMoving(); } catch {}
+    // B1: 身体を消す前に、持ち物 (貸し出し中の道具・拾った物) を消さずにその場へ落とす (リゼ本体が拾える)
+    try { const sc = sim?.getComponent("minecraft:inventory")?.container; if (sc) for (let i = 0; i < sc.size; i++) { const it = sc.getItem(i); if (it) { sim.dimension.spawnItem(it, sim.location); sc.setItem(i, undefined); } } } catch {}
     try { sim?.disconnect(); } catch {}
   }
 
@@ -246,7 +257,7 @@ export function createBodyManager(gt, mc, hooks) {
     if (!available) return fail(bot, r, "api_unavailable", new Error("Beta APIs required"), now);
     let body = ensureBody(bot, r, now);
     if (!body) return "blocked";
-    try { moveLoot(bot, body.sim, opts.container); } catch (err) { hooks.noteFail(bot, "simmove:loot", err); }
+    if (!body.custody) { try { moveLoot(bot, body.sim, opts.container); } catch (err) { hooks.noteFail(bot, "simmove:loot", err); } } // B1: 貸し出し中の道具は戻さない (unlend が戻す)
 
     // 呼び寄せ・救出・次元移動の後は新しい場所で体を作り直す。
     if (distance(bot.location, body.sync) > 0.6) {
@@ -267,6 +278,7 @@ export function createBodyManager(gt, mc, hooks) {
       if (Number.isFinite(yaw)) { r.moveYaw = yaw; r.moveAt = Date.now(); }
     }
     body.sync = { ...bot.location };
+    if (r.bodyBreak) { r.simMove = { status: "working" }; return "arrived"; } // B1: 壊している間は歩かせない (向きが変わって破壊が途切れないように)
     opts.doors(bot, r, pos, body.goalKey === cellKey(r.target) ? body.waypoint || r.target : r.target);
     const status = navigate(bot, r, body, r.target, opts, now);
     if (status !== "blocked") { r.simMove = { status }; if (status !== "airborne") body.blockedSince = null; }
@@ -309,12 +321,128 @@ export function createBodyManager(gt, mc, hooks) {
     return { maxFullPathDistance: samples.reduce((max, sample) => sample.full ? sample.blocks : max, 0), samples };
   }
 
+  // ---- B1: 身体の実動作 ----
+  // 道具の貸し出し: リゼの持ち物の正はリゼ側。作業の間だけ道具の実物を身体の手 (スロット0) へ移し、終わったら戻す
+  // (耐久は実物が減るので、壊れたら戻らない = 本当に壊れた)。複製はしない (移動のみ)。
+  function simInv(sim) { try { return sim.getComponent("minecraft:inventory")?.container || null; } catch { return null; } }
+  function lend(bot, body, container, slot) {
+    if (slot == null || !container) return false;
+    const sc = simInv(body.sim); if (!sc) return false;
+    const it = container.getItem(slot); if (!it) return false;
+    const cur = sc.getItem(0);
+    if (cur) { const rest = container.addItem(cur); sc.setItem(0, rest || undefined); if (rest) return false; }
+    sc.setItem(0, it); container.setItem(slot, undefined);
+    try { body.sim.selectedSlotIndex = 0; } catch {}
+    body.custody = { slot, typeId: it.typeId };
+    return true;
+  }
+  function unlend(bot, body, container) {
+    const c = body.custody; if (!c) return { broke: false };
+    body.custody = null;
+    const sc = simInv(body.sim); const it = sc?.getItem(0);
+    if (!it || it.typeId !== c.typeId) return { broke: true, typeId: c.typeId }; // 壊れた後にスロット0へ拾った物が入っても道具とは数えない (拾った物は moveLoot が移す)
+    if (container) {
+      let rest = it;
+      try { if (!container.getItem(c.slot)) { container.setItem(c.slot, it); rest = null; } else rest = container.addItem(it); } catch {}
+      sc.setItem(0, rest || undefined);
+    }
+    return { broke: false, typeId: c.typeId };
+  }
+  function bodyFor(bot, r) {
+    const body = r.body;
+    if (!body || !valid(body.sim) || body.sim.dimension.id !== bot.dimension.id) return null;
+    body.actions ??= actionProbe(body.sim);
+    return body;
+  }
+  // ブロック破壊: 身体が実際に壊す (ドロップは本物の落下アイテム。身体が拾った分は moveLoot でリゼへ)
+  // 戻り値 { status: "pending" | "done" | "failed" | "unavailable", reason?, toolBroke? }
+  function breakAt(bot, r, loc, opts) {
+    const now = opts.now; const body = bodyFor(bot, r);
+    const stats = r.bodyActionStats ??= { breakStarted: 0, breakDone: 0, breakTimeout: 0, breakUnavailable: {}, attack: 0, attackUnavailable: {}, walk: 0, walkFailed: 0 };
+    const unav = (why) => { stats.breakUnavailable[why] = (stats.breakUnavailable[why] || 0) + 1; return { status: "unavailable", reason: why }; };
+    if (!body) return unav("no_body");
+    if (!body.actions.break) return unav("api_missing:breakBlock");
+    if ((r.bodyBreakSuspect || 0) >= BODY.BREAK_SUSPECT_LIMIT) return unav("disabled_after_timeouts");
+    const key = cellKey(loc); const st = r.bodyBreak;
+    if (!st || st.key !== key) {
+      if (st) { try { body.sim.stopBreakingBlock?.(); } catch {} unlend(bot, body, opts.container); r.bodyBreak = null; }
+      const sp = body.sim.location; const eye = { x: sp.x, y: sp.y + 1.62, z: sp.z };
+      if (distance(eye, { x: loc.x + 0.5, y: loc.y + 0.5, z: loc.z + 0.5 }) > (opts.reach ?? 4.5)) return unav("out_of_reach");
+      lend(bot, body, opts.container, opts.toolSlot);
+      try { body.sim.lookAtBlock?.(loc); } catch {}
+      let ok;
+      try { ok = body.sim.breakBlock(loc); } catch (err) { unlend(bot, body, opts.container); hooks.noteFail(bot, "body:break_api_error", err); return unav("api_error"); }
+      if (ok === false) { unlend(bot, body, opts.container); return unav("refused"); }
+      r.bodyBreak = { key, at: now, orig: opts.origType };
+      stats.breakStarted++;
+      traceSim(r, now, { ev: "break_start", cell: key, orig: opts.origType, tool: body.custody?.typeId || null });
+      return { status: "pending" };
+    }
+    let cur = null; try { cur = opts.typeIdAt(loc); } catch {}
+    if (cur !== st.orig) {
+      r.bodyBreak = null; r.bodyBreakSuspect = 0;
+      const u = unlend(bot, body, opts.container); stats.breakDone++;
+      traceSim(r, now, { ev: "break_done", cell: key, ticks: now - st.at, toolBroke: u.broke });
+      return { status: "done", toolBroke: u.broke };
+    }
+    if (now - st.at > BODY.BREAK_TIMEOUT_TICKS) {
+      try { body.sim.stopBreakingBlock?.(); } catch {}
+      r.bodyBreak = null; r.bodyBreakSuspect = (r.bodyBreakSuspect || 0) + 1; unlend(bot, body, opts.container); stats.breakTimeout++;
+      traceSim(r, now, { ev: "break_timeout", cell: key, suspect: r.bodyBreakSuspect });
+      return { status: "failed", reason: "timeout" };
+    }
+    return { status: "pending" };
+  }
+  // 攻撃: 身体が実際に殴る (武器は貸し出し、殴ったら戻す)
+  function attackAt(bot, r, entity, opts) {
+    const body = bodyFor(bot, r);
+    const stats = r.bodyActionStats ??= { breakStarted: 0, breakDone: 0, breakTimeout: 0, breakUnavailable: {}, attack: 0, attackUnavailable: {}, walk: 0, walkFailed: 0 };
+    const unav = (why) => { stats.attackUnavailable[why] = (stats.attackUnavailable[why] || 0) + 1; return { status: "unavailable", reason: why }; };
+    if (!body) return unav("no_body");
+    if (!body.actions.attack) return unav("api_missing:attackEntity");
+    lend(bot, body, opts.container, opts.weaponSlot);
+    let ok = false;
+    try { body.sim.lookAtEntity?.(entity); } catch {}
+    try { ok = body.sim.attackEntity(entity) !== false; } catch (err) { hooks.noteFail(bot, "body:attack_api_error", err); }
+    const u = unlend(bot, body, opts.container);
+    if (!ok) return unav("refused");
+    stats.attack++;
+    return { status: "done", weaponBroke: u.broke };
+  }
+  // 掘削の前進・坑道の帰り道: 身体が隣のマスへ歩く (テレポートしない)。モデルは身体へ追従する
+  function walkTo(bot, r, dest, opts) {
+    const now = opts.now; const body = bodyFor(bot, r);
+    const stats = r.bodyActionStats ??= { breakStarted: 0, breakDone: 0, breakTimeout: 0, breakUnavailable: {}, attack: 0, attackUnavailable: {}, walk: 0, walkFailed: 0 };
+    if (!body || !body.actions.walk) return { status: "unavailable", reason: !body ? "no_body" : "api_missing:navigateToLocation" };
+    const sim = body.sim, sp = sim.location;
+    const follow = () => { const p = sim.location; if (distance(bot.location, p) > 0.015) { try { bot.teleport(p); } catch {} } body.sync = { ...bot.location }; };
+    if (Math.hypot(sp.x - dest.x, sp.z - dest.z) <= BODY.WALK_ARRIVE_H && Math.abs(sp.y - dest.y) <= BODY.WALK_ARRIVE_V) {
+      try { sim.stopMoving(); } catch {} follow(); body.walk = null; stats.walk++;
+      return { status: "arrived" };
+    }
+    const key = cellKey(dest);
+    if (!body.walk || body.walk.key !== key) {
+      stop(body);
+      let issued = false;
+      try { if (dest.y <= sp.y + 0.5 && body.actions.straight) { sim.moveToLocation(dest); issued = true; } } catch {}
+      if (!issued) { try { sim.navigateToLocation(dest, 1); issued = true; } catch (err) { hooks.noteFail(bot, "body:walk_api_error", err); } }
+      body.walk = { key, at: now, best: Infinity, bestAt: now };
+      if (!issued) { stats.walkFailed++; body.walk = null; return { status: "failed", reason: "api_error" }; }
+    }
+    const d = distance(sim.location, dest);
+    if (d < body.walk.best - 0.1) { body.walk.best = d; body.walk.bestAt = now; }
+    follow();
+    if (now - body.walk.bestAt > BODY.WALK_NO_PROGRESS_TICKS) { try { sim.stopMoving(); } catch {} body.walk = null; stats.walkFailed++; traceSim(r, now, { ev: "walk_failed", dest: round(dest), pos: round(sim.location) }); return { status: "failed", reason: "no_progress" }; }
+    return { status: "walking" };
+  }
+  function drainLoot(bot, r, container) { const body = bodyFor(bot, r); if (!body || body.custody) return; try { moveLoot(bot, body.sim, container); } catch {} }
+
   function isBody(entity) {
     try { return entity?.hasTag(BODY.TAG) === true; }
     catch { return false; }
   }
 
   return {
-    available, tick, followExcavation, cleanup, isBody, release, measureRange,
+    available, tick, followExcavation, cleanup, isBody, release, measureRange, breakAt, attackAt, walkTo, drainLoot,
   };
 }

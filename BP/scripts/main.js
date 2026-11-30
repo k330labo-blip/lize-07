@@ -1487,8 +1487,8 @@ function tickWork(bot, owner, r, ctx) {
   w.left--;
   try { if (!r.sfxState) r.sfxState = createSfxState(); sfxDigHit(r.sfxState, bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId, Date.now()); } catch {} // 要望バッチF: 素材別の掘削音 (hit.*)
   if (w.left > 0) return true;
-  try { b.setType("minecraft:air"); } catch (err) { r.lastBreak = { act: "BREAK", ok: false, reason: "SET_FAILED", item: w.typeId, at: Date.now() }; commitLastAction(r, r.lastBreak); noteFail(bot, "bts_break:set_failed", err, {expDone: true}); r.work = null; return false; } // RSN-04: 例外を成功形にしない (v0.4.7)
-  clearStashFor(r, w.loc, w.typeId); try { wearToolFor(bot, owner, r, w.typeId); } catch {} try { if (REPLANT_SEED[w.typeId] && typeof replantAt === "function") replantAt(bot, r, w.loc, w.typeId); } catch {} // A06-03 (cycle0224): 完了セルの退避は使い切る / TOOL-WEAR-01 (v0.5.305): 道具の耐久を1減らす
+  const viaBody = (typeof bodyBreakWork === "function") ? bodyBreakWork(bot, owner, r, w) : "legacy"; if (viaBody === "pending") { w.left = 1; return true; } /* B1 (v0.5.320 後半): 身体が実際に壊す */ if (viaBody !== "done") try { b.setType("minecraft:air"); } catch (err) { r.lastBreak = { act: "BREAK", ok: false, reason: "SET_FAILED", item: w.typeId, at: Date.now() }; commitLastAction(r, r.lastBreak); noteFail(bot, "bts_break:set_failed", err, {expDone: true}); r.work = null; return false; } // RSN-04: 例外を成功形にしない (v0.4.7)
+  clearStashFor(r, w.loc, w.typeId); try { if (viaBody !== "done") wearToolFor(bot, owner, r, w.typeId); } catch {} try { if (REPLANT_SEED[w.typeId] && typeof replantAt === "function") replantAt(bot, r, w.loc, w.typeId); } catch {} // A06-03 (cycle0224): 完了セルの退避は使い切る / TOOL-WEAR-01 (v0.5.305): 道具の耐久を1減らす
   try { sfxDigBreak(bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId); } catch {} // 要望バッチF: 素材別の破壊音
   let gain = CROP_DROPS[w.typeId] || null;
   if (!gain) for (const [re, item, n] of ORE_DROPS) if (re.test(w.typeId)) { gain = [item, n]; break; }
@@ -1498,7 +1498,7 @@ function tickWork(bot, owner, r, ctx) {
   // (土・砂・砂利・ネザーラック等)。草ブロックはバニラどおり土、葉は素手では落とさない、岩盤は対象外。
   if (!gain && w.typeId === "minecraft:grass_block") gain = ["minecraft:dirt", 1];
   if (!gain && !/_leaves$/.test(w.typeId) && w.typeId !== "minecraft:bedrock") gain = [w.typeId, 1];
-  if (gain) {
+  if (gain && viaBody !== "done") { // B1: 身体が壊した時はドロップが本物の落下アイテムになる (近似表で手持ちへ足さない)
     const cont = invOf(bot); let rest = null;
     try { rest = cont ? cont.addItem(new ItemStack(gain[0], gain[1])) : new ItemStack(gain[0], gain[1]); } catch {}
     if (rest) { try { bot.dimension.spawnItem(rest, bot.location); } catch {} }
@@ -1509,7 +1509,7 @@ function tickWork(bot, owner, r, ctx) {
     const seedId = w.typeId === "minecraft:wheat" ? "minecraft:wheat_seeds" : w.typeId === "minecraft:beetroot" ? "minecraft:beetroot_seeds" : gain[0];
     if (takeFromInv(bot, seedId, 1)) { try { b.setType(w.typeId); try { sfxPlace(bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId); } catch {} } catch {} } // POLISH-SND-PLACE-01 残件 (cycle2036): 植え直しへの設置音配線 (表示層のみ)
   }
-  r.lastBreak = { act: "BREAK", ok: true, reason: null, item: w.typeId, gained: gain ? gain[1] : 0, at: Date.now() }; commitLastAction(r, r.lastBreak);
+  r.lastBreak = { act: "BREAK", ok: true, reason: null, item: w.typeId, gained: gain && viaBody !== "done" ? gain[1] : 0, via: viaBody, at: Date.now() }; commitLastAction(r, r.lastBreak);
   try { if (String(w.typeId || "").includes("_ore")) { const rawNb = veinNeighbors(w.loc, w.typeId, (p) => { try { const bb = bot.dimension.getBlock(p); return bb ? bb.typeId : null; } catch { return null; } }); /* 0-P S4: 掘削で露出した面6近傍だけを観測として確定する (未露出の先行列挙は X-ray)。視点 dugEye は視認系 eye (bot+1.6) とは別物で掘削セル中心に置く (掘削による露出そのものが根拠 method:"dug")。provider は掘削セルを air として返す (eye と一組の前提) */ const dugEye = { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }; const obsProv = (x, y, z) => { if (x === w.loc.x && y === w.loc.y && z === w.loc.z) return "minecraft:air"; try { const bb = bot.dimension.getBlock({ x, y, z }); return bb ? bb.typeId : null; } catch { return null; } }; const nb = rawNb.filter((c) => { try { return canObserve(obsProv, dugEye, c.loc, { maxDist: 32 }); } catch { return false; } }) /* FOV第2単位 (cyc2492) dug 例外の明記: method:"dug" は掘削で露出した面6近傍の確認であり、掘削セル中心の dugEye が根拠で視認ではないため yaw は供給しない (A13 完了条件4の例外形。テストで固定) */.map((c) => ({ ...c, method: "dug", at: Date.now() })); const prev = filterBanned(Array.isArray(r.veinCands) ? r.veinCands.filter((c) => c && !(c.loc.x === w.loc.x && c.loc.y === w.loc.y && c.loc.z === w.loc.z)) : [], r.mBanKey, r.mBanUntil, Date.now()).filter((c) => !isBanned(c.loc, c.typeId ?? null, r.mBanKey, r.mBanUntil, Date.now())); /* 0-D1 (cycle1514): 登録段でも ban 中セルを持ち込まない */ const nbF = filterBanned(nb, r.mBanKey, r.mBanUntil, Date.now()); for (let i = nb.length - 1; i >= 0; i--) if (!nbF.includes(nb[i])) nb.splice(i, 1); const seen = new Set(prev.map((c) => `${c.loc.x},${c.loc.y},${c.loc.z}`)); for (const c of nb) { const k = `${c.loc.x},${c.loc.y},${c.loc.z}`; if (!seen.has(k)) { seen.add(k); prev.push(c); } } try { for (const c of nb) if (c && c.loc && c.typeId) noteSurveyObservation(bot.dimension.id, c.loc, c.typeId); } catch {} r.veinCands = capVeinCands(prev, bot.location); } } catch {} // 0-D1+0-P S4: 掘削で露出した面6近傍だけを次候補として保持し上限は距離順
   try { if (isTrunkType(w.typeId)) { const mt = r.mission?.steps?.[r.mission?.currentStep]?.target ?? null;
     const mtTail = String(mt || "").split(":").pop();
@@ -2070,9 +2070,9 @@ function breakForPath(bot, r, c, opts = {}) {
     if (g2.action === "dig_first") { if ((opts._depth || 0) >= 1) return false; return breakForPath(bot, r, g2.cell, { via: opts.via || "path", _depth: (opts._depth || 0) + 1 }); }
   } catch { try { r.lastDigHold = { why: "gate_error", loc: { ...c }, at: Date.now() }; } catch {} return false; } // 要望バッチA GAP-2 (cycle0821): ゲート例外時は fail-closed (掘らずに false)
   const id = b.typeId;
-  try { b.setType("minecraft:air"); } catch (err) { noteFail(bot, "path:break_failed", err); return false; } try { wearToolFor(bot, null, r, id); } catch {} // TOOL-WEAR-01 (v0.5.305)
+  const viaBodyP = (typeof bodyBreakAt === "function") ? bodyBreakAt(bot, r, c, id) : "legacy"; if (viaBodyP === "pending") { try { r.lastDigHold = { why: "body_breaking", loc: { ...c }, at: Date.now() }; } catch {} return false; } if (viaBodyP !== "done") { try { b.setType("minecraft:air"); } catch (err) { noteFail(bot, "path:break_failed", err); return false; } try { wearToolFor(bot, null, r, id); } catch {} } // TOOL-WEAR-01 (v0.5.305)
   try { sfxDigBreak(bot.dimension, { x: c.x + 0.5, y: c.y + 0.5, z: c.z + 0.5 }, id); } catch {} // cycle1807 (lize-sound DESIGN §6.2 #3): 経路掘り・救済・坑道の破壊音 (tickWork とは排他経路のため二重音なし・実機確認待ち)
-  const drop = pathBlockDrop(id);
+  const drop = viaBodyP === "done" ? null : pathBlockDrop(id);
   if (drop) { try { const cont = invOf(bot); const rest = cont ? cont.addItem(new ItemStack(drop[0], drop[1])) : new ItemStack(drop[0], drop[1]); if (rest) bot.dimension.spawnItem(rest, bot.location); } catch {} }
   try { r.lastBreak = { act: "BREAK", ok: true, reason: "PATH", item: id, gained: drop ? drop[1] : 0, at: Date.now() }; commitLastAction(r, r.lastBreak); } catch {}
   return true;
@@ -2211,7 +2211,7 @@ system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => {
       bodyTeleportExcavation: r.bodyDigTp ?? { total: 0, byReason: {} },
       legacyMoveTeleport: r.moveStepTp?.total ?? 0,
       modelTeleportExcavation: r.tunnelTp ?? null,
-      modelTeleportRescue: r.rescueTp ?? null,
+      modelTeleportRescue: r.rescueTp ?? null, bodyActions: r.bodyActionStats ?? null, bodyExcavationWalk: r.bodyExcWalk ?? null, bodyFallback: r.bodyFallback ?? null, // B1 (v0.5.320 後半)
     });
   }
   console.warn("[LIZE SIMMOVE] " + JSON.stringify({ nonce: message, tick: system.currentTick, available: bodies.available, segmentLength: BODY.SEGMENT_LENGTH, results }));
@@ -2234,8 +2234,8 @@ system.runInterval(() => {
     try { const insideRes = bot.isInWater ? "water" : ((r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFreezing) ? "powder_snow" : null); if (!r.residueState) r.residueState = createResidueState(); const rtRes = residueTick(r.residueState, insideRes, Date.now()); r.residueState = rtRes.state; if (rtRes.emit) { r.lastResidue = { medium: rtRes.medium, particle: rtRes.particleId, at: Date.now() }; if (rtRes.particleId) { try { emitResidueParticle(bot.dimension, bot.location, rtRes.medium); } catch {} } } } catch {}
     try { if (!r.breathColdState) r.breathColdState = { lastFiredAtMs: null, nextDueAtMs: null, coldSinceMs: null, fireCount: 0, wasEligible: false }; const bx = r.lastCtx?.x; const firedB = noteBreathCold(r.breathColdState, { cold: bx?.biome === "snow", inPowderSnow: bx?.selfFreezing === true, inWater: !!bot.isInWater, dimension: (() => { try { return bot.dimension.id; } catch { return null; } })(), danger: !!((r.lastCtx?.danger?.safetyCount ?? 0) > 0), falling: r.selfFalling === true, nowMs: Date.now() }); if (firedB) r.lastBreathCold = { at: Date.now(), count: r.breathColdState.fireCount }; } catch {} // POLISH-FX-BREATHCOLD-01 (cycle1343): 寒冷地で約4秒周期に発火を記録のみ (粒子ID未照合のため spawnParticle は呼ばない、ENVRESIDUE と同方式・実機確認待ち)
     try { const fallingNow = !!(r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFalling); if (fallingNow) { if (typeof r.selfFallPeakY === "number") r._landPeakY = r.selfFallPeakY; } else if (r._landFalling) { const peak = (typeof r._landPeakY === "number") ? r._landPeakY : bot.location.y; if (peak - bot.location.y >= 2) { const below2 = bot.dimension.getBlock({ x: Math.floor(bot.location.x), y: Math.floor(bot.location.y - 0.5), z: Math.floor(bot.location.z) }); if (below2 && solidOfTypeId(below2.typeId)) { try { sfxLand(bot.dimension, bot.location, below2.typeId); } catch {} } } r._landPeakY = null; } r._landFalling = fallingNow; } catch {}
-    const excavation = r.excavationMove || (r.tunnelExiting ? "tunnel_return" : null);
-    if (!excavation) {
+    const excavation = r.excavationMove || (r.tunnelExiting ? "tunnel_return" : null); if (r.excWalk && typeof tickExcWalk === "function") { let consumedW = false; try { consumedW = tickExcWalk(bot, r); } catch {} if (consumedW) continue; }
+    if (!excavation || (typeof excavationByBody === "function" && excavationByBody(r))) { // B1 (v0.5.320 後半): 掘削・坑道中の移動も身体が歩く
       const previous = r.simMove?.status;
       let status = "blocked";
       try {
@@ -2253,7 +2253,7 @@ system.runInterval(() => {
       }
       r.flyMode = "ground";
       r.navMode = "sim";
-      r.navPartial = status === "blocked"; if (status === "blocked" && r.simMove?.reason === "unreachable") { try { simGiveUpSay(bot, r); } catch {} } // A3 (v0.5.320): 見切りは理由を述べる
+      r.navPartial = status === "blocked"; if (status === "blocked" && r.simMove?.reason === "unreachable") { try { if (excavation) { r.excBodyOffUntil = system.currentTick + 600; noteFail(bot, "excavation:legacy_fallback", new Error(`${excavation} unreachable`)); } else simGiveUpSay(bot, r); } catch {} } // A3 (v0.5.320): 見切りは理由を述べる
       r.stuckSec = r.navPartial ? (r.stuckSec || 0) + 0.1 : 0;
       r.lastPos = { ...bot.location };
       if (status === "arrived" && previous !== "arrived") recordMoveExp(r, { ok: true }, "sim");
@@ -3337,7 +3337,7 @@ function abandonTunnel(bot, owner, r, why) {
 }
 // 掘った道をたどって地上へ戻る。掘り作業中でなく、地中にいて、行き先が 6 ブロック以上先のときだけ
 function exitTunnelIfNeeded(bot, r) {
-  try {
+  try { if (r.excWalk) return; // B1
     if (!r.tunnelPath || !r.tunnelPath.length) { r.tunnelExiting = false; r.tunnelExitHold = null; return; }
     if (r.tunnelExiting && r.work) r.work = null; // 戻る間は掘りかけを捨てる
     const p = bot.location;
@@ -3368,7 +3368,7 @@ function exitTunnelIfNeeded(bot, r) {
         } catch {}
         break;
       }
-      step = g.dest; r.tunnelExitHold = null; try { bot.teleport(step); noteTunnelTp(r, "tunnel_return"); try { bodies.followExcavation(bot, r, "tunnel_return"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {}
+      step = g.dest; r.tunnelExitHold = null; if (typeof excavationMoveTo === "function") excavationMoveTo(bot, r, step, "tunnel_return"); /* B1: 身体が歩いて戻る */ else { try { bot.teleport(step); noteTunnelTp(r, "tunnel_return"); try { bodies.followExcavation(bot, r, "tunnel_return"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {} }
     }
     if (!r.tunnelPath.length) r.tunnelExiting = false;
     if (step) {
@@ -3378,7 +3378,7 @@ function exitTunnelIfNeeded(bot, r) {
   } catch {}
 }
 function tickTunnel(bot, owner, r, ctx, goal) {
-  r.excavationMove = "tunnel_advance";
+  if (r.excWalk) return; r.excavationMove = "tunnel_advance"; // B1: 身体が前のマスへ歩いている間は次を決めない
   const dim = bot.dimension, pos = bot.location;
   const key = `${goal.x},${goal.y},${goal.z}`;
   if (!r.tunnel || r.tunnel.key !== key) r.tunnel = { key, lastStepAt: Date.now(), steps: 0 };
@@ -3451,7 +3451,7 @@ function tickTunnel(bot, owner, r, ctx, goal) {
   if (!tg.dest) { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // hold: steps を進めず現在位置に留まる
   if (!r.tunnelPath) r.tunnelPath = [];
   r.tunnelPath.push({ x: pos.x, y: pos.y, z: pos.z }); if (r.tunnelPath.length > 400) r.tunnelPath.shift(); // 帰り道
-  try { bot.teleport(tg.dest); noteTunnelTp(r, "tunnel_advance"); try { bodies.followExcavation(bot, r, "tunnel_advance"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {}
+  if (typeof excavationMoveTo === "function") excavationMoveTo(bot, r, tg.dest, "tunnel_advance"); /* B1: 身体が掘った通路を歩いて進む */ else { try { bot.teleport(tg.dest); noteTunnelTp(r, "tunnel_advance"); try { bodies.followExcavation(bot, r, "tunnel_advance"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {} }
   r.target = tg.dest; r.tunnel.steps++; r.tunnel.lastStepAt = Date.now(); r.mTargetSince = Date.now();
 }
 // PICKUP-MISSION-BAN-CELL-01 (cyc2455): ドロップ選出は走査順でなく最寄り＋見切り中実体を除外する
@@ -3579,7 +3579,7 @@ function zapEntity(bot, r, e) {
   if (Date.now() - (r.zapAt || 0) <= 900) return;
   r.zapAt = Date.now();
   const dmg = core ? core.weaponDamage().damage : 2; // 装備中核の武器ダメージ表（素手2。フォールバックも表と一致させる v0.4.88）
-  let meleeOk = true; try { e.applyDamage(dmg, { cause: "entityAttack", damagingEntity: bot }); } catch { meleeOk = false; }
+  let meleeOk = true; const viaBodyA = (typeof bodyAttack === "function") ? bodyAttack(bot, r, e) : "legacy"; if (viaBodyA !== "done") try { e.applyDamage(dmg, { cause: "entityAttack", damagingEntity: bot }); } catch { meleeOk = false; }
   if (meleeOk) { try { if (!(r.huntHits instanceof Map)) r.huntHits = new Map(); noteHuntHit(r.huntHits, e.id, Date.now()); } catch {} } // HUNT-CREDIT-01 (cyc2453): 近接成功を被弾台帳へ記録 (API populated 非依存の書き手)
   try { commitLastAction(r, { act: "ATTACK", ok: meleeOk, reason: meleeOk ? null : "DAMAGE_REJECTED", item: null, at: Date.now() }); } catch {} // 6-ML ATTACK commit (cyc1939): 近接も result 軸へ記録する (記録のみ・分岐不変。applyDamage の例外は失敗として分離し、item は null 固定)
   try { sfxAttack(bot.dimension, bot.location); } catch {} // POLISH-SND-ATTACK-01 (cycle0841): 近接攻撃音 (表示層のみ・実機確認待ち)
@@ -3932,7 +3932,7 @@ const SUSTAIN_PIT_DEFAULT_DEPTH = -58; // SUSTAIN-PIT-01: 指定が無ければ�
 const SUSTAIN_BRANCH_DEFAULT_DEPTH = -54, SUSTAIN_BRANCH_LEG_ITEM = "minecraft:diamond_ore";
 // ブランチマイニング：目標深度まで縦穴を掘り、深度では前方を掘り進む。鉱石が見つかれば通常の採取に戻る。
 function tickBranchMine(bot, owner, r, ctx) {
-  const leg = r.mineLeg; if (!leg) return;
+  if (r.excWalk) return; const leg = r.mineLeg; if (!leg) return; // B1: 歩行中は待つ
   // キュー7 (cycle1443): survey ヒント方向 (本関数内に置く: digdown E2E ハーネスが本関数を逐語抽出して評価するため)
   const surveyHintDir = () => {
     try {
@@ -4163,7 +4163,7 @@ function tickBranchMine(bot, owner, r, ctx) {
       if (!tg.dest) { holdGateHeld(step); return; } // hold: k を進めない。SPIRAL-GATEHOLD-NOEXIT (cycle1421): 累計30秒で leg を畳む
       if (!r.tunnelPath) r.tunnelPath = [];
       r.tunnelPath.push({ x: pos.x, y: pos.y, z: pos.z }); if (r.tunnelPath.length > 400) r.tunnelPath.shift();
-      try { bot.teleport(tg.dest); noteTunnelTp(r, "branch_advance"); try { bodies.followExcavation(bot, r, "branch_advance"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {}
+      if (typeof excavationMoveTo === "function") excavationMoveTo(bot, r, tg.dest, "branch_advance"); /* B1: 螺旋も身体が歩いて降りる */ else { try { bot.teleport(tg.dest); noteTunnelTp(r, "branch_advance"); try { bodies.followExcavation(bot, r, "branch_advance"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {} }
       r.target = tg.dest; st.k++;
       return;
     }
@@ -6734,7 +6734,7 @@ world.afterEvents.entityDie.subscribe((ev) => {
     for (const [bid, rr] of bots) {
       try { const mm = rr.mission; const st = mm && mm.status === "active" ? (mm.steps || [])[mm.currentStep || 0] : null; if (!st || st.type !== "hunt_entity") continue; if (!huntKillCounts(st.target, dead.typeId, hostile)) continue; // HUNT-ANIMAL-PROGRESS-01 (cyc2385): 種別門は huntKillCounts が単一の正
         const ledgerAt = huntLedgerHitAt(rr.huntHits, dead.id, nowD);
-        const cr = huntCredit({ stepTarget: st.target, deadTypeId: dead.typeId, deadHostile: hostile, attackerId: atkId, botId: bid, ledgerAt, now: nowD });
+        const cr = huntCredit({ stepTarget: st.target, deadTypeId: dead.typeId, deadHostile: hostile, attackerId: (atkId && rr.body && rr.body.simId === atkId) ? bid : atkId, botId: bid, ledgerAt, now: nowD });
         if (!cr.credit) continue;
         if (cr.via === "damageSource") { winner = rr; winnerVia = cr.via; break; }
         if ((ledgerAt ?? -1) > winnerAt) { winner = rr; winnerVia = cr.via; winnerAt = ledgerAt ?? -1; }
@@ -8193,7 +8193,7 @@ function simPitDig(bot, r, c) {
   if (!r.clearDig || r.clearDig.key !== key) r.clearDig = { key, left: PATH_DIG_TICKS(b.typeId) };
   if (--r.clearDig.left > 0) return "digging";
   r.clearDig = null;
-  return breakForPath(bot, r, c, { via: "pit_escape" }) ? "dug" : "forbidden";
+  if (breakForPath(bot, r, c, { via: "pit_escape" })) return "dug"; return r.lastDigHold?.why === "body_breaking" ? "digging" : "forbidden"; // B1: 身体が壊している最中は待つ
 }
 function simGiveUpSay(bot, r) {
   const key = `${r.body?.goalKey || ""}`; if (r.simGiveUpSaid === key) return; r.simGiveUpSaid = key;
@@ -8270,3 +8270,55 @@ function chatReturnHome(p, bot, r) {
   try { r.returnLatch = { ep: { x: ep.x, y: ep.y, z: ep.z }, dim: bot.dimension.id, at: Date.now() }; } catch {}
   say(p, bot, "分かりました。拠点へ戻ります", true);
 }
+// ---- v0.5.320 後半 B1: 動作の身体化 (掘る・坑道を進む・殴る) ----
+// 身体 API で代替できない時は黙ってモデル側で続けない: 理由ごとに r.bodyFallback へ数え、記録 body:fallback_<種類> を残す (60 秒に1回)。
+function noteBodyFallback(bot, r, kind, reason) {
+  const f = r.bodyFallback ??= {}; const k = `${kind}:${reason || "?"}`; f[k] = (f[k] || 0) + 1;
+  const now = Date.now(); r.bodyFallbackNoted ??= {};
+  if (!(r.bodyFallbackNoted[k] > now - 60000)) { r.bodyFallbackNoted[k] = now; try { noteFail(bot, `body:fallback_${kind}`, new Error(String(reason))); } catch {} }
+}
+function bestToolSlot(bot, blockTypeId) {
+  const kind = toolKindForBlock(blockTypeId); if (!kind) return null;
+  const c = invOf(bot); let best = null;
+  for (let i = 0; c && i < c.size; i++) { let it = null; try { it = c.getItem(i); } catch {} if (!it || !String(it.typeId).endsWith("_" + kind)) continue; const t = TOOL_TIER[String(it.typeId).replace(/^minecraft:/, "").split("_")[0]] ?? 0; if (!best || t > best.t) best = { i, t }; }
+  return best ? best.i : null;
+}
+function bodyBreakCommon(bot, r, loc, typeId, owner) {
+  if (!bodies.available) { noteBodyFallback(bot, r, "break", "api_unavailable"); return "legacy"; }
+  const res = bodies.breakAt(bot, r, loc, { now: system.currentTick, container: invOf(bot), toolSlot: bestToolSlot(bot, typeId), origType: typeId, reach: WORK_REACH + 0.5, typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null });
+  if (res.status === "pending") return "pending";
+  if (res.status === "done") {
+    if (res.toolBroke) { try { noteFail(bot, "tool:broken", new Error(`via=body ${typeId}`)); } catch {} try { if (owner && (!r.toolBrokeSayAt || Date.now() - r.toolBrokeSayAt > 30000)) { r.toolBrokeSayAt = Date.now(); say(owner, bot, "ツルハシが壊れました", true); } } catch {} }
+    return "done";
+  }
+  noteBodyFallback(bot, r, "break", res.reason);
+  return "legacy";
+}
+function bodyBreakWork(bot, owner, r, w) { return bodyBreakCommon(bot, r, w.loc, w.typeId, owner); }
+function bodyBreakAt(bot, r, c, typeId) { return bodyBreakCommon(bot, r, c, typeId, null); }
+function bodyAttack(bot, r, e) {
+  if (!bodies.available) { noteBodyFallback(bot, r, "attack", "api_unavailable"); return "legacy"; }
+  let slot = null; try { const c = invOf(bot); let best = -1; for (let i = 0; c && i < c.size; i++) { const it = c.getItem(i); if (!it) continue; const m = /_(sword|axe)$/.exec(it.typeId); if (!m) continue; const t = (TOOL_TIER[String(it.typeId).replace(/^minecraft:/, "").split("_")[0]] ?? 0) * 2 + (m[1] === "sword" ? 1 : 0); if (t > best) { best = t; slot = i; } } } catch {}
+  const res = bodies.attackAt(bot, r, e, { container: invOf(bot), weaponSlot: slot });
+  if (res.status === "done") return "done";
+  noteBodyFallback(bot, r, "attack", res.reason); return "legacy";
+}
+// 掘削の前進・坑道の帰り道は身体が歩く。歩けない時だけ旧方式 (モデル teleport) に倒し、理由を記録する。
+function excavationMoveTo(bot, r, dest, reason) {
+  if (bodies.available && r.body) { r.excWalk = { dest: { x: dest.x, y: dest.y, z: dest.z }, reason, at: system.currentTick }; return true; }
+  noteBodyFallback(bot, r, "excavation_move", bodies.available ? "no_body" : "api_unavailable");
+  try { bot.teleport(dest); noteTunnelTp(r, reason); try { bodies.followExcavation(bot, r, reason); } catch {} } catch {}
+  return false;
+}
+function tickExcWalk(bot, r) {
+  const w = r.excWalk; if (!w) return false;
+  const res = bodies.walkTo(bot, r, w.dest, { now: system.currentTick });
+  try { bodies.drainLoot(bot, r, invOf(bot)); } catch {}
+  if (res.status === "walking") return true;
+  r.excWalk = null;
+  if (res.status === "arrived") { const s = r.bodyExcWalk ??= { total: 0, byReason: {} }; s.total++; s.byReason[w.reason] = (s.byReason[w.reason] || 0) + 1; return true; }
+  noteBodyFallback(bot, r, "excavation_move", res.reason);
+  try { bot.teleport(w.dest); noteTunnelTp(r, w.reason); try { bodies.followExcavation(bot, r, w.reason); } catch {} } catch {}
+  return true;
+}
+function excavationByBody(r) { return bodies.available && !(r.excBodyOffUntil > system.currentTick); }
