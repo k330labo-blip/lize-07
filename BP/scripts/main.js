@@ -3305,7 +3305,7 @@ function tickLiquidEscape(bot, owner, r) {
     const busy = (r.mission && r.mission.status === "active") || r.longtask;
     if (r.liquidEscape) {
       const e = r.liquidEscape;
-      if (!busy || now > e.until || Math.hypot(pos.x - e.dest.x, pos.z - e.dest.z) < 1.0) { r.liquidEscape = null; }
+      if (!busy || now > e.until || Math.hypot(pos.x - e.dest.x, pos.z - e.dest.z) < 1.0) { if (e.zone) { try { const dd = Math.hypot(pos.x - e.dest.x, pos.z - e.dest.z); noteFail(bot, "liquid:zone_arrive", new Error(`why=${dd < 1.0 ? "arrived" : !busy ? "task_ended" : "timeout"} left=${Math.round(dd)} took=${Math.round((now - (e.until - 45000)) / 1000)}s`)); } catch {} } r.liquidEscape = null; } // v0.5.328 §D: 区域移動の先に着いたかを残す
       else return true;
     }
     if (!busy || !standOnLiquid(dim, pos)) { r.liquidSince = null; return false; }
@@ -3313,10 +3313,10 @@ function tickLiquidEscape(bot, owner, r) {
     if (now - r.liquidSince.at < 4000) return false;
     r.liquidSince = null;
     // 今の対象・掘進状態を畳む (同じ場所へ戻らないよう対象は短期 ban)
-    try { if (typeof noteLiquidEscape === "function") noteLiquidEscape(bot, r, pos, now); } catch {} try { if (r.mTargetEntity && r.mTargetKind !== "item") { r.mBanKey = entityBanKey(r.mTargetEntity.id); r.mBanUntil = now + 45000; r.mTargetEntity = null; r.mTargetLoc = null; r.mTargetKey = ""; } /* v0.5.327 §4: 動く獲物は場所ではなく個体を 45 秒だけ外す (場所の 10 分 ban は獲物には合わない) */ else if (r.mTargetLoc) { try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, r.mTargetLoc, r.mTargetType, now, 600000); } catch {} /* A6 §2 (v0.5.320): 単一枠の 120 秒 ban に加え、複数保持の workBan に 10 分 */ r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = now + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = now; } } catch {}
+    try { if (typeof noteLiquidEscape === "function") noteLiquidEscape(bot, r, pos, now); } catch {} const huntChase = typeof isHuntChase === "function" && isHuntChase(r); try { if (huntChase) { /* v0.5.328 §A: 狩りの追跡中は対象を消さない (326 の形)。327 は個体を 45 秒外して対象を消し、撃破まで届かなくなった */ } else if (r.mTargetLoc) { try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, r.mTargetLoc, r.mTargetType, now, 600000); } catch {} /* A6 §2 (v0.5.320): 単一枠の 120 秒 ban に加え、複数保持の workBan に 10 分 */ r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = now + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = now; } } catch {}
     r.work = null; r.tunnel = null; r.d2Anchor = null; r.spiral = null; r.mineDir = null;
-    let dest = findDryStand(dim, pos, 10); try { const zm = (typeof wetZoneRelocate === "function") ? wetZoneRelocate(bot, owner, r, pos, now) : null; if (zm) { r.liquidEscape = { dest: zm, until: now + 45000, zone: true }; return true; } } catch {} // v0.5.327 §2: 同じ一帯で退避を繰り返したら、一帯ごと離れて探し直す
-    noteFail(bot, "liquid:stand_escape", new Error(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} dest=${dest ? "ok" : "none"}`));
+    let dest = findDryStand(dim, pos, 10); try { const zm = (!huntChase && typeof wetZoneRelocate === "function") ? wetZoneRelocate(bot, owner, r, pos, now) : null; /* v0.5.328 §A: 区域ごと離れるのは静止した対象 (原木・鉱石) の時だけ。狩りでは獲物から遠ざかるだけになる */ if (zm) { r.liquidEscape = { dest: zm, until: now + 45000, zone: true }; return true; } } catch {} // v0.5.327 §2: 同じ一帯で退避を繰り返したら、一帯ごと離れて探し直す
+    noteFail(bot, "liquid:stand_escape", new Error(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} dest=${dest ? "ok" : "none"}${r.wetZone ? ` zone_d=${Math.round(Math.hypot(pos.x - r.wetZone.x, pos.z - r.wetZone.z))} zone_live=${now < r.wetZone.until ? 1 : 0} moves=${r.zoneMoves || 0}` : ""}${r.huntWaterWait ? " hunt" : ""}`)); // v0.5.328 §D: 区域移動の後の退避が、元の区域から何ブロックの所で起きたか
     if (!dest) { r.mineLeg = null; return false; }
     r.liquidEscape = { dest, until: now + 12000 };
     if (!r.liquidWarnAt || now - r.liquidWarnAt > 60000) { r.liquidWarnAt = now; try { say(owner, bot, "足元が水や溶岩で掘れません。乾いた場所へ移ってやり直します", true); } catch {} }
@@ -3991,7 +3991,7 @@ function tickBranchMine(bot, owner, r, ctx) {
   const pos = bot.location, dim = bot.dimension;
   const targetY = Number.isFinite(leg.depth) ? leg.depth + ((r.mineDepthShift && r.mineDepthShift.key === `${leg.item || ""}`) ? r.mineDepthShift.dy : 0) : leg.depth; // MINE-RELOCATE-01 (v0.5.316): 場所替えで深さも少しずらす
   // LIQUID-STAND-ESCAPE-01: 液体の上/中から潜り始めない。乾いた立ち位置へ移ってから起点を作る
-  try { if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = findDryStand(dim, pos, 10); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {} { const ng = (typeof mineLegNoGain === "function") ? mineLegNoGain(bot, r, leg) : false; if (ng === "relocate") { try { relocateMineLeg(bot, owner, r, leg); } catch {} return; } if (ng === true) { try { say(owner, bot, `${({ "group:cobble": "丸石", "group:logs": "原木", "group:planks": "板材" })[leg.item] || nameOfItem(leg.item) || "目当ての鉱石"}を探して45分、場所も変えながら掘り続けましたが、見つかりませんでした。作業を中止します`, true); } catch {} r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; try { if (r.longtask) abortLongTask(bot, null, r); else cancelMission(bot, owner, r, true); } catch {} return; } } if (r.mineRelocTo) { const rl = r.mineRelocTo; if (Math.hypot(pos.x - rl.x, pos.z - rl.z) > 1.5 && Math.abs(pos.y - rl.y) < 6 && Date.now() - (r.mineRelocAt || (r.mineRelocAt = Date.now())) < 20000) { r.target = rl; return; } r.mineRelocTo = null; r.mineRelocAt = 0; } // KEEP-AT-IT-01 (v0.5.308): 掘り直しの場所へ移ってから再開 (20秒で着かなければその場で再開)
+  try { if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = findDryStand(dim, pos, 10); if (typeof noteDiveBlock === "function") noteDiveBlock(bot, r, "stand_liquid", pos, !!ds); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {} { const ng = (typeof mineLegNoGain === "function") ? mineLegNoGain(bot, r, leg) : false; if (ng === "relocate") { try { relocateMineLeg(bot, owner, r, leg); } catch {} return; } if (ng === true) { try { say(owner, bot, `${({ "group:cobble": "丸石", "group:logs": "原木", "group:planks": "板材" })[leg.item] || nameOfItem(leg.item) || "目当ての鉱石"}を探して45分、場所も変えながら掘り続けましたが、見つかりませんでした。作業を中止します`, true); } catch {} r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; try { if (r.longtask) abortLongTask(bot, null, r); else cancelMission(bot, owner, r, true); } catch {} return; } } if (r.mineRelocTo) { const rl = r.mineRelocTo; if (Math.hypot(pos.x - rl.x, pos.z - rl.z) > 1.5 && Math.abs(pos.y - rl.y) < 6 && Date.now() - (r.mineRelocAt || (r.mineRelocAt = Date.now())) < 20000) { r.target = rl; return; } r.mineRelocTo = null; r.mineRelocAt = 0; } // KEEP-AT-IT-01 (v0.5.308): 掘り直しの場所へ移ってから再開 (20秒で着かなければその場で再開)
   r.excavationMove = "branch_advance";
   const digAt = (x, y, z) => {
     let b = null; try { b = dim.getBlock({ x, y, z }); } catch {}
@@ -4153,7 +4153,7 @@ function tickBranchMine(bot, owner, r, ctx) {
         if (res === "tool") { r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // cycle0922: 道具不足は方向転換では解けないため leg を畳む (toolNeed は tickWork が記録)
         if (res === "unknown") { holdUnknown(); return; }
         if (res === "held") { holdHeld(); return; } // M-1051-1 (cycle1153)
-        if (res === "liquid") { r.spiral = null; r.liquidRelocs = (r.liquidRelocs || 0) + 1; const ds = r.liquidRelocs <= 3 ? findDryStand(dim, { x: pos.x + (Math.floor(pos.x) - c.x) * 4, y: pos.y, z: pos.z + (Math.floor(pos.z) - c.z) * 4 }, 10) : null; if (ds) { r.target = ds; return; } } // LIQUID-STAND-ESCAPE-01: 螺旋の先が液体なら液体から離れた場所で起点を作り直す (最大3回)
+        if (res === "liquid") { if (typeof noteDiveBlock === "function") noteDiveBlock(bot, r, "spiral_cell_liquid", c, (r.liquidRelocs || 0) < 3); r.spiral = null; r.liquidRelocs = (r.liquidRelocs || 0) + 1; const ds = r.liquidRelocs <= 3 ? findDryStand(dim, { x: pos.x + (Math.floor(pos.x) - c.x) * 4, y: pos.y, z: pos.z + (Math.floor(pos.z) - c.z) * 4 }, 10) : null; if (ds) { r.target = ds; return; } } // LIQUID-STAND-ESCAPE-01: 螺旋の先が液体なら液体から離れた場所で起点を作り直す (最大3回)
         if (res === "blocked" || res === "liquid") { if (!(typeof retryMineLeg === "function" && retryMineLeg(bot, r, leg, "spiral_" + res))) r.mineLeg = null; r.spiral = null; if (!r.mineLeg || !r.mineRelocTo) r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // KEEP-AT-IT-01 (v0.5.308): 場所を変えて螺旋を作り直す / 原点固定の螺旋では方向転換が無意味なため leg を畳み既存中断経路へ
         if (res === "digging") { let bb = null; try { bb = dim.getBlock(c); } catch {} if (!bb || bb.typeId !== "minecraft:air") { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } // 掘り切れていない: 次 tick 持ち越し、移動しない
       }
@@ -4203,7 +4203,7 @@ function tickBranchMine(bot, owner, r, ctx) {
     if (res === "held") { holdHeld(); return; } // M-1051-1 (cycle1153)
     if (res === "digging") return;
   }
-  r.target = { x: pos.x + d.x * 3, y: pos.y, z: pos.z + d.z * 3 };
+  r.target = { x: pos.x + d.x * 3, y: pos.y, z: pos.z + d.z * 3 }; if (typeof excavationMoveTo === "function" && typeof excavationByBody === "function" && excavationByBody(r) && r.body) { const nd = { x: fx + 0.5, y: descendFwd ? fyBase - 1 : fyBase, z: fz + 0.5 }; excavationMoveTo(bot, r, nd, "branch_advance"); r.target = nd; } // v0.5.328 §B: 身体は掘った 1 マスへ歩く。旧形の「3 マス先」はまだ岩の中で、経路探索が no_path → 見切り → legacy_fallback を繰り返した (再計画 leg は深さから始まるのでほぼ全部これ)
 }
 // グループ指定 (group:planks 等) を、手持ちの樹種に合わせた具体的な ID にする (計画処理はグループを受け付けない)
 function concreteItemOf(item, inv) {
@@ -4423,7 +4423,7 @@ function tickLongTask(bot, owner, r, ctx) {
         let ins = null;
         if (knownReason !== "cap_over" && !hasItem(bot, stationId) && leg.stationRepairs <= 3 && lt.legs.length <= 60) { try { const sub = planLongTask({ target: stationId, amount: 1, constraints: { forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) } }, countInv(bot), invDurabilityOf(bot)); if (sub && sub.feasible && sub.legs && sub.legs.length) { ins = sub.legs.filter((l) => !l.invest); if (!ins.length) ins = null; } /* v0.5.326 §4: 不足の補充・設備の差し込みに効率投資 (木の斧など) を混ぜない。混ぜると補充すべき材料を投資が食い、見積もりが永久に合わない */ } catch {} }
         if (ins) { lt.legs.splice(lt.legIdx, 0, ...ins); saveLongTask(bot, r); continue; }
-        if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。${leg.type === "smelt" ? "かまど" : "作業台"}を用意できませんでした`, true); return abortLongTask(bot, owner, r);
+        if (typeof noteCraftLegFail === "function") noteCraftLegFail(bot, r, lt, leg, { reason: "station_unavailable", station: stationId, knownReason, stationRepairs: leg.stationRepairs }); if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。${leg.type === "smelt" ? "かまど" : "作業台"}を用意できませんでした`, true); return abortLongTask(bot, owner, r);
       }
       const execLeg = shrinkLegToRemain(leg, countOfGroup(countInv(bot), leg.item)) || leg;
       const res = leg.type === "craft" ? executeCraftLeg(invOf(bot), execLeg) : executeSmeltLeg(invOf(bot), execLeg, restNeedsAfter(lt.legs, lt.legIdx));
@@ -4449,7 +4449,7 @@ function tickLongTask(bot, owner, r, ctx) {
         // v0.4.67: 以前は「不足数」を必要数にした採取工程を差し込んでいた。工程側は「手持ちの合計 >= 必要数」で完了と
         // 判定するため、手持ちが少しでもあると即完了→クラフトがまた不足→差し込み…を 1 回の判断で 40 回繰り返し、
         // 工程が数分で 2000 を超えて cb_longtask の保存 (上限 32KB) に失敗していた。板材のように「集められない」材料もあった。
-        leg.repairs = (leg.repairs || 0) + 1;
+        leg.repairs = (leg.repairs || 0) + 1; if (typeof noteCraftLegFail === "function") noteCraftLegFail(bot, r, lt, leg, res); // v0.5.328 §C: 材料不足の都度、何がどれだけ足りないかを残す
         if (leg.repairs > 3 || lt.legs.length > 60) {
           noteFail(bot, "longtask:repair_exhausted", new Error(`${leg.item} missing ${res.missing}`));
           if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true;
@@ -4465,7 +4465,7 @@ function tickLongTask(bot, owner, r, ctx) {
         lt.legs.splice(lt.legIdx, 0, ...ins);
         saveLongTask(bot, r); continue;
       }
-      if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。${res.reason || "工程に失敗しました"}`, true); return abortLongTask(bot, owner, r);
+      if (typeof noteCraftLegFail === "function") noteCraftLegFail(bot, r, lt, leg, res); if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。${res.reason || "工程に失敗しました"}`, true); return abortLongTask(bot, owner, r);
     }
     lt.legIdx++;
   }
@@ -4956,7 +4956,7 @@ function applyDirective(bot, owner, r, ctx, scan, d) {
       else if (t === "home") { const h = homeOf(bot); tgt = h ? { x: h.x + 0.5, y: h.y + 1, z: h.z + 0.5 } : behindOf(owner, 2); }
       else if (t && t.type === "search" && t.regionMode) { const c = t.center || bot.location; const nr = pickExploreRegion(bot, owner, r, c); tgt = nr ? { x: nr.x, y: bot.location.y, z: nr.z } : { ...bot.location }; r.exploreRegion = nr; } // v0.4.66: まだ調べていない区画の中心へ
       else if (t && t.type === "search") { if (t.wp) { tgt = { x: t.wp.x, y: bot.location.y, z: t.wp.z }; } else { const c = t.center || bot.location; const ang = ((r.mission?.obsCount || 0) % 8) * (Math.PI / 4); const rad = Math.min(t.radius || 8, 24); tgt = { x: c.x + Math.cos(ang) * rad, y: c.y, z: c.z + Math.sin(ang) * rad }; } } // v0.4.64: 巡回点 wp があればそこへ直行する (旧来の毎秒45°回転は円運動の原因だったため wp 無しの後方互換としてのみ残す)
-      else if (t && typeof t === "object" && typeof t.x === "number") { tgt = { x: t.x, y: t.y, z: t.z }; if (typeof huntWaterHold === "function") tgt = huntWaterHold(bot, owner, r, tgt); } // v0.5.327 §4: 水に逃げた獲物は岸で待つ
+      else if (t && typeof t === "object" && typeof t.x === "number") tgt = { x: t.x, y: t.y, z: t.z }; // v0.5.328 §A: 岸で待つ処理は狩りが実際に通る work の経路へ移した (ここは狩りでは通らない)
       else tgt = behindOf(owner, 2);
       if (t && t.type === "search") { try { const sx = surfaceExitTarget(bot, owner, r); if (sx) { tgt = sx; r.excavationMove = "surface_exit"; } } catch {} } r.target = tgt; r.moveAct = "follow"; // S304-014 (v0.5.306): 地下 (縦坑の底・洞窟) で地表の素材を探す時は、まず地上へ出る
       break;
@@ -4964,7 +4964,7 @@ function applyDirective(bot, owner, r, ctx, scan, d) {
     case "work": {
       if (d.step === "side_collect" && r.sideTask) { execSideTask(bot, owner, r, ctx, scan); r.moveAct = "follow"; break; }
       if (r.mTargetKind === "fill_medium") { const e = r.mTargetEntity; const dest = e ? { ...e.location } : (r.mTargetType === "minecraft:lava" && r.mTargetFillStand ? { x: r.mTargetFillStand.x + 0.5, y: r.mTargetFillStand.y, z: r.mTargetFillStand.z + 0.5 } : { x: r.mTargetLoc.x + 0.5, y: r.mTargetLoc.y, z: r.mTargetLoc.z + 0.5 }); r.target = dest; try { r.lastFillApproach = { typeId: r.mTargetType, at: Date.now(), inRange: dist(bot.location, dest) <= 2.6 }; if (r.lastFillApproach.inRange) fillOnce(bot, owner, r); } catch {} } // R-C4-4 S3/S4/S5: 媒体へ接近し、範囲内なら充填tx (fillOnce) を撃つ。溶岩は安全な立ち位置を dest にする。zapEntity/startWork へは接続しない
-      else if (r.mTargetKind === "entity" && r.mTargetEntity) { const e = r.mTargetEntity; r.target = { ...e.location }; if (dist(bot.location, e.location) < 3.2) zapEntity(bot, r, e); }
+      else if (r.mTargetKind === "entity" && r.mTargetEntity) { const e = r.mTargetEntity; r.target = (typeof huntWaterHold === "function") ? huntWaterHold(bot, owner, r, { ...e.location }) : { ...e.location }; if (dist(bot.location, e.location) < 3.2) zapEntity(bot, r, e); } // v0.5.328 §A: 水に入った獲物は岸で待つ (届く距離なら岸から叩く)
       else if (r.mTargetKind === "item" && r.mTargetEntity) { const e = r.mTargetEntity; r.target = { x: e.location.x, y: e.location.y, z: e.location.z }; if (dist(bot.location, e.location) < 1.9) pickupItemEntity(bot, owner, e, ctx); }
       else if (r.mTargetLoc && r.mTargetKind === "block" && shouldTunnel(bot, r, r.mTargetLoc)) tickTunnel(bot, owner, r, ctx, r.mTargetLoc); // v0.4.66: 地中の対象へ掘り進む
       else if (r.mTargetLoc) { if (r.tunnel) r.tunnel = null; r.d2Anchor = null; if (startWork(bot, r, { x: r.mTargetLoc.x, y: r.mTargetLoc.y, z: r.mTargetLoc.z, typeId: r.mTargetType })) tickWork(bot, owner, r, ctx); else r.target = { x: r.mTargetLoc.x + 0.5, y: r.mTargetLoc.y, z: r.mTargetLoc.z + 0.5 }; }
@@ -7797,6 +7797,7 @@ function reuseKnownShaft(bot, r, pos, targetY, sKey, own = null) {
   for (const s of list) {
     if (s.dim !== dim || s.y0 < py - 1) continue; // 今の高さより上から始まる螺旋だけ (下にある螺旋へは入れない)
     if (own && s.x0 === own.x0 && s.z0 === own.z0 && s.y0 === own.y0 && s.chirality === own.chirality && s.phase === own.phase) continue; if ((skip[`${s.x0},${s.z0},${s.y0}`] || 0) > nowMs) continue; // v0.5.327 §1
+    if (Number.isFinite(s.bottom) && py < s.bottom - 1) continue; // v0.5.328 §B 型C: 今の高さまで掘られていない螺旋は候補にしない。入口が実際の底 (上) に丸められ、地下からは歩いて届かない (歩く→15 秒→後回し、を候補の数だけ繰り返していた)
     const d = Math.hypot(pos.x - (s.x0 + 1), pos.z - (s.z0 + 1)); if (d > SHAFT_REUSE_RADIUS) continue;
     if (!best || d < best.d) best = { s, d };
   }
@@ -7814,7 +7815,7 @@ function reuseKnownShaft(bot, r, pos, targetY, sKey, own = null) {
   if (Date.now() - r.shaftWalk.at > 60000 || r.shaftWalk.stalled) { // v0.5.327 §1: 着けなかっただけでは忘れない。入口の段が実際に空いていなければ (塞がれた・崩れた = 存在しない) 忘れ、空いていれば今回は後回し (10 分)
     const gone = (typeof shaftEntryGone === "function") ? shaftEntryGone(bot, st, kEntry) : true;
     if (gone) { const i = list.indexOf(s); if (i >= 0) list.splice(i, 1); try { bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } catch {} try { noteFail(bot, "branchmine:shaft_forget", new Error(`${s.x0},${s.y0},${s.z0} absent`)); } catch {} }
-    else { (r.shaftSkip ??= {})[`${s.x0},${s.z0},${s.y0}`] = Date.now() + 600000; try { noteFail(bot, "branchmine:shaft_skip", new Error(`${s.x0},${s.y0},${s.z0} unreached`)); } catch {} }
+    else { (r.shaftSkip ??= {})[`${s.x0},${s.z0},${s.y0}`] = Date.now() + 600000; const why = Date.now() - r.shaftWalk.at > 60000 ? "timeout" : (r.simMove?.status === "blocked" && r.simMove?.reason === "unreachable") ? "unreachable" : "no_approach_15s"; try { noteFail(bot, "branchmine:shaft_skip", new Error(`${s.x0},${s.y0},${s.z0} why=${why} py=${py} entryY=${c.y} bottom=${s.bottom} d=${Math.round(r.shaftWalk.bestD ?? -1)}`)); } catch {} } // v0.5.328 §B: 理由 (why=) と高さを残す
     r.shaftWalk = null; return null;
   }
   r.target = ent;
@@ -7934,7 +7935,7 @@ function tickWarehouseAfterCraft(bot, p, r) {
   if (w.deferred) { w.deferred = false; startWarehouseChestCraft(p, bot, r, w.need, w.center); return true; }
   const cont = invOf(bot); const have = countInv(bot)["minecraft:chest"] || 0;
   if (!have) {
-    { const v = (typeof whCraftVerdict === "function") ? whCraftVerdict(w, r.whCraftEnd, Date.now()) : null; if (v) { r.whAfterCraft = null; r.whCraftEnd = null; say(p, bot, `チェストを用意できませんでした（${v.say}）。整理は今ある箱の分だけです`, true); try { noteFail(bot, "warehouse:chest_craft_failed", new Error(`need=${w.need} why=${v.why}`)); } catch {} } } /* v0.5.325 §2 (A8 S313-001): 失敗は「製作の終わりを受け取った」か「タスクが無い状態が 60 秒続いた」時だけ。タスクが一瞬消えた (工程の切り替え等) だけでは失敗にしない */
+    { const v = (typeof whCraftVerdict === "function") ? whCraftVerdict(w, r.whCraftEnd, Date.now()) : null; if (v) { r.whAfterCraft = null; r.whCraftEnd = null; say(p, bot, `チェストを用意できませんでした（${v.say}）。整理は今ある箱の分だけです`, true); try { noteFail(bot, "warehouse:chest_craft_failed", new Error(`need=${w.need} why=${v.why}${r.lastCraftLegFail && Date.now() - r.lastCraftLegFail.at < 120000 ? " " + r.lastCraftLegFail.text : ""}`)); } catch {} } } /* v0.5.325 §2 (A8 S313-001): 失敗は「製作の終わりを受け取った」か「タスクが無い状態が 60 秒続いた」時だけ。タスクが一瞬消えた (工程の切り替え等) だけでは失敗にしない */
     return false;
   }
   let placed = 0;
@@ -8560,7 +8561,7 @@ function yieldInitiativeForAdvisor(player, bot, r) {
 //   新形は、製作の終わり (完了・中断・取り消し) を終了側から明示的に受け取り、それを根拠に判定する。終わりが届かないまま
 //   タスクが見えない状態が 60 秒続いた時だけ「途切れた」とする。完了の直後は手元へ入るまで 5 秒待つ。
 function noteWhCraftEnd(r, relevant, ok, kind, why) {
-  try { if (!r || !r.whAfterCraft || !relevant) return; r.whCraftEnd = { ok: !!ok, kind, why: String(why || "").slice(0, 60), at: Date.now() }; } catch {}
+  try { if (!r || !r.whAfterCraft || !relevant) return; r.whCraftEnd = { ok: !!ok, kind, why: String(why || "").slice(0, 60), detail: (r.lastCraftLegFail && Date.now() - r.lastCraftLegFail.at < 120000) ? r.lastCraftLegFail.text : "", at: Date.now() }; } catch {} // v0.5.328 §C: 直前の製作 leg の失敗内容を見張りへ渡す
 }
 function whCraftVerdict(w, end, now) {
   const e = end && end.at >= (w.at || 0) ? end : null;
@@ -8861,7 +8862,7 @@ function wetZoneRelocate(bot, owner, r, pos, now) {
 const HUNT_WATER = { WAIT_MS: 20000, SKIP_MS: 45000, SHORE_R: 6 };
 function huntWaterHold(bot, owner, r, tgt) {
   try {
-    const e = r.mTargetEntity; if (!e || r.mission?.order?.kind !== "hunt" || r.mTargetKind === "item") return tgt;
+    const e = r.mTargetEntity; if (!e || !isHuntChase(r)) return tgt;
     let wet = false; try { wet = !!e.isInWater; } catch {}
     if (!wet) { r.huntWaterWait = null; return tgt; }
     const now = Date.now(); let w = r.huntWaterWait; if (!w || w.id !== e.id) w = r.huntWaterWait = { id: e.id, at: now, shore: null };
@@ -8873,4 +8874,27 @@ function huntWaterHold(bot, owner, r, tgt) {
     if (!w.shore) { w.shore = findDryStand(bot.dimension, e.location, HUNT_WATER.SHORE_R) || { x: bot.location.x, y: bot.location.y, z: bot.location.z }; try { noteFail(bot, "hunt:water_wait", new Error(String(e.typeId || ""))); } catch {} }
     return { ...w.shore };
   } catch { return tgt; }
+}
+// v0.5.328 §A: 今「狩りの獲物 (動く実体) を追っている」か。ミッションの今の工程が hunt_entity で、対象が実体の時。
+function isHuntChase(r) {
+  try { const m = r.mission; if (!m || m.status !== "active" || r.mTargetKind !== "entity" || !r.mTargetEntity) return false; const st = (m.steps || [])[m.currentStep || 0]; return !!st && st.type === "hunt_entity"; } catch { return false; }
+}
+// v0.5.328 §B 型D: 潜行が始まらない・続かない時の理由を残す (規則は変えない。ベンチで分布を見て確定させる)。
+//   stand_liquid = 液体の上なので掘り始めず乾いた所へ / spiral_cell_liquid = 螺旋の次の段が液体 (溶岩の近接も含む) で作り直し。
+//   同じ理由は 10 秒に 1 回だけ記録する。
+function noteDiveBlock(bot, r, why, at, moved) {
+  try { const now = Date.now(); const k = `dive:${why}`; r.diveNoteAt ??= {}; const st = r.diveBlockStats ??= {}; st[why] = (st[why] || 0) + 1; if (now - (r.diveNoteAt[k] || 0) < 10000) return; r.diveNoteAt[k] = now; noteFail(bot, "branchmine:dive_block", new Error(`why=${why} at=${Math.floor(at.x)},${Math.floor(at.y)},${Math.floor(at.z)} moved=${moved ? 1 : 0} n=${st[why]}`)); } catch {}
+}
+// v0.5.328 §C (S313-001): 製作 leg が落ちた所を確定させるための記録 (規則は変えない)。
+//   何の leg で / 理由 / 足りない品目と数 / その品目の手持ち (同じ ID・同じ群) / 作業台の所持と近く (6 以内) の設置 / 工程の位置と並び。
+function noteCraftLegFail(bot, r, lt, leg, res) {
+  try {
+    const inv = countInv(bot); const miss = res?.missing || null;
+    const grp = miss ? (/_planks$/.test(miss) ? "group:planks" : /_(log|stem)$/.test(miss) ? "group:logs" : null) : null;
+    let tableNear = false; try { const b = bot.location; for (let dx = -6; dx <= 6 && !tableNear; dx++) for (let dy = -2; dy <= 2 && !tableNear; dy++) for (let dz = -6; dz <= 6 && !tableNear; dz++) if (bot.dimension.getBlock({ x: Math.floor(b.x) + dx, y: Math.floor(b.y) + dy, z: Math.floor(b.z) + dz })?.typeId === "minecraft:crafting_table") tableNear = true; } catch {}
+    const legs = (lt?.legs || []).map((l, i) => `${i === lt.legIdx ? ">" : ""}${l.type}:${String(l.item || "").replace("minecraft:", "")}x${l.need}`).join(",").slice(0, 160);
+    const text = `leg=${String(leg?.item || "").replace("minecraft:", "")}x${leg?.need} reason=${res?.reason || "-"} missing=${miss ? miss.replace("minecraft:", "") : "-"}x${res?.missingCount ?? "-"} have=${miss ? (inv[miss] || 0) : "-"} group=${grp ? countOfGroup(inv, grp) : "-"} table_held=${inv["minecraft:crafting_table"] || 0} table_near=${tableNear ? 1 : 0} repairs=${leg?.repairs || 0} station_repairs=${leg?.stationRepairs || 0}${res?.station ? " station=" + res.station : ""}${res?.knownReason ? " known=" + res.knownReason : ""} legs=[${legs}]`;
+    r.lastCraftLegFail = { text, at: Date.now() };
+    noteFail(bot, "craft:leg_fail", new Error(text));
+  } catch {}
 }
