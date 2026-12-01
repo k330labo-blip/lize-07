@@ -119,8 +119,19 @@ function resolveGroupOutput(groupId, usedInputs) {
 // クラフト leg の実行。leg = { item, need(成果物総数), needs: {itemOrGroup: 総数} }
 // 戻り値: { ok:true, used } | { ok:false, missing, missingCount, reason }
 // 失敗時は消費した材料を全て戻す（戻し切れない場合のみ rollbackLost に残数を載せる）。
+// v0.5.327 §3 (S313-001 の局在形): 樹種を問わないレシピ。レシピ表は板材・原木を選んだ樹種 (既定オーク) で書くため、
+//   手持ちが白樺・トウヒなどだと「オークの板材が不足」になり、補充しても別の樹種が来るので永久に揃わなかった。
+//   バニラではチェスト・作業台・棒・木の道具などはどの板材でも作れ、板材はどの原木からでも (その樹種の板材が) 作れる。
+//   指定の樹種が足りない時だけ、同じ群 (group:planks / group:logs) で数え直して消費する。指定の樹種が足りていれば従来どおり。
+const ANY_PLANKS_OUT = /^minecraft:(chest|crafting_table|stick|wooden_(pickaxe|axe|sword|shovel|hoe)|barrel|bowl|composter|wooden_slab)$/;
+export function woodSubstituteFor(needItem, outItem) {
+  if (/^minecraft:[a-z_]+_planks$/.test(needItem) && ANY_PLANKS_OUT.test(outItem)) return "group:planks";
+  if (/^minecraft:[a-z_]+_planks$/.test(outItem) && /^minecraft:[a-z_]+_(log|stem)$/.test(needItem)) return "group:logs";
+  return null;
+}
 export function executeCraftLeg(cont, leg) {
-  const needs = leg.needs || {};
+  const needs0 = leg.needs || {}; let substituted = false;
+  const needs = {}; for (const [item, n] of Object.entries(needs0)) { const sub = woodSubstituteFor(item, leg.item); if (sub && countIn(cont, item) < n && countIn(cont, sub) >= n) { needs[sub] = (needs[sub] || 0) + n; substituted = true; } else needs[item] = (needs[item] || 0) + n; }
   for (const [item, n] of Object.entries(needs)) {
     const have = countIn(cont, item);
     if (have < n) return { ok: false, missing: item, missingCount: n - have, reason: "材料不足" };
@@ -131,7 +142,7 @@ export function executeCraftLeg(cont, leg) {
     if (!used) { const lost = restoreUsed(cont, usedAll); return { ok: false, missing: item, missingCount: 1, reason: "材料の消費に失敗しました", ...(Object.keys(lost).length ? { rollbackLost: lost } : {}) }; }
     for (const [k, v] of Object.entries(used)) usedAll[k] = (usedAll[k] || 0) + v;
   }
-  const outId = leg.item.startsWith("group:") ? resolveGroupOutput(leg.item, usedAll) : leg.item;
+  const outId = leg.item.startsWith("group:") ? resolveGroupOutput(leg.item, usedAll) : (substituted && /_planks$/.test(leg.item) ? resolveGroupOutput("group:planks", usedAll) : leg.item); // v0.5.327 §3: 別樹種の原木からはその樹種の板材ができる
   const need = leg.need || 1;
   const leftover = addTo(cont, outId, need);
   if (leftover > 0) {

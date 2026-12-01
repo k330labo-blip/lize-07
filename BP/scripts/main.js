@@ -2918,7 +2918,7 @@ function cropCellMature(b, typeId) {
 function scanBanned(r, loc, typeId, now) { // cyc2367 HARVEST-OCCLUDED-YOUNG-01: fail-open の ban 述語（例外時は ban されていない側へ倒す）
   try { if (isBanned(loc, typeId, r.mBanKey, r.mBanUntil, now)) return true; } catch {}
   try { if (r.workBan && isWorkBanned(r.workBan, loc, typeId, now)) return true; } catch {}
-  return false;
+  try { const z = r.wetZone; if (z && now < z.until && loc && Math.hypot(loc.x - z.x, loc.z - z.z) < z.r) return true; } catch {} return false; // v0.5.327 §2: 水辺の区域の対象は狙わない
 }
 // Phase1 Step3 (xray-removal): scan candidates are only observation-derived known cells. No enumeration of unknown space.
 function collectKnownScanCandidates(r, typeId, surveyLoc) {
@@ -3313,9 +3313,9 @@ function tickLiquidEscape(bot, owner, r) {
     if (now - r.liquidSince.at < 4000) return false;
     r.liquidSince = null;
     // 今の対象・掘進状態を畳む (同じ場所へ戻らないよう対象は短期 ban)
-    try { if (typeof noteLiquidEscape === "function") noteLiquidEscape(bot, r, pos, now); } catch {} try { if (r.mTargetLoc) { try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, r.mTargetLoc, r.mTargetType, now, 600000); } catch {} /* A6 §2 (v0.5.320): 単一枠の 120 秒 ban に加え、複数保持の workBan に 10 分 */ r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = now + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = now; } } catch {}
+    try { if (typeof noteLiquidEscape === "function") noteLiquidEscape(bot, r, pos, now); } catch {} try { if (r.mTargetEntity && r.mTargetKind !== "item") { r.mBanKey = entityBanKey(r.mTargetEntity.id); r.mBanUntil = now + 45000; r.mTargetEntity = null; r.mTargetLoc = null; r.mTargetKey = ""; } /* v0.5.327 §4: 動く獲物は場所ではなく個体を 45 秒だけ外す (場所の 10 分 ban は獲物には合わない) */ else if (r.mTargetLoc) { try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, r.mTargetLoc, r.mTargetType, now, 600000); } catch {} /* A6 §2 (v0.5.320): 単一枠の 120 秒 ban に加え、複数保持の workBan に 10 分 */ r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = now + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = now; } } catch {}
     r.work = null; r.tunnel = null; r.d2Anchor = null; r.spiral = null; r.mineDir = null;
-    const dest = findDryStand(dim, pos, 10);
+    let dest = findDryStand(dim, pos, 10); try { const zm = (typeof wetZoneRelocate === "function") ? wetZoneRelocate(bot, owner, r, pos, now) : null; if (zm) { r.liquidEscape = { dest: zm, until: now + 45000, zone: true }; return true; } } catch {} // v0.5.327 §2: 同じ一帯で退避を繰り返したら、一帯ごと離れて探し直す
     noteFail(bot, "liquid:stand_escape", new Error(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} dest=${dest ? "ok" : "none"}`));
     if (!dest) { r.mineLeg = null; return false; }
     r.liquidEscape = { dest, until: now + 12000 };
@@ -4137,8 +4137,8 @@ function tickBranchMine(bot, owner, r, ctx) {
       const v = chooseSpiralVariant({ y0: Math.floor(pos.y), targetY, wantDir });
       st = r.spiral = { ...createSpiral({ x: Math.floor(pos.x), z: Math.floor(pos.z), y: Math.floor(pos.y), targetY, chirality: v.chirality, phase: v.phase }), key: sKey }; try { rememberShaft(bot, r, st); } catch {}
     } else {
-      const lk = spiralLocateK(st, pos);
-      const ru2 = (lk == null && !st.reused && typeof reuseKnownShaft === "function") ? (() => { const keep = r.knownShafts; return reuseKnownShaft(bot, r, pos, targetY, sKey); })() : null; if (ru2 === "walk") return; if (ru2) { st = r.spiral = ru2; } else if (lk == null) { // 螺旋の外に出ている (SHAFT-REUSE-01 v0.5.311: 先に既知の螺旋を探す): 現在セルで再アンカー (交差セルは「既に空＝開通済み」で吸収)
+      const lk = (() => { const k0 = spiralLocateK(st, pos); return k0 != null ? k0 : (typeof spiralNearK === "function" ? spiralNearK(st, pos, st.k) : null); })(); // v0.5.327 §1: 段のセルから少しずれた (降り切る前・2×2 の隣の柱) だけなら近い段に合わせ直す
+      const ru2 = (lk == null && !st.reused && typeof reuseKnownShaft === "function") ? (() => { const keep = r.knownShafts; return reuseKnownShaft(bot, r, pos, targetY, sKey, st); })() : null; /* v0.5.327 §1: 今掘っている自分の螺旋は再利用の候補にしない */ if (ru2 === "walk") return; if (ru2) { st = r.spiral = ru2; } else if (lk == null) { // 螺旋の外に出ている (SHAFT-REUSE-01 v0.5.311: 先に既知の螺旋を探す): 現在セルで再アンカー (交差セルは「既に空＝開通済み」で吸収)
         const wantDir = r.mineDir ? [r.mineDir.x, r.mineDir.z] : (() => { const hd = surveyHintDir(); return hd ? [hd.x, hd.z] : [1, 0]; })(); // キュー7 (cycle1443): 螺旋の出口方向を survey ヒントへ寄せる
         const v = chooseSpiralVariant({ y0: Math.floor(pos.y), targetY, wantDir });
         st = r.spiral = { ...createSpiral({ x: Math.floor(pos.x), z: Math.floor(pos.z), y: Math.floor(pos.y), targetY, chirality: v.chirality, phase: v.phase }), key: sKey }; try { rememberShaft(bot, r, st); } catch {}
@@ -4164,7 +4164,7 @@ function tickBranchMine(bot, owner, r, ctx) {
       if (!r.tunnelPath) r.tunnelPath = [];
       r.tunnelPath.push({ x: pos.x, y: pos.y, z: pos.z }); if (r.tunnelPath.length > 400) r.tunnelPath.shift();
       if (typeof excavationMoveTo === "function") excavationMoveTo(bot, r, tg.dest, "branch_advance"); /* B1: 螺旋も身体が歩いて降りる */ else { try { bot.teleport(tg.dest); noteTunnelTp(r, "branch_advance"); try { bodies.followExcavation(bot, r, "branch_advance"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {} }
-      r.target = tg.dest; st.k++;
+      r.target = tg.dest; st.k++; try { shaftNoteBottom(bot, r, st, step.y); } catch {} // v0.5.327 §1: 掘った段まで底を更新
       return;
     }
   }
@@ -4956,7 +4956,7 @@ function applyDirective(bot, owner, r, ctx, scan, d) {
       else if (t === "home") { const h = homeOf(bot); tgt = h ? { x: h.x + 0.5, y: h.y + 1, z: h.z + 0.5 } : behindOf(owner, 2); }
       else if (t && t.type === "search" && t.regionMode) { const c = t.center || bot.location; const nr = pickExploreRegion(bot, owner, r, c); tgt = nr ? { x: nr.x, y: bot.location.y, z: nr.z } : { ...bot.location }; r.exploreRegion = nr; } // v0.4.66: まだ調べていない区画の中心へ
       else if (t && t.type === "search") { if (t.wp) { tgt = { x: t.wp.x, y: bot.location.y, z: t.wp.z }; } else { const c = t.center || bot.location; const ang = ((r.mission?.obsCount || 0) % 8) * (Math.PI / 4); const rad = Math.min(t.radius || 8, 24); tgt = { x: c.x + Math.cos(ang) * rad, y: c.y, z: c.z + Math.sin(ang) * rad }; } } // v0.4.64: 巡回点 wp があればそこへ直行する (旧来の毎秒45°回転は円運動の原因だったため wp 無しの後方互換としてのみ残す)
-      else if (t && typeof t === "object" && typeof t.x === "number") tgt = { x: t.x, y: t.y, z: t.z };
+      else if (t && typeof t === "object" && typeof t.x === "number") { tgt = { x: t.x, y: t.y, z: t.z }; if (typeof huntWaterHold === "function") tgt = huntWaterHold(bot, owner, r, tgt); } // v0.5.327 §4: 水に逃げた獲物は岸で待つ
       else tgt = behindOf(owner, 2);
       if (t && t.type === "search") { try { const sx = surfaceExitTarget(bot, owner, r); if (sx) { tgt = sx; r.excavationMove = "surface_exit"; } } catch {} } r.target = tgt; r.moveAct = "follow"; // S304-014 (v0.5.306): 地下 (縦坑の底・洞窟) で地表の素材を探す時は、まず地上へ出る
       break;
@@ -5008,7 +5008,7 @@ function preemptNearTarget(bot, r, scan, step, ft) {
 }
 const TREELESS_BIOME_RE = /desert|(?<!wooded_)badlands|mesa|ocean|beach|mushroom|stony_peaks|frozen_peaks|jagged_peaks|ice_spikes|snowy_plains|deep_dark|stony_shore/;
 function biomeIdAt(dim, loc) { try { const bt = dim.getBiome(loc); return String(bt?.id || bt?.name || "").toLowerCase(); } catch { return null; } }
-function tickBiomeEscape(bot, owner, r, m, step, ft) {
+function tickBiomeEscape(bot, owner, r, m, step, ft) { if (r.searchResetPending && step) { r.searchResetPending = false; try { for (const k of ["searchStage", "searchWp", "wpObs", "unknownObs", "regionObs", "stallObs"]) if (k in step) step[k] = 0; step.searchCenter = null; } catch {} } // v0.5.327 §2: 区域を移ったら探索をそこから始め直す
   const isLog = step && (step.type === "gather_block" || step.type === "side_collect") && /(^|:)([a-z_]*_)?log$/.test(String(step.target || ""));
   if (!isLog || ft?.found || r.work || r.tunnel || !String(bot.dimension?.id || "").includes("overworld")) { if (r.biomeEscape && !isLog) r.biomeEscape = null; return false; }
   const dim = bot.dimension, pos = bot.location, now = Date.now(); if (r.biomeEscapeOffUntil && now < r.biomeEscapeOffUntil) return false; // S304-001 B (v0.5.305): 打ち切り後はしばらく通常探索に任せる (判定の揺れで再開しない)
@@ -7783,19 +7783,20 @@ function loadShafts(bot, r) {
 }
 function rememberShaft(bot, r, st) {
   const list = loadShafts(bot, r); const dim = bot.dimension.id;
-  const rec = { dim, x0: st.x0, z0: st.z0, y0: st.y0, chirality: st.chirality, phase: st.phase, bottom: st.targetY, at: Date.now() };
+  const rec = { dim, x0: st.x0, z0: st.z0, y0: st.y0, chirality: st.chirality, phase: st.phase, bottom: st.y0 - Math.max(0, st.k || 0), at: Date.now() }; // v0.5.327 §1: 底は実際に掘った段 (旧形は目標深さを記録し、未掘削の段を入口にしていた)
   const i = list.findIndex((s) => s.dim === dim && s.x0 === rec.x0 && s.z0 === rec.z0 && s.y0 === rec.y0 && s.chirality === rec.chirality && s.phase === rec.phase);
   if (i >= 0) { list[i].bottom = Math.min(list[i].bottom, rec.bottom); list[i].at = rec.at; } else { list.push(rec); while (list.length > SHAFT_MAX) list.shift(); }
   try { bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } catch {}
 }
 function shaftNoteBottom(bot, r, st, y) { try { const list = loadShafts(bot, r); const s = list.find((x) => x.dim === bot.dimension.id && x.x0 === st.x0 && x.z0 === st.z0 && x.y0 === st.y0 && x.chirality === st.chirality && x.phase === st.phase); if (s && y < s.bottom) { s.bottom = y; bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } } catch {} }
 // 戻り値: 螺旋状態 (この場で既存の螺旋に乗っている) / "walk" (既存の螺旋の入口へ移動中) / null (近くに無い)
-function reuseKnownShaft(bot, r, pos, targetY, sKey) {
-  const list = loadShafts(bot, r); if (!list.length) return null;
+function reuseKnownShaft(bot, r, pos, targetY, sKey, own = null) {
+  const list = loadShafts(bot, r); if (!list.length) return null; const nowMs = Date.now(); const skip = r.shaftSkip || {};
   const dim = bot.dimension.id, py = Math.floor(pos.y);
   let best = null;
   for (const s of list) {
     if (s.dim !== dim || s.y0 < py - 1) continue; // 今の高さより上から始まる螺旋だけ (下にある螺旋へは入れない)
+    if (own && s.x0 === own.x0 && s.z0 === own.z0 && s.y0 === own.y0 && s.chirality === own.chirality && s.phase === own.phase) continue; if ((skip[`${s.x0},${s.z0},${s.y0}`] || 0) > nowMs) continue; // v0.5.327 §1
     const d = Math.hypot(pos.x - (s.x0 + 1), pos.z - (s.z0 + 1)); if (d > SHAFT_REUSE_RADIUS) continue;
     if (!best || d < best.d) best = { s, d };
   }
@@ -7810,9 +7811,10 @@ function reuseKnownShaft(bot, r, pos, targetY, sKey) {
   const ent = { x: c.x + 0.5, y: c.y, z: c.z + 0.5 };
   if (!r.shaftWalk || r.shaftWalk.k !== `${s.x0},${s.z0},${s.y0}`) r.shaftWalk = { k: `${s.x0},${s.z0},${s.y0}`, at: Date.now() };
   { const sw = r.shaftWalk, dNow = Math.hypot(pos.x - ent.x, pos.y - ent.y, pos.z - ent.z); if (sw.bestD == null || dNow < sw.bestD - 1) { sw.bestD = dNow; sw.bestAt = Date.now(); } sw.stalled = Date.now() - (sw.bestAt || sw.at) > 15000 || (r.simMove?.status === "blocked" && r.simMove?.reason === "unreachable"); } // v0.5.326 §1: 近づけていないなら 15 秒で見切る (旧形は一律 60 秒待ち、324 dia39_xl で 16 回 = 最大約 19,000 tick)
-  if (Date.now() - r.shaftWalk.at > 60000 || r.shaftWalk.stalled) { // 1分着けなければ諦めて忘れる (塞がれた・崩れた)
-    const i = list.indexOf(s); if (i >= 0) list.splice(i, 1); try { bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } catch {}
-    try { noteFail(bot, "branchmine:shaft_forget", new Error(`${s.x0},${s.y0},${s.z0}`)); } catch {}
+  if (Date.now() - r.shaftWalk.at > 60000 || r.shaftWalk.stalled) { // v0.5.327 §1: 着けなかっただけでは忘れない。入口の段が実際に空いていなければ (塞がれた・崩れた = 存在しない) 忘れ、空いていれば今回は後回し (10 分)
+    const gone = (typeof shaftEntryGone === "function") ? shaftEntryGone(bot, st, kEntry) : true;
+    if (gone) { const i = list.indexOf(s); if (i >= 0) list.splice(i, 1); try { bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } catch {} try { noteFail(bot, "branchmine:shaft_forget", new Error(`${s.x0},${s.y0},${s.z0} absent`)); } catch {} }
+    else { (r.shaftSkip ??= {})[`${s.x0},${s.z0},${s.y0}`] = Date.now() + 600000; try { noteFail(bot, "branchmine:shaft_skip", new Error(`${s.x0},${s.y0},${s.z0} unreached`)); } catch {} }
     r.shaftWalk = null; return null;
   }
   r.target = ent;
@@ -8254,7 +8256,7 @@ function biomeEscapeCapped(bot, r, now) {
 }
 function noteLiquidEscape(bot, r, pos, now) {
   const a = (r.liquidEscLog || []).filter((e) => now - e.at < 600000); a.push({ at: now, x: Math.floor(pos.x), z: Math.floor(pos.z) }); r.liquidEscLog = a;
-  if (a.length > 6 && !(r.liquidCapNoted > now - 600000)) { r.liquidCapNoted = now; try { noteFail(bot, "liquid:escape_cap", new Error(`${a.length} in 10min`)); } catch {} if (typeof armCapStall === "function") armCapStall(bot, r, "liquid", now); }
+  if (a.length > 6 && !(r.liquidCapNoted > now - 600000)) { r.liquidCapNoted = now; try { noteFail(bot, "liquid:escape_cap", new Error(`${a.length} in 10min`)); } catch {} if (typeof armCapStall === "function" && (r.zoneMoves || 0) >= 2) armCapStall(bot, r, "liquid", now); } // v0.5.327 §2: 区域ごとの移動を2回試してもまだなら、理由を言って終える
 }
 // A9 S315-001 (v0.5.320): チャットで拠点登録すると act=patrol_home で作業モードになり、優先度 500 以上の移動意見が続く間は
 // INITIATIVE/CARE が評価されなかった (「ついてきて」で追随に戻るまで拠点のかまど世話が届かない)。
@@ -8816,4 +8818,59 @@ function tickTaskDialog(bot, owner, r, ctx, move) {
   r.target = goal;
   r.moveAct = "follow";
   return true;
+}
+// v0.5.327 §1: 螺旋の段のセルからのずれを吸収する。身体は段を降り切る前の高さや、2×2 の隣の柱に立つことがあり、
+//   旧形はそれを「螺旋の外」と判定 → 既知の螺旋 (= 今掘っている自分の螺旋) の入口へ歩く → 15 秒で忘れる → その場で作り直す、を繰り返した。
+//   今の位置から水平 1.5・高さ 1 以内にある段のうち、一番近い段を返す。
+function spiralNearK(st, pos, maxK = Infinity) {
+  try {
+    const total = spiralStepsTotal(st); let best = null;
+    for (let k = 0; k <= Math.min(total + 4, maxK); k++) { /* 掘った段 (st.k まで) だけ。先の未掘削の段へ飛ばない */ const c = spiralStepCell(st, k); const dh = Math.hypot(c.x + 0.5 - pos.x, c.z + 0.5 - pos.z), dy = Math.abs(c.y - Math.floor(pos.y)); if (dh <= 1.5 && dy <= 1) { const d = dh + dy; if (!best || d < best.d) best = { k, d }; } }
+    return best ? best.k : null;
+  } catch { return null; }
+}
+// v0.5.327 §1: 既知の螺旋が実在するか。入口の段の足元・頭の2セルが空気でなければ、塞がれた・崩れた (存在しない) と確定する。
+function shaftEntryGone(bot, st, k) {
+  try { const c = spiralStepCell(st, k); const a = bot.dimension.getBlock(c)?.typeId, b = bot.dimension.getBlock({ x: c.x, y: c.y + 1, z: c.z })?.typeId; const open = (id) => !id || id === "minecraft:air" || id === "minecraft:cave_air"; return !(open(a) && open(b)); } catch { return false; }
+}
+// v0.5.327 §2: 水辺・低地の地形トラップ。stand_escape は「水の上で 4 秒止まったら近くの乾いた所 (半径 10) へ退避」で、
+//   退避先の周りの対象 (水の向こうの木など) をまた狙って水に入るため、同じ一帯で何十回も繰り返していた (seed 1618 で 191 回)。
+//   一般規則: 10 分のうちに、半径 24 の同じ一帯で退避が 3 回起きたら、その一帯を「水辺の区域」として 15 分覚え、
+//   区域の中心から離れる向きに 40〜72 ブロック先の乾いた場所へ移って、探索をそこから始め直す。区域の中の対象は狙わない (scanBanned)。
+//   止まって待つのではなく場所を変えて続ける。2 回移ってもまだ繰り返すなら、従来の上限 (§3) で理由を言って終える。
+const WET_ZONE = { R: 24, N: 3, WINDOW_MS: 600000, HOLD_MS: 900000, DISTS: [40, 56, 72] };
+function wetZoneRelocate(bot, owner, r, pos, now) {
+  const a = (r.liquidEscLog || []).filter((e) => now - e.at < WET_ZONE.WINDOW_MS);
+  const near = a.filter((e) => Math.hypot(e.x - pos.x, e.z - pos.z) <= WET_ZONE.R);
+  if (near.length < WET_ZONE.N) return null;
+  const cx = near.reduce((t, e) => t + e.x, 0) / near.length, cz = near.reduce((t, e) => t + e.z, 0) / near.length;
+  let ax = pos.x - cx, az = pos.z - cz; const al = Math.hypot(ax, az); if (al < 0.5) { const t = Math.random() * Math.PI * 2; ax = Math.cos(t); az = Math.sin(t); } else { ax /= al; az /= al; }
+  const dim = bot.dimension; let dest = null;
+  const dirs = []; for (let i = 0; i < 8; i++) { const t = i * Math.PI / 4; dirs.push({ x: Math.cos(t), z: Math.sin(t), s: Math.cos(t) * ax + Math.sin(t) * az }); } dirs.sort((p, q) => q.s - p.s);
+  outer: for (const dd of WET_ZONE.DISTS) for (const d of dirs.slice(0, 5)) { const c = { x: cx + d.x * dd, y: pos.y, z: cz + d.z * dd }; const ds = findDryStand(dim, c, 8); if (ds && !standOnLiquid(dim, ds) && Math.hypot(ds.x - cx, ds.z - cz) > WET_ZONE.R) { dest = ds; break outer; } }
+  if (!dest) return null;
+  r.wetZone = { x: cx, z: cz, r: WET_ZONE.R, until: now + WET_ZONE.HOLD_MS }; r.zoneMoves = (r.zoneMoves || 0) + 1; r.liquidEscLog = a.filter((e) => Math.hypot(e.x - cx, e.z - cz) > WET_ZONE.R);
+  r.work = null; r.mTargetLoc = null; r.mTargetType = null; r.searchResetPending = true;
+  try { noteFail(bot, "liquid:zone_relocate", new Error(`${Math.round(cx)},${Math.round(cz)} -> ${Math.round(dest.x)},${Math.round(dest.z)} n=${near.length} moves=${r.zoneMoves}`)); } catch {}
+  try { say(owner, bot, "この辺りは水辺で足場が悪いので、少し離れた乾いた所で探し直します", true); } catch {}
+  return dest;
+}
+// v0.5.327 §4: 逃げる獲物の追跡。獲物が水に入ったら追って水に入らない (入ると液体からの退避が働いて対象を 10 分見切り、
+//   近くに他の個体が無いと狩りが中断していた)。獲物の近くの乾いた岸 (半径 6) で待ち、20 秒たっても水から出なければ、
+//   その個体を 45 秒だけ外して別の個体へ切り替える (45 秒後に同じ個体へ戻れる)。斜面の追跡は通常の移動のまま変えない。
+const HUNT_WATER = { WAIT_MS: 20000, SKIP_MS: 45000, SHORE_R: 6 };
+function huntWaterHold(bot, owner, r, tgt) {
+  try {
+    const e = r.mTargetEntity; if (!e || r.mission?.order?.kind !== "hunt" || r.mTargetKind === "item") return tgt;
+    let wet = false; try { wet = !!e.isInWater; } catch {}
+    if (!wet) { r.huntWaterWait = null; return tgt; }
+    const now = Date.now(); let w = r.huntWaterWait; if (!w || w.id !== e.id) w = r.huntWaterWait = { id: e.id, at: now, shore: null };
+    if (now - w.at > HUNT_WATER.WAIT_MS) {
+      r.mBanKey = entityBanKey(e.id); r.mBanUntil = now + HUNT_WATER.SKIP_MS; r.mTargetEntity = null; r.mTargetLoc = null; r.mTargetKey = ""; r.huntWaterWait = null;
+      try { noteFail(bot, "hunt:water_switch", new Error(String(e.typeId || ""))); } catch {}
+      return { x: bot.location.x, y: bot.location.y, z: bot.location.z };
+    }
+    if (!w.shore) { w.shore = findDryStand(bot.dimension, e.location, HUNT_WATER.SHORE_R) || { x: bot.location.x, y: bot.location.y, z: bot.location.z }; try { noteFail(bot, "hunt:water_wait", new Error(String(e.typeId || ""))); } catch {} }
+    return { ...w.shore };
+  } catch { return tgt; }
 }
