@@ -6,7 +6,7 @@ import { world, system, ItemStack, EquipmentSlot } from "@minecraft/server";
 import * as mcServer from "@minecraft/server";
 import * as mcGametest from "@minecraft/server-gametest";
 import { BODY, createBodyManager } from "./body_sim.js";
-import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
+import { ActionFormData, ModalFormData } from "@minecraft/server-ui"; import { buildStatusView, decideCancel } from "./status_menu.js"; // UI-SIMPLE-01: 右クリックの GUI は作業状況の確認と中断だけ
 import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFood, isJunk, isWeaponish, RANGED_IDS, BOSS_IDS, ACT_LINE_CATEGORY, ACT_LABEL, FLY_ENABLE, WALK_DEFAULT, DELIVER_RANGE, LT_DELIVER_FAIL_LIMIT, LT_DELIVER_TIMEOUT_MS, BUILD_NO_PROGRESS_TIMEOUT_MS, VERSION, LIZE_DEBUG, GOAP_ADOPT_S1B, ACTUATOR_MODE } from "./config.js";
 import { decide, decideGaze } from "./brain.js";
 import { ALL_LINES, CHAT_ALL, CHAT_LORE, LORE_DEEP_MIN_BOND, FOLLOWUPS, RULE_COUNT } from "./brain/all.js";
@@ -6363,7 +6363,7 @@ world.afterEvents.itemUse.subscribe((ev) => {
       let moved = false;
       try { const want = { x: p.location.x + 1, y: p.location.y, z: p.location.z + 1 }; moved = teleportNearOwnerGuarded(exist, rt(exist), p.dimension, want, p.location, "owner_resummon") === true; } catch {} // queue3 step2: place ゲート経由
       if (moved) noteSummonScan(rt(exist)); // POLISH-ANIM-SUMMONSCAN-01 (cycle1110): 再召喚が実際に移動したときだけ
-      if (moved) { try { resetPlaceState(exist, rt(exist)); } catch {} say(p, exist, "ただいま。定位置は、あなたの隣です", true); } // v0.4.69: 呼ばれた場所から作業をやり直す (元の場所へ戻ろうとしない)
+      if (moved) { try { resetPlaceState(exist, rt(exist)); } catch {} try { bodies.relocate(exist, rt(exist)); } catch {} say(p, exist, "ただいま。定位置は、あなたの隣です", true); } // v0.5.332: 身体も一緒に連れてくる (作り直さない = 参加メッセージを出さない) // v0.4.69: 呼ばれた場所から作業をやり直す (元の場所へ戻ろうとしない)
       else say(p, exist, "そちらへは、今は移れませんでした。作業は、今の場所で続けます", true); // cycle1400 a20 S-2: 移動失敗で作業状態を壊さない (resetPlaceState は成功時のみ)
       return;
     }
@@ -6422,19 +6422,19 @@ try {
     if (p.isSneaking) return; // しゃがみ＝コンテナを直接開く
     ev.cancel = true;
     menuGuard.set(p.id + ":" + bot.id, Date.now());
-    if (dp(bot, "cb_owner", "") !== p.id) { system.run(() => say(p, bot, "……持ち主は、あなたではありません", true)); return; }
-    system.run(() => openMenu(p, bot));
+    // UI-SIMPLE-01: 持ち主以外にも状況は見せる (中断ボタンは持ち主だけ。権限は openMenu の中で既存の cb_owner 判定)
+    system.run(() => openMenu(p, bot)); // UI-SIMPLE-01
   });
 } catch {}
 world.afterEvents.playerInteractWithEntity.subscribe((ev) => {
   if (ev.target?.typeId !== BOT_ID) return;
   const p = ev.player; const bot = ev.target;
   if (Date.now() - (menuGuard.get(p.id + ":" + bot.id) || 0) < 1000) return; // before側で処理済み
-  if (dp(bot, "cb_owner", "") !== p.id) { say(p, bot, "……持ち主は、あなたではありません", true); return; }
-  system.run(() => openMenu(p, bot));
+  // UI-SIMPLE-01: 権限は openMenu の中で判定 (旧形はここで持ち主以外を断っていた)
+  system.run(() => openMenu(p, bot)); // UI-SIMPLE-01
 });
 
-function openMenu(p, bot) {
+function openDevMenu(p, bot) { // UI-SIMPLE-01: 旧メニュー (設定・記憶・デバッグ・各種操作) は開発者メニューとして残す。入口は /lize_dev (オペレーター以上)
   const mode = dp(bot, "cb_mode", "follow");
   const home = homeOf(bot); const st = stats(bot);
   const r0 = rt(bot);
@@ -6442,7 +6442,7 @@ function openMenu(p, bot) {
   if (r0.mission) { const s = missionSummary(r0.mission); if (s) misLine = `\n指示: ${nameOfItem(s.target)} ${s.currentStep ? `${s.currentStep.have}/${s.currentStep.need}` : ""}（${s.status}）`; }
   else if (r0.buildPlan) misLine = `\n建築: ${r0.buildPlan.name}（${r0.buildPlan.stage === "gather" ? "材料集め中" : "設置中"}）`;
   const form = new ActionFormData();
-  form.title("リゼ (LIZE-07)");
+  form.title("リゼ (LIZE-07) 開発者メニュー");
   form.body(`モード: ${mode} / 回収累計: ${st.pickup || 0} / 拠点: ${home ? "登録済み" : "未登録"}${misLine}\n「次の作業まで、三分空いています」\n（しゃがみ＋右クリックで、中身を直接開けます）`);
   form.button("ついてくる", "textures/items/lize_remote");
   form.button("ここで待機", "textures/items/lize_remote");
@@ -7429,7 +7429,7 @@ try {
           if (text) system.run(() => handleChatMessage(src, text));
           return { status: CCS.Success };
         });
-        console.warn("[LIZE] custom command /lize registered");
+        console.warn("[LIZE] custom command /lize registered"); try { ev.customCommandRegistry.registerCommand({ name: "companion_bot:lize_dev", description: "リゼの開発者メニューを開く (オペレーター以上。見ているか一番近い自分のリゼ)", permissionLevel: CPL.GameDirectors, mandatoryParameters: [], optionalParameters: [] }, (origin) => { const src = origin?.sourceEntity; if (!src || src.typeId !== "minecraft:player") return { status: CCS.Failure, message: "プレイヤーからのみ使えます" }; system.run(() => { try { openDevMenuFor(src); } catch {} }); return { status: CCS.Success }; }); console.warn("[LIZE] custom command /lize_dev registered"); } catch (err) { console.warn(`[LIZE] custom command /lize_dev register failed: ${err}`); } // UI-SIMPLE-01: 開発者向けの入口。権限はエンジンのコマンド権限 (GameDirectors = オペレーター) で判定
       } catch (err) { console.warn(`[LIZE] custom command register failed: ${err}`); }
     });
   }
@@ -8959,4 +8959,91 @@ function diveStartGate(bot, owner, r, leg, pos) {
 // v0.5.329 §3: 今のミッションの工程が狩り (hunt_entity) か。獲物を捕捉しているかどうかは問わない (探索中も含む)。
 function isHuntStep(r) {
   try { const m = r.mission; if (!m || m.status !== "active") return false; const st = (m.steps || [])[m.currentStep || 0]; return !!st && st.type === "hunt_entity"; } catch { return false; }
+}
+// UI-SIMPLE-01: 右クリックの GUI (プレイヤー向け)。作業状況の確認と中断だけにする。
+//   表示と判定は status_menu.js (純粋)。ここでは既存の状態からスナップショットを作り、フォームを出し、中断を既存の「やめて」の経路へ渡す。
+//   権限: 既存の cb_owner (持ち主) 判定。持ち主以外には中断ボタンを出さず、押された時も実行側で判定し直す。
+function workSnapshotOf(bot, r) {
+  const snap = { advisor: null, longtask: null, mission: null, sustain: null, pending: !!r.pendingConditionOrder, moveText: null };
+  try { if (r.advisorRun) snap.advisor = { id: r.advisorRun.id, label: (r.advisorRun.kinds || []).map((k) => localAdvisorActionLabels[k]).filter(Boolean).join("、") }; } catch {}
+  try {
+    const lt = r.longtask;
+    if (lt) {
+      const leg = Array.isArray(lt.legs) ? lt.legs[lt.legIdx] : null;
+      let have = null; try { if (leg && leg.item) have = countOfGroup(countInv(bot), leg.item); } catch {}
+      snap.longtask = { key: `long:${lt.startedAt}:${lt.target}`, initiative: !!lt.initiative, targetName: lt.target ? nameOfItem(lt.target) : "", amount: lt.amount,
+        leg: leg ? { type: leg.type, itemName: leg.item ? nameOfItem(leg.item) : "", have, need: leg.need } : null };
+    }
+  } catch {}
+  try {
+    const m = r.mission;
+    if (m && (m.status === "active" || m.status === "suspended")) {
+      const s = missionSummary(m); const cs = s?.currentStep;
+      let suspendText = null; if (m.status === "suspended") { try { suspendText = explainDialogTask({ status: "suspended", reason: m.suspendReason }); } catch {} }
+      snap.mission = { key: `mission:${m.id}`, initiative: !!m.order?.initiative, status: m.status, stepType: cs?.type || null, targetName: (cs?.target || s?.target) ? nameOfItem(cs?.target || s?.target) : "", have: cs?.have, need: cs?.need, suspendText };
+    }
+  } catch {}
+  try { if (r.sustain && r.sustain.phase !== "suspended") snap.sustain = { kind: r.sustain.kind === "pit" ? "pit" : "branch" }; } catch {}
+  try { if (r.simMove?.status === "blocked") { const t = explainDialogTask({ status: "active" }, r.simMove, true); if (t && !/^指示は進行中/.test(t)) snap.moveText = t; } } catch {}
+  return snap;
+}
+function canCancelWork(p, bot) {
+  try { return dp(bot, "cb_owner", "") === p.id && (typeof bot.isValid === "function" ? bot.isValid() : !!bot.isValid); } catch { return false; }
+}
+function openMenu(p, bot, note = "") {
+  const r = rt(bot);
+  const view = buildStatusView(workSnapshotOf(bot, r), canCancelWork(p, bot));
+  const form = new ActionFormData();
+  form.title(view.title);
+  form.body(note ? `${note}\n\n${view.body}` : view.body);
+  for (const b of view.buttons) form.button(b.label);
+  form.show(p).then((res) => {
+    if (res.canceled) return; // × / 戻る = 閉じるだけ (中断とは区別)
+    const b = view.buttons[res.selection]; if (b && b.id === "talk") { system.run(() => openTalkForm(p, bot)); return; } if (!b || b.id !== "cancel") return; // 「閉じる」は何もしない / v0.5.331: 「話しかける」は文字入力へ
+    system.run(() => {
+      try {
+        const rNow = rt(bot);
+        const verdict = decideCancel({ shownKey: view.key, snapNow: workSnapshotOf(bot, rNow), canCancelNow: canCancelWork(p, bot) });
+        if (verdict === "denied") { say(p, bot, "……中断できるのは、持ち主だけです", true); return; }
+        if (verdict === "refresh") { openMenu(p, bot, "作業の状況が変わったので、中断しませんでした。今の状況です"); return; }
+        cancelWorkViaChat(p, bot, rNow);
+      } catch {}
+    });
+  }).catch(() => {});
+}
+// 中断は既存の「やめて」の経路へ渡す (チャットと同じ処理)。提案実行は相談側の「やめて」、それ以外は GATE-CANCEL-3STATE-01。
+function cancelWorkViaChat(p, bot, r) {
+  if (r.advisorRun) { handleLocalAdvisor(p, bot, r, "やめて", Date.now()); return; }
+  const mine = findBotEntity(p.id);
+  if (!mine || mine.id !== bot.id) { say(p, bot, "……今は中断を受け付けられません。チャットで「やめて」と言ってください", true); return; }
+  handleChatMessage(p, "やめて");
+}
+// 開発者メニューの入口 (/lize_dev)。見ている自分のリゼ、無ければ 8 ブロック以内で一番近い自分のリゼ。持ち主判定は既存の cb_owner。
+function openDevMenuFor(p) {
+  let bot = null;
+  try { const hit = p.getEntitiesFromViewDirection?.({ maxDistance: 12 }) || []; for (const h of hit) { const e = h?.entity; if (e && e.typeId === BOT_ID) { bot = e; break; } } } catch {}
+  if (!bot) { try { let best = null, bd = 9; for (const e of p.dimension.getEntities({ type: BOT_ID, location: p.location, maxDistance: 8 })) { const d = dist(e.location, p.location); if (d < bd && dp(e, "cb_owner", "") === p.id) { best = e; bd = d; } } bot = best; } catch {} }
+  if (!bot) { try { p.sendMessage("§7[リゼ] 開発者メニュー: 近くに自分のリゼが見つかりません (8 ブロック以内)§r"); } catch {} return; }
+  if (dp(bot, "cb_owner", "") !== p.id) { say(p, bot, "……持ち主は、あなたではありません", true); return; }
+  openDevMenu(p, bot);
+}
+// v0.5.331: 右クリックの画面からの文字入力 (旧メニューの「文字で指示する」と同じ受け口)。入力はチャットと同じ処理 (handleChatMessage) へ。
+//   開いた時と送る時に持ち主かを確かめる (宛先は話しかけた人のリゼ = findBotEntity なので、押されたリゼと一致する時だけ送る)。
+function openTalkForm(p, bot) {
+  if (!canCancelWork(p, bot)) return;
+  const mf = new ModalFormData();
+  mf.title("リゼに話しかける");
+  mf.textField("チャットと同じ言葉で入力してください（例：鉄を10個集めて／ついてきて／今どうなってる？）", "ここに入力");
+  mf.show(p).then((mres) => {
+    if (mres.canceled) return;
+    const text = (mres.formValues && mres.formValues[0]) ? String(mres.formValues[0]).trim() : "";
+    if (!text) return;
+    system.run(() => {
+      try {
+        if (!canCancelWork(p, bot)) { say(p, bot, "……持ち主は、あなたではありません", true); return; }
+        const mine = findBotEntity(p.id); if (!mine || mine.id !== bot.id) { say(p, bot, "……今は受け付けられません。チャットでどうぞ", true); return; }
+        handleChatMessage(p, text);
+      } catch {}
+    });
+  }).catch(() => {});
 }

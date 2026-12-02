@@ -79,13 +79,34 @@ function* waypoints(from, goal, probe) {
 export function createBodyManager(gt, mc, hooks) {
   const available = typeof gt?.spawnSimulatedPlayer === "function";
   const owned = new Set();
-  let serial = 0;
+  // v0.5.332: 通し番号 (serial) は廃止。名前は bodyNameOf
 
   function dispose(sim) {
     try { sim?.stopMoving(); } catch {}
     // B1: 身体を消す前に、持ち物 (貸し出し中の道具・拾った物) を消さずにその場へ落とす (リゼ本体が拾える)
     try { const sc = sim?.getComponent("minecraft:inventory")?.container; if (sc) for (let i = 0; i < sc.size; i++) { const it = sc.getItem(i); if (it) { sim.dimension.spawnItem(it, sim.location); sc.setItem(i, undefined); } } } catch {}
     try { sim?.disconnect(); } catch {}
+  }
+
+  // v0.5.332: 身体の名前 = そのリゼ自身の名前 (hooks.bodyName → 本体の nameTag → 既定)。同じ個体は何度作り直しても同じ名前。
+  //   将来リゼを複数にする時は、個体ごとの名前 (nameTag) で区別される。
+  function bodyNameOf(bot) {
+    let n = null; try { n = hooks.bodyName?.(bot); } catch {}
+    if (!n) { try { n = bot?.nameTag; } catch {} }
+    n = String(n || BODY.NAME).replace(/§./g, "").trim().slice(0, 16);
+    return n || BODY.NAME;
+  }
+  // v0.5.332: 本体を遠くへ移した時 (呼び出し) に、身体も一緒に連れてくる。旧形は身体を元の場所に残し、
+  //   そこが読み込み範囲の外になると身体が消えて作り直し (= 参加メッセージ) になっていた。連れて来られなければ従来どおり作り直す。
+  function relocate(bot, r) {
+    const body = r.body; if (!body) return false;
+    try {
+      if (!valid(body.sim)) { release(r); return false; }
+      try { body.sim.stopMoving(); } catch {}
+      body.sim.teleport({ ...bot.location }, { dimension: bot.dimension });
+      body.sync = { ...bot.location }; body.waypoint = null; body.walk = null; body.goalKey = null; body.gaveUp = null;
+      return true;
+    } catch { release(r); return false; }
   }
 
   function release(r) {
@@ -120,7 +141,7 @@ export function createBodyManager(gt, mc, hooks) {
     if (!available || now < (r.simSpawnRetryAt ?? 0)) return null;
     let sim;
     try {
-      sim = gt.spawnSimulatedPlayer({ ...bot.location, dimension: bot.dimension }, BODY.NAME + "-" + (++serial).toString(36), mc.GameMode.Survival);
+      sim = gt.spawnSimulatedPlayer({ ...bot.location, dimension: bot.dimension }, bodyNameOf(bot), mc.GameMode.Survival); // v0.5.332: 名前は個体ごとに固定 (旧形は作るたびに通し番号 LIZE-07-1, -2… で、別の個体が来たように見えた)
       const missing = METHODS.filter((method) => typeof sim?.[method] !== "function");
       if (missing.length) throw new Error("missing=" + missing.join(","));
       sim.addTag(BODY.TAG);
@@ -497,6 +518,6 @@ export function createBodyManager(gt, mc, hooks) {
   }
 
   return {
-    available, tick, followExcavation, cleanup, isBody, release, measureRange, breakAt, attackAt, walkTo, drainLoot, superviseBreak, lentOf,
+    available, tick, followExcavation, cleanup, isBody, release, measureRange, breakAt, attackAt, walkTo, drainLoot, superviseBreak, lentOf, relocate,
   };
 }
