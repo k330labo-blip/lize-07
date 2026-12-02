@@ -7,7 +7,7 @@ import * as mcServer from "@minecraft/server";
 import * as mcGametest from "@minecraft/server-gametest";
 import { BODY, createBodyManager } from "./body_sim.js";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui"; import { buildStatusView, decideCancel } from "./status_menu.js"; // UI-SIMPLE-01: 右クリックの GUI は作業状況の確認と中断だけ
-import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFood, isJunk, isWeaponish, RANGED_IDS, BOSS_IDS, ACT_LINE_CATEGORY, ACT_LABEL, FLY_ENABLE, WALK_DEFAULT, DELIVER_RANGE, LT_DELIVER_FAIL_LIMIT, LT_DELIVER_TIMEOUT_MS, BUILD_NO_PROGRESS_TIMEOUT_MS, VERSION, LIZE_DEBUG, GOAP_ADOPT_S1B, ACTUATOR_MODE } from "./config.js";
+import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFood, isJunk, isWeaponish, RANGED_IDS, BOSS_IDS, ACT_LINE_CATEGORY, ACT_LABEL, FLY_ENABLE, WALK_DEFAULT, DELIVER_RANGE, LT_DELIVER_FAIL_LIMIT, LT_DELIVER_TIMEOUT_MS, BUILD_NO_PROGRESS_TIMEOUT_MS, VERSION, LIZE_DEBUG, LIZE_DEBUG_ALL, GOAP_ADOPT_S1B, ACTUATOR_MODE } from "./config.js";
 import { decide, decideGaze } from "./brain.js";
 import { ALL_LINES, CHAT_ALL, CHAT_LORE, LORE_DEEP_MIN_BOND, FOLLOWUPS, RULE_COUNT } from "./brain/all.js";
 import { OF_FOODS, OF_CONTAINERS } from "./brain/compat_orbital.js";
@@ -219,7 +219,7 @@ function noteFail(bot, where, err, opts) {
   const msg = err && err.message ? String(err.message).slice(0, 120) : String(err || "");
   const r = bot ? bots.get(bot.id) : null;
   if (r) { r.failCount = (r.failCount || 0) + 1; r.lastFail = { where, msg, at: Date.now() }; (r.failLog = r.failLog || []).push(r.lastFail); if (r.failLog.length > 20) r.failLog.shift(); try { r.trace?.recordFail({ where, msg }, { g: r.goal ?? null, p: mapPlanEvent(r.lastPlan, r.lastGoal)?.p ?? null, a: r.lastAction?.act ?? null }); } catch {} try { if (r.failAgg) recordNote(r.failAgg, where, msg, Date.now()); } catch {} try { if (r.expStore && !opts?.expDone) { const er = buildExpFromNoteFail(where, msg, { at: Date.now(), pack: VERSION }); if (er) addExpRecord(r.expStore, er); } } catch {} } // 6-ML: fail軸の記録 (内部キーはモジュール側で落ちる)
-  if (LIZE_DEBUG) { const n = failStats.byWhere[where]; if (n <= 3 || n % 20 === 0) console.warn(`[LIZE DEBUG] v${VERSION} ${where} failed (${n}): ${msg}`); }
+  if (LIZE_DEBUG) { const n = failStats.byWhere[where]; if (LIZE_DEBUG_ALL || n <= 3 || n % 20 === 0) console.warn(`[LIZE DEBUG] v${VERSION} ${where} failed (${n}): ${msg}`); }
 }
 // Phase2 BTS記録 (v0.4.7): BREAK/TAKE/STORE の結果を契約形で r.last* へ記録する (記録のみ、挙動不変)。
 // 失敗の集計は noteFail へ一本化し、last* は直近結果の射影に留める (a17/a20 裁定)。
@@ -1424,18 +1424,18 @@ function tickWork(bot, owner, r, ctx) {
     if (!r.toolWarnAt || Date.now() - r.toolWarnAt > 60000) { r.toolWarnAt = Date.now(); try { say(owner, bot, `${nameOfItem(w.typeId)}を掘るには、もっと良いツルハシが必要です`, true); } catch {} }
     r.work = null; return false;
   }
-  r.target = { ...bot.location };
-
-
-
-
-
-
-
-
-
-
-
+  const blockPt = { x: w.loc.x + 0.5, y: w.loc.y, z: w.loc.z + 0.5 };
+  // crown統合 (v0.4.87): startWork が検証した立ち位置 (crown 判定済み) があれば優先する。
+  // 記録が古くなって塞がれていた場合は従来の再計算へ落とす (体・頭セルの再検証のみ)。
+  let verifiedStand = null;
+  if (w.stand && Number.isFinite(w.stand.x) && Number.isFinite(w.stand.y) && Number.isFinite(w.stand.z)) {
+    try {
+      const dim2 = bot.dimension;
+      const cellFree = (x, y, z) => { const b = dim2.getBlock({ x, y, z }); return !!b && !solidOfTypeId(b.typeId) && !b.isLiquid; };
+      if (cellFree(w.stand.x, w.stand.y, w.stand.z) && cellFree(w.stand.x, w.stand.y + 1, w.stand.z)) verifiedStand = { x: w.stand.x + 0.5, y: w.stand.y, z: w.stand.z + 0.5 };
+    } catch {}
+  }
+  r.target = verifiedStand || workStandPoint(bot, w.loc) || blockPt; // v0.4.65: 移動目標は横の空きマス（無ければ従来どおりブロック位置） /* v0.5.344 §1: 342 統合で「その場に留まる」へ変わり、届く範囲の離れた石を掘って落ちた物を拾えず丸石の工程が 5400 tick 止まった (343 log16-std / gatherlog-std)。341 の寄る動きへ戻す。掘れない時の立ち位置探し (miningStand) はこの後に残る */
   // v0.4.65: 届く距離はプレイヤーと同じく「目の高さ→ブロック中心」で測る（足元基準だと幹の上や樹冠の下で届かない）
   const eye = { x: bot.location.x, y: bot.location.y + 1.6, z: bot.location.z };
   // 要望バッチA (v0.4.88): 掘削ゲート。距離だけでなく「目から最初にぶつかる固体か」「開いた空間に面しているか」を掘削の瞬間に検査する。w.left は dig のときだけ進める
@@ -5492,7 +5492,7 @@ function tickMission(bot, owner, ctx, scan) {
   if (!d) return false;
   applyDirective(bot, owner, r, ctx, scan, d);
   // 鉱石 leg で周囲に見つからなければ、自分で潜って掘り進む（ブランチマイニング）
-  if (step && step.type === "gather_block" && !ft.found && ((ft.detail?.state || "absent") === "absent" || ((ft.detail?.state || "") === "unknown" && searchExhausted)) && r.mineLeg && !d?.target?.regionMode) tickBranchMine(bot, owner, r, ctx); // v0.4.66: 区画探索が残っている間はそちらを優先 (探し尽くしたらブランチマイニング) // Step 3b: ブランチマインは absent 確定時のみ
+  if (step && step.type === "gather_block" && !ft.found && ((ft.detail?.state || "absent") === "absent" || ((ft.detail?.state || "") === "unknown" && searchExhausted)) && r.mineLeg && (!d?.target?.regionMode || (typeof undergroundPrefersBranch === "function" && undergroundPrefersBranch(bot, r)))) tickBranchMine(bot, owner, r, ctx); // v0.4.66: 区画探索が残っている間はそちらを優先 (探し尽くしたらブランチマイニング) // Step 3b: ブランチマインは absent 確定時のみ
   return true;
 }
 // ---------- 建築 ----------
@@ -8839,20 +8839,20 @@ function shaftEntryGone(bot, st, k) {
 //   一般規則: 10 分のうちに、半径 24 の同じ一帯で退避が 3 回起きたら、その一帯を「水辺の区域」として 15 分覚え、
 //   区域の中心から離れる向きに 40〜72 ブロック先の乾いた場所へ移って、探索をそこから始め直す。区域の中の対象は狙わない (scanBanned)。
 //   止まって待つのではなく場所を変えて続ける。2 回移ってもまだ繰り返すなら、従来の上限 (§3) で理由を言って終える。
-const WET_ZONE = { R: 24, N: 3, WINDOW_MS: 600000, HOLD_MS: 900000, DISTS: [40, 56, 72] };
+const WET_ZONE = { R: 24, N: 3, WINDOW_MS: 600000, HOLD_MS: 900000, DISTS: [40, 56, 72, 96] };
 function wetZoneRelocate(bot, owner, r, pos, now) {
   const a = (r.liquidEscLog || []).filter((e) => now - e.at < WET_ZONE.WINDOW_MS); if (typeof isUnderground === "function" && isUnderground(bot, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) })) { try { noteFail(bot, "liquid:zone_none", new Error(`why=underground y=${Math.floor(pos.y)}`)); } catch {} return null; }
-  let near = a.filter((e) => Math.hypot(e.x - pos.x, e.z - pos.z) <= WET_ZONE.R); const spread = near.length < WET_ZONE.N && a.length >= WET_ZONE.N + 2; if (spread) near = a; /* v0.5.339 §4: 近くに固まらず点々と退避が続く (why=few のまま退避ループ) も一帯とみなして離れる */
+  const near = a.filter((e) => Math.hypot(e.x - pos.x, e.z - pos.z) <= WET_ZONE.R); /* v0.5.344 §2: spread (v0.5.339) は削除。341/343 の全 run で退避は近くに固まり 3 回目で near>=3 に達するため spread の条件 (near<3 かつ全体>=5) は成立しえず、止まっていたのは次の no_dry_dest だった */
   if (near.length < WET_ZONE.N) { try { noteFail(bot, "liquid:zone_none", new Error(`why=few near=${near.length} all=${a.length}`)); } catch {} return null; }
   const cx = near.reduce((t, e) => t + e.x, 0) / near.length, cz = near.reduce((t, e) => t + e.z, 0) / near.length;
   let ax = pos.x - cx, az = pos.z - cz; const al = Math.hypot(ax, az); if (al < 0.5) { const t = Math.random() * Math.PI * 2; ax = Math.cos(t); az = Math.sin(t); } else { ax /= al; az /= al; }
-  const dim = bot.dimension; let dest = null;
+  const dim = bot.dimension; let dest = null; const baseY = typeof zoneBaseY === "function" ? zoneBaseY(dim, pos) : pos.y; /* v0.5.344 §2: 行き先は水面の高さで探す (水の底の高さで探すと岸が範囲外になり no_dry_dest が 60〜80 回出ていた) */
   const dirs = []; for (let i = 0; i < 8; i++) { const t = i * Math.PI / 4; dirs.push({ x: Math.cos(t), z: Math.sin(t), s: Math.cos(t) * ax + Math.sin(t) * az }); } dirs.sort((p, q) => q.s - p.s);
-  outer: for (const dd of WET_ZONE.DISTS) for (const d of dirs.slice(0, 5)) { const c = { x: cx + d.x * dd, y: pos.y, z: cz + d.z * dd }; const ds = findDryStand(dim, c, 8); if (ds && !standOnLiquid(dim, ds) && Math.hypot(ds.x - cx, ds.z - cz) > WET_ZONE.R) { dest = ds; break outer; } }
-  if (!dest) { try { noteFail(bot, "liquid:zone_none", new Error(`why=no_dry_dest y=${Math.floor(pos.y)} tried=${WET_ZONE.DISTS.length * 5}`)); } catch {} return null; }
+  outer: for (const dd of WET_ZONE.DISTS) for (const d of dirs) { const c = { x: cx + d.x * dd, y: baseY, z: cz + d.z * dd }; const ds = findDryStand(dim, c, 8) || findDryStand(dim, { ...c, y: baseY + 4 }, 8); if (ds && !standOnLiquid(dim, ds) && Math.hypot(ds.x - cx, ds.z - cz) > WET_ZONE.R) { dest = ds; break outer; } }
+  if (!dest) { try { noteFail(bot, "liquid:zone_none", new Error(`why=no_dry_dest y=${Math.floor(pos.y)} base=${Math.floor(baseY)} tried=${WET_ZONE.DISTS.length * 8}`)); } catch {} return null; }
   r.wetZone = { x: cx, z: cz, r: WET_ZONE.R, until: now + WET_ZONE.HOLD_MS }; r.zoneMoves = (r.zoneMoves || 0) + 1; r.liquidEscLog = a.filter((e) => Math.hypot(e.x - cx, e.z - cz) > WET_ZONE.R);
   r.work = null; r.mTargetLoc = null; r.mTargetType = null; r.searchResetPending = true;
-  try { noteFail(bot, "liquid:zone_relocate", new Error(`${Math.round(cx)},${Math.round(cz)} -> ${Math.round(dest.x)},${Math.round(dest.z)} n=${near.length} moves=${r.zoneMoves}${spread ? " why=spread" : ""}`)); } catch {}
+  try { noteFail(bot, "liquid:zone_relocate", new Error(`${Math.round(cx)},${Math.round(cz)} -> ${Math.round(dest.x)},${Math.round(dest.z)} n=${near.length} moves=${r.zoneMoves} base=${Math.floor(baseY)}`)); } catch {}
   try { say(owner, bot, "この辺りは水辺で足場が悪いので、少し離れた乾いた所で探し直します", true); } catch {}
   return dest;
 }
@@ -10880,5 +10880,24 @@ function deliverNothingExit(bot, owner, r, m) {
   const hunt = !!(m && Array.isArray(m.steps) && m.steps.some((st) => st && st.type === "hunt_entity"));
   try { say(owner, bot, hunt ? "倒しましたが、落とした物を拾えていなくて、渡せる物がありません。この指示は終わりにします" : "渡せる物が手元にありません。この指示は終わりにします", true); } catch {}
   try { cancelMission(bot, owner, r, true); } catch {}
+  return true;
+}
+
+// v0.5.344 §2: 区域移動の行き先を探す高さ = 今いる所の水面 (水の中なら真上へたどった最初の水でないセル)。乾いていれば今の高さ。
+function zoneBaseY(dim, pos) {
+  const x = Math.floor(pos.x), z = Math.floor(pos.z), y = Math.floor(pos.y);
+  if (cellLiquidAt(dim, x, y, z) !== true) return y;
+  for (let k = 1; k <= 32; k++) { const w = cellLiquidAt(dim, x, y + k, z); if (w === true) continue; return w === false ? y + k : y; }
+  return y;
+}
+
+// v0.5.344 §3: 地下で採掘の leg (mineLeg) をしている時は、地上の区画探索より、その場の分岐掘り (ブランチマイニング) を優先する。
+//   343 iron10: 地下で鉱石が見つからないと区画探索の行き先 (地上 32〜96 先) が入り、帰り道で地上へ上がってから遠くの区画へ向かい no_path で止まっていた
+//   (2718: 上る 3400 + 静止 2000 tick、3141: 上る 3200 + 静止 2000、1029: 上る 3000)。プレイヤーは鉱石の高さに降りたら、そこで横に掘り進む。
+function undergroundPrefersBranch(bot, r) {
+  const c = { x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) };
+  if (!(typeof isUnderground === "function" && isUnderground(bot, c))) return false;
+  const key = `${r.mineLeg?.item || "?"}@${r.mineLeg?.depth ?? "?"}`;
+  if (r.branchPreferKey !== key) { r.branchPreferKey = key; try { noteFail(bot, "mission:underground_prefers_branch", new Error(`${key} y=${c.y}`)); } catch {} }
   return true;
 }
