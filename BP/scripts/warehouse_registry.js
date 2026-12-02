@@ -29,6 +29,7 @@ function normRegistry(reg) {
     boxes: Array.isArray(r.boxes) ? r.boxes : [],
     candidates: Array.isArray(r.candidates) ? r.candidates : [],
     itemRules: Array.isArray(r.itemRules) ? r.itemRules : [],
+    ...(Array.isArray(r.stockRules) && r.stockRules.length ? { stockRules: r.stockRules } : {}),
   };
 }
 
@@ -154,6 +155,32 @@ export function destForItem(reg, itemId) {
   } catch { return null; }
 }
 
+export function configureWarehouseStock(reg, key, change) {
+  const normal = normRegistry(reg);
+  const canonical = canonicalKeyOf(normal, key);
+  if (!canonical || ["excluded", "stale"].includes(resolveRole(normal, canonical))) return null;
+  const rules = normal.stockRules || [];
+  const old = rules.find((rule) => canonicalKeyOf(normal, rule.key) === canonical);
+  const keep = { ...old?.keep };
+  if (change.item) {
+    if (!/^minecraft:[a-z0-9_]+$/.test(change.item) || !Number.isInteger(change.amount) || change.amount < 0 || change.amount > 2304) return null;
+    if (change.amount) keep[change.item] = change.amount;
+    else delete keep[change.item];
+  }
+  const updated = { key: canonical, supply: change.supply ?? old?.supply ?? false, keep };
+  return { ...normal, stockRules: [...rules.filter((rule) => canonicalKeyOf(normal, rule.key) !== canonical), updated].slice(-48) };
+}
+
+export function warehouseStockOf(reg, key) {
+  const canonical = canonicalKeyOf(reg, key);
+  const rules = normRegistry(reg).stockRules || [];
+  return rules.find((rule) => canonicalKeyOf(reg, rule.key) === canonical) || null;
+}
+
+export function warehouseAvailable(total, rule, item) {
+  return Math.max(0, total - (rule?.keep?.[item] || 0));
+}
+
 // 永続化: JSON 往復。壊れた要素は落とし、形が違う版は空台帳として返す (fail-closed)。
 export function serializeWarehouseRegistry(reg) {
   try { return JSON.stringify(normRegistry(reg)); } catch { return JSON.stringify(createWarehouseRegistry()); }
@@ -174,6 +201,16 @@ export function deserializeWarehouseRegistry(json) {
     }
     for (const x of Array.isArray(parsed.itemRules) ? parsed.itemRules : []) {
       if (x && typeof x.item === "string" && x.item && typeof x.boxKey === "string" && x.boxKey) out.itemRules.push({ item: x.item, boxKey: x.boxKey });
+    }
+    for (const rule of Array.isArray(parsed.stockRules) ? parsed.stockRules.slice(-48) : []) {
+      if (!rule || typeof rule.key !== "string" || !rule.key.includes("|")) continue;
+      const result = configureWarehouseStock(out, rule.key, { supply: rule.supply === true });
+      if (!result) continue;
+      out.stockRules = result.stockRules;
+      for (const [item, amount] of Object.entries(rule.keep || {}).slice(0, 64)) {
+        const next = configureWarehouseStock(out, rule.key, { item, amount });
+        if (next) out.stockRules = next.stockRules;
+      }
     }
     return out;
   } catch { return createWarehouseRegistry(); }

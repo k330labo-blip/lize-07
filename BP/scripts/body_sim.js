@@ -46,8 +46,9 @@ const valid = (sim) => {
 };
 const cellKey = (p) => p ? [p.x, p.y, p.z].map(Math.floor).join(",") : "";
 
-function effects(sim) {
+function effects(sim, naturalBreath = false) {
   for (const [id, amplifier] of EFFECTS) {
+    if (naturalBreath && id === "water_breathing") continue;
     sim.addEffect(id, 20 * 60 * 10, { amplifier, showParticles: false });
   }
 }
@@ -134,7 +135,7 @@ export function createBodyManager(gt, mc, hooks) {
   }
 
   function ensureBody(bot, r, now) {
-    if (r.body && (!valid(r.body.sim) || r.body.sim.dimension.id !== bot.dimension.id)) {
+    if (r.body && (!valid(r.body.sim) || (r.structureRun?.phase !== "portal" && r.body.sim.dimension.id !== bot.dimension.id))) {
       release(r);
     }
     if (r.body) return r.body;
@@ -178,7 +179,9 @@ export function createBodyManager(gt, mc, hooks) {
 
   function navigate(bot, r, body, goal, opts, now) {
     const sim = body.sim, pos = sim.location;
-    if (!goal || (Math.hypot(pos.x - goal.x, pos.z - goal.z) <= 0.95 && Math.abs(pos.y - goal.y) <= 1.1)) {
+    const precise = !!r.structureRun?.walkRoute || r.structureRun?.phase === "portal";
+    if (!goal || (Math.hypot(pos.x - goal.x, pos.z - goal.z) <= (precise ? 0.48 : 0.95) &&
+        Math.abs(pos.y - goal.y) <= (precise ? 0.48 : 1.1))) {
       stop(body);
       return goal ? "arrived" : "idle";
     }
@@ -318,11 +321,18 @@ export function createBodyManager(gt, mc, hooks) {
     }
     const sim = body.sim;
     if (now - body.effectsAt >= BODY.EFFECT_REFRESH_TICKS) {
-      effects(sim);
+      effects(sim, !!r.structureBoat?.dive || !!r.structureBoat?.breatheUntil);
       body.effectsAt = now;
     }
 
     const pos = sim.location;
+    if (r.structureRun?.phase === "portal" && sim.dimension.id !== bot.dimension.id) {
+      stop(body);
+      bot.teleport(pos, { dimension: sim.dimension });
+      body.sync = { ...bot.location };
+      r.target = { ...bot.location };
+      return "arrived";
+    }
     if (distance(bot.location, pos) > 0.015) {
       bot.teleport(pos);
       const yaw = sim.getRotation().y;
@@ -331,6 +341,19 @@ export function createBodyManager(gt, mc, hooks) {
     body.sync = { ...bot.location };
     if (r.bodyBreak || body.custody) { try { const y = sim.getRotation().y; if (Number.isFinite(y)) { try { sim.setBodyRotation?.(y); } catch {} r.moveYaw = y; r.moveAt = Date.now(); r.holdFacing = { yaw: y, at: Date.now() }; } } catch {} } // v0.5.335: 身体の胴体を顔の向きへ揃え (手の道具は胴体に付く)、リゼはその向きへぴったり合わせる (r.holdFacing) // EQUIP-BONES-01: 道具を身体へ貸している間 (掘る・殴る) は、見えているリゼの向きを身体に揃える。身体の手の道具がリゼの右手に重なって見える (透明な身体の持ち物はエンジンが描くため消せない)
     if (r.bodyBreak) { const sv = superviseBreak(bot, r, { now, container: opts.container, typeIdAt: opts.typeIdAt }); if (sv && sv.status === "pending") { r.simMove = { status: "working" }; return "arrived"; } } // B1/v0.5.322: 壊している間は歩かせない。完了・時間切れ・置き去りは毎 tick ここでも判定し、止まり続けない
+    if (r.structureBoat) {
+      if (!r.structureBoat.dive) stop(body);
+      r.simMove = { status: "sailing" };
+      return "sailing";
+    }
+    const portal = r.structureRun?.phase === "portal" ? r.structureRun.portalState?.portal : null;
+    if (portal && cellKey(portal) === cellKey(r.target) && distance(pos, r.target) <= 1.25 &&
+        typeof sim.moveToLocation === "function") {
+      stop(body);
+      sim.moveToLocation(r.target, 1);
+      r.simMove = { status: "moving" };
+      return "moving";
+    }
     opts.doors(bot, r, pos, body.goalKey === cellKey(r.target) ? body.waypoint || r.target : r.target);
     const status = navigate(bot, r, body, r.target, opts, now);
     if (status !== "blocked") { r.simMove = { status }; if (status !== "airborne") body.blockedSince = null; }

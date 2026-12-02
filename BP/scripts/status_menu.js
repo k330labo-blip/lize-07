@@ -3,7 +3,8 @@
 // 表示文・ボタン・タスクの同一性キーを返す。状態は持たない (新規の状態管理なし)。
 //
 // スナップショット (main.js の workSnapshotOf が作る。全て既存の状態の写し):
-//   { advisor: { id, label } | null,
+//   { exploration: { key, text } | undefined,
+//     advisor: { id, label } | null,
 //     longtask: { key, initiative, targetName, amount, leg: { type, itemName, have, need } | null } | null,
 //     mission:  { key, initiative, status, stepType, targetName, have, need, suspendText } | null,
 //     sustain:  { kind: "branch" | "pit" } | null,
@@ -25,6 +26,8 @@ const LEG_VERB = { gather: "集めています", craft: "作っています", sm
 // 今の作業を短い日本語 1〜2 行で表す。作業が無ければ null。
 export function describeWork(snap) {
   if (!snap) return null;
+  if (snap.exploration) return snap.exploration;
+  if (snap.build) return snap.build;
   if (snap.advisor) {
     return { key: `advisor:${snap.advisor.id}`, text: `提案の行動を実行しています（${snap.advisor.label || "確認"}）` };
   }

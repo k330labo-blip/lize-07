@@ -1,4 +1,4 @@
-// リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
+import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
 // 脳: brain/all.js の意思決定表を10tickごとに評価し、移動と発話を別レイヤーで実行する
 // v0.4.x: 指示ミッション・長期自律タスク（分解＋技術ツリー＋ブランチマイニング）・飛行・建築・工場設計・装備・会話調停を統合
 // 永続化: エンティティDP（持ち主/モード/拠点/好感度/累計/注文/ミッション）とワールドDP（死亡地点/回収時の所持品）
@@ -11,7 +11,7 @@ import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFoo
 import { decide, decideGaze } from "./brain.js";
 import { ALL_LINES, CHAT_ALL, CHAT_LORE, LORE_DEEP_MIN_BOND, FOLLOWUPS, RULE_COUNT } from "./brain/all.js";
 import { OF_FOODS, OF_CONTAINERS } from "./brain/compat_orbital.js";
-import { createWithdrawExecutor, WITHDRAW_RANGE } from "./withdraw.js";
+import { countItem, createWithdrawExecutor, WITHDRAW_RANGE } from "./withdraw.js";
 import { plan as goapPlan, sourcingActions } from "./goap.js"; // Phase3 GOAP-lite (v0.4.12): 影評価のみ (記録専用、実行系は不変)
 import { createPlanRunner, createSystemScheduler } from "./goap_runner.js"; // Phase4 P4-A S2-2 (cyc2364): 配線のみ (request は S2-3 まで出さない・挙動変化なし)
 import { buildEvaluationFromCtx } from "./goap_state.js"; // Phase3 (v0.4.14): 影評価 state builder (CRAFT/PLACE 含む計画空間、三状態)
@@ -138,7 +138,7 @@ import { createOwnerReturnState, noteOwnerReturn, ownerReturnOffset } from "./ow
 import { deriveInspectNeeds } from "./goap_inspect.js"; // Phase6 UNKNOWN→INSPECT段1 (cycle1850): 影記録。読み手は 6-ML 層1 (cycle1940) で source スコープ限定・記録のみ接続済み // POLISH-ANIM-LOADPOSTURE-01 (cycle1832): 満載が続くと小さく前傾する (表示層のみ・実機確認待ち)
 import { createMoveTracker, moveTrackStep, drainMoveEvents } from "./move_state.js"; // ground-walk Stage 0-B (cycle1703): record-only wiring // POLISH-ANIM-PORTALSTEADY-01 (cycle1640): 次元移動直後の立て直し (表示層のみ・実機確認待ち) // POLISH-ANIM-STEPUP-01 (cycle1603): 1マス段差を上る瞬間の小さな前傾 (表示層のみ・実機確認待ち) // POLISH-ANIM-ICEBALANCE-01 (cycle1543): 氷上のバランス取り (表示層のみ・実機確認待ち)
 import { materialOfTypeId } from "./sfx.js"; // cycle1543: ICEBALANCE の足元カテゴリ供給 (分類の単一の正は sfx.js) // POLISH-ANIM-EDGEPEEK-01 (cycle1518): 段差手前の覗き込み視線 (表示層のみ・実機確認待ち) // POLISH-ANIM-HEED-01 (cycle1443): 主人の発言の辺で頭だけを向ける (表示層のみ・実機確認待ち) // 要望バッチB (v0.4.90): 螺旋階段の純粋幾何
-import { pickaxeItemForLevel } from "./bootstrap.js"; // cycle0942: toolNeed 消費点の等級→ツルハシ決定
+import { pickaxeItemForLevel, GROUPS } from "./bootstrap.js"; // cycle0942: toolNeed 消費点の等級→ツルハシ決定
 import { createResidueState, residueTick, emitResidueParticle } from "./env_residue.js"; // POLISH-FX-ENVRESIDUE-01 (cycle0942): 環境残留表現の状態機械 (パーティクルID未照合の間は記録のみ)
 import { createSfxState, sfxDigHit, sfxDigBreak, sfxStep, sfxPlace, sfxPickup, sfxSplash, sfxEat, sfxAttack, sfxLand, sfxHurt } from "./sfx.js"; // POLISH-SND-LAND-01/HURT-01 (cycle0942): 着地音・被弾音も配線 // POLISH-SND-SWIM-01 (cycle0731): 入水/出水音も配線 // POLISH-SND-PICKUP-01 (cycle0710): 回収音も配線 // 要望バッチF (v0.4.88): 素材別サウンド
 import { findSources, planFor, entitySourceIds } from "./sourcing.js";
@@ -155,7 +155,7 @@ import { allowedLogIds, countLogsForTarget } from "./tree_species_math.js";
 import { isAllowedByAllowOnly, isBuildAllowedByAllowOnly, serializeAllowOnly, restoreAllowOnly, clearAllowOnly, pruneDisallowedSideSteps } from "./allow_only.js"; // 0-C2 reader (cycle1455): allowOnly enforcement // 0-D3: 樹種指定時は対象選択・進捗をその樹種だけに限定する
 import { shouldReplayGaze, GAZE_REPLAY_INTERVAL_TICKS } from "./gaze_cadence_math.js"; // 0-E1 GAZE-CADENCE-01: 視線レイヤーを本体ループから分離する
 import { mergeCaps, capForTarget, serializeCaps, restoreCaps } from "./cap_guard_math.js"; // 0-C2 読み手 (cycle1337): セッション上限を mission へ届ける // cyc2020: caps の DP 永続化 (cb_caps)
-import { createWarehouseRegistry, serializeWarehouseRegistry, deserializeWarehouseRegistry, addCandidates, warehouseKeyOf, registerBox, removeCandidate, teachItemDest, markNeedsRecheck, confirmBox, canonicalKeyOf } from "./warehouse_registry.js"; // cyc2367 WH-RECHECK-01 // 倉庫 W1: 台帳の DP 永続化 (cb_warehouse)
+import { createWarehouseRegistry, serializeWarehouseRegistry, deserializeWarehouseRegistry, addCandidates, warehouseKeyOf, registerBox, removeCandidate, teachItemDest, markNeedsRecheck, confirmBox, canonicalKeyOf, configureWarehouseStock, resolveRole, warehouseAvailable, warehouseStockOf } from "./warehouse_registry.js"; // cyc2367 WH-RECHECK-01 // 倉庫 W1: 台帳の DP 永続化 (cb_warehouse)
 import { WAREHOUSE_CATEGORIES, categoryLabelOf } from "./warehouse_categories.js"; // 倉庫 W1 (cyc1908): 仕分け先カテゴリ語彙の単一の正。UI 登録で category を渡し、仕分け核の category 一致を実運用で発火させる
 import { planAutoWarehouse, dedupeLargeChests, autoCategoryOf } from "./warehouse_auto.js"; import { decideInitiative, shouldAssist, initiativeToggle, INIT_COOL_MS, ASSIST_RANGE } from "./initiative_math.js"; import { decideCare, CARE_COOL_MS, keepOnDeposit, REPLANT_SEED } from "./care_math.js"; import { planSortMoves } from "./warehouse_sort.js"; // 倉庫 W2 (cyc1939): 仕分け計画核を実機経路へ接続
 import { verifyMove } from "./warehouse_exec.js"; // 倉庫 W2 (cyc1939): 移動直前のスロット再確認
@@ -184,7 +184,7 @@ import { createMoveConverter, convertStep, selectActuator } from "./actuator.js"
 import { guardedTeleport } from "./teleport_gate.js";
 import { createFly, flySetGoal, flyClearGoal, flyTick } from "./fly.js";
 import { planLongTask, countOfGroup, legMissionTarget, legLabel, mineDepthFor } from "./longtask.js";
-import { executeCraftLeg, executeSmeltLeg, consumeFrom, addTo } from "./crafting.js";
+import { executeCraftLeg, executeSmeltLeg, consumeFrom, addTo, FUEL_FALLBACK } from "./crafting.js";
 import { openEquipUI } from "./equip_ui.js";
 import { createEquipCore, createEquipmentApi, durabilityPcts } from "./equip_api.js";
 import { createTrace, mapGoalEvent, mapPlanEvent, mapReplanEvent, mapInterruptAct, shouldRecordAct, formatTraceSummaryLines } from "./trace.js"; // Phase4 cb_trace (v0.4.56): 判断トレースの器 (記録専用)。v0.4.57: goal/plan 配線を追加。v0.4.60: replan 配線を追加。v0.4.62: 表示 U1 (selection 6 のみ)。v0.4.65: act 配線を追加
@@ -858,11 +858,11 @@ function buildContext(bot, owner) {
   if (wm) {
     if (r.lastChunkKey !== c.x.currentChunk) { r.lastChunkKey = c.x.currentChunk; try { wm.recordVisit(bot.location, dim.id); } catch {} }
     try { c.x.knownDanger = wm.dangerNear(bot.location, dim.id, 8).length > 0; c.x.familiarHere = wm.familiarityAt(bot.location, dim.id) || 0; } catch {}
-    try { const nc = wm.nearestContainer(bot.location, dim.id, { excludeFull: true }); if (nc) c.x.knownChestDist = dist(bot.location, nc); } catch {}
+try { if (!observationNearby(bot, r.storageObservation?.anchor, 4) || Date.now() - r.storageObservation.at >= 10000) { r.storageObservation = { at: Date.now(), anchor: observationAnchor(bot), chest: wm.nearestContainer(bot.location, dim.id, { excludeFull: true }) }; } if (r.storageObservation.chest) c.x.knownChestDist = dist(bot.location, r.storageObservation.chest); } catch {}
   }
   // 知覚ライト: 半径3・5高さのブロック走査（4秒に1回、結果はキャッシュ）
-  if (Date.now() - r.percAt > 4000 || !r.perc) {
-    r.percAt = Date.now(); r.percTargets = {};
+  if (Date.now() - r.percAt > 4000 || !r.perc || !observationNearby(bot, r.percAnchor, 2)) {
+    r.percAt = Date.now(); r.percAnchor = observationAnchor(bot); r.percTargets = {};
     const pcOpps = [];
     const pc = { tree: -1, ore: -1, crop: -1, cropYoung: -1, stone: -1, oreValuable: false, nearCraft: false, nearFurnace: false, nearHeat: false, nearMachine: false, nearBed: false, darkness: false, shrieker: false, failedCells: 0, totalCells: 245 };
     const selD = { tree: -1, ore: -1, stone: -1, crop: -1 }; // forbids G6-c (cycle0628): 候補選出専用の距離 (統計 pc.* と分ける。禁止候補が距離だけ更新して非禁止候補を塞ぐ事故を防ぐ)
@@ -952,7 +952,7 @@ function buildContext(bot, owner) {
   } catch {}
   // 拠点チェスト状態
   if (home && home.dim === dim.id) {
-    try { const hb = dim.getBlock(home); if (!hb || !isContainerBlock(hb.typeId)) c.home.chestMissing = true; else { const hc = hb.getComponent("minecraft:inventory")?.container; if (hc) { c.home.chestFull = hc.emptySlotsCount === 0; try { const wm2 = wmemOf(bot); if (wm2?.recordContainer) wm2.recordContainer(home, dim.id, { full: c.home.chestFull, kind: hb.typeId, source: "home_measured", confidence: 1, contents: (() => { const cc = Object.create(null); try { for (let i = 0; i < hc.size; i++) { const it = hc.getItem(i); if (it) cc[it.typeId] = (cc[it.typeId] || 0) + it.amount; } } catch {} return cc; })() }); } catch {} } } } catch { c.home.chestMissing = true; }
+try { const block = dim.getBlock(home); if (!block || !isContainerBlock(block.typeId)) { c.home.chestMissing = true; r.homeContentsObservation = null; } else { const inventory = block.getComponent("minecraft:inventory")?.container; if (inventory) { c.home.chestFull = inventory.emptySlotsCount === 0; const key = `${home.dim}:${home.x},${home.y},${home.z}:${block.typeId}:${inventory.emptySlotsCount}`; if (wm?.recordContainer && (r.homeContentsObservation?.key !== key || Date.now() - r.homeContentsObservation.at >= 10000)) { const contents = Object.create(null); for (let i = 0; i < inventory.size; i++) { const item = inventory.getItem(i); if (item) contents[item.typeId] = (contents[item.typeId] || 0) + item.amount; } wm.recordContainer(home, dim.id, { full: c.home.chestFull, kind: block.typeId, source: "home_measured", confidence: 1, contents }); r.homeContentsObservation = { key, at: Date.now() }; } } } } catch {}
   }
   // --- v0.3.0: QA・知識・ミッション・視線向けの文脈拡張 ---
   c.x.timeOfDay = tod;
@@ -1424,18 +1424,18 @@ function tickWork(bot, owner, r, ctx) {
     if (!r.toolWarnAt || Date.now() - r.toolWarnAt > 60000) { r.toolWarnAt = Date.now(); try { say(owner, bot, `${nameOfItem(w.typeId)}を掘るには、もっと良いツルハシが必要です`, true); } catch {} }
     r.work = null; return false;
   }
-  const blockPt = { x: w.loc.x + 0.5, y: w.loc.y, z: w.loc.z + 0.5 };
-  // crown統合 (v0.4.87): startWork が検証した立ち位置 (crown 判定済み) があれば優先する。
-  // 記録が古くなって塞がれていた場合は従来の再計算へ落とす (体・頭セルの再検証のみ)。
-  let verifiedStand = null;
-  if (w.stand && Number.isFinite(w.stand.x) && Number.isFinite(w.stand.y) && Number.isFinite(w.stand.z)) {
-    try {
-      const dim2 = bot.dimension;
-      const cellFree = (x, y, z) => { const b = dim2.getBlock({ x, y, z }); return !!b && !solidOfTypeId(b.typeId) && !b.isLiquid; };
-      if (cellFree(w.stand.x, w.stand.y, w.stand.z) && cellFree(w.stand.x, w.stand.y + 1, w.stand.z)) verifiedStand = { x: w.stand.x + 0.5, y: w.stand.y, z: w.stand.z + 0.5 };
-    } catch {}
-  }
-  r.target = verifiedStand || workStandPoint(bot, w.loc) || blockPt; // v0.4.65: 移動目標は横の空きマス（無ければ従来どおりブロック位置）
+  r.target = { ...bot.location };
+
+
+
+
+
+
+
+
+
+
+
   // v0.4.65: 届く距離はプレイヤーと同じく「目の高さ→ブロック中心」で測る（足元基準だと幹の上や樹冠の下で届かない）
   const eye = { x: bot.location.x, y: bot.location.y + 1.6, z: bot.location.z };
   // 要望バッチA (v0.4.88): 掘削ゲート。距離だけでなく「目から最初にぶつかる固体か」「開いた空間に面しているか」を掘削の瞬間に検査する。w.left は dig のときだけ進める
@@ -1443,7 +1443,7 @@ function tickWork(bot, owner, r, ctx) {
   try { if ((w.gateVia || "work") === "work" && lavaNear(bot.dimension, w.loc)) { r.lastLavaGuard = { ...w.loc, at: Date.now(), via: "work" }; r.lastDigHold = { why: "lava_adjacent", loc: { ...w.loc }, at: Date.now() }; try { if (!r.workBan) r.workBan = createWorkBanState(); const bt = w.main || w; recordWorkBan(r.workBan, bt.loc || bt, bt.typeId, Date.now(), 120000); pruneWorkBans(r.workBan, Date.now()); } catch {} noteFail(bot, "work:lava_adjacent", new Error(`${w.loc.x},${w.loc.y},${w.loc.z}`)); r.work = null; r.workHoldLeg = null; return false; } } catch {}
   let gate = null;
   try { gate = evaluateDig(digBlockAt(bot), eye, w.loc, { reach: WORK_REACH, feetCell: { x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) }, via: w.gateVia || "work" }); } catch { gate = { action: "hold", why: "gate_error" }; } // 要望バッチA GAP-1 (cycle0821): ゲート例外時は fail-closed (距離のみで掘らない)
-  if (!gate) { r.lastDigHold = { why: "gate_error", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "gate_error")) { r.work = null; r.workHoldLeg = null; return false; } return true; }
+  if (gate?.action !== "dig" && w.gateVia !== "tunnel") { const stand = miningStand(bot, r, w); if (stand && dist(bot.location, stand) > 0.35) { r.target = stand; if (!noteWorkHold(bot, r, w, "approach")) { r.work = null; r.workHoldLeg = null; return false; } return true; } } if (!gate) { r.lastDigHold = { why: "gate_error", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "gate_error")) { r.work = null; r.workHoldLeg = null; return false; } return true; }
   else if (gate.action === "hold") {
     // cycle0922 キュー0残件: 1マス縦穴では横の立ち位置が無く、via=work の self_support が永久 hold になり
     // 出口のない停止になる (石層停止の残形、a01 実測で work/tunnel 不整合として確定)。
@@ -1510,7 +1510,7 @@ function tickWork(bot, owner, r, ctx) {
     if (takeFromInv(bot, seedId, 1)) { try { b.setType(w.typeId); try { sfxPlace(bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId); } catch {} } catch {} } // POLISH-SND-PLACE-01 残件 (cycle2036): 植え直しへの設置音配線 (表示層のみ)
   }
   r.lastBreak = { act: "BREAK", ok: true, reason: null, item: w.typeId, gained: gain && viaBody !== "done" ? gain[1] : 0, via: viaBody, at: Date.now() }; commitLastAction(r, r.lastBreak);
-  try { if (String(w.typeId || "").includes("_ore")) { const rawNb = veinNeighbors(w.loc, w.typeId, (p) => { try { const bb = bot.dimension.getBlock(p); return bb ? bb.typeId : null; } catch { return null; } }); /* 0-P S4: 掘削で露出した面6近傍だけを観測として確定する (未露出の先行列挙は X-ray)。視点 dugEye は視認系 eye (bot+1.6) とは別物で掘削セル中心に置く (掘削による露出そのものが根拠 method:"dug")。provider は掘削セルを air として返す (eye と一組の前提) */ const dugEye = { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }; const obsProv = (x, y, z) => { if (x === w.loc.x && y === w.loc.y && z === w.loc.z) return "minecraft:air"; try { const bb = bot.dimension.getBlock({ x, y, z }); return bb ? bb.typeId : null; } catch { return null; } }; const nb = rawNb.filter((c) => { try { return canObserve(obsProv, dugEye, c.loc, { maxDist: 32 }); } catch { return false; } }) /* FOV第2単位 (cyc2492) dug 例外の明記: method:"dug" は掘削で露出した面6近傍の確認であり、掘削セル中心の dugEye が根拠で視認ではないため yaw は供給しない (A13 完了条件4の例外形。テストで固定) */.map((c) => ({ ...c, method: "dug", at: Date.now() })); const prev = filterBanned(Array.isArray(r.veinCands) ? r.veinCands.filter((c) => c && !(c.loc.x === w.loc.x && c.loc.y === w.loc.y && c.loc.z === w.loc.z)) : [], r.mBanKey, r.mBanUntil, Date.now()).filter((c) => !isBanned(c.loc, c.typeId ?? null, r.mBanKey, r.mBanUntil, Date.now())); /* 0-D1 (cycle1514): 登録段でも ban 中セルを持ち込まない */ const nbF = filterBanned(nb, r.mBanKey, r.mBanUntil, Date.now()); for (let i = nb.length - 1; i >= 0; i--) if (!nbF.includes(nb[i])) nb.splice(i, 1); const seen = new Set(prev.map((c) => `${c.loc.x},${c.loc.y},${c.loc.z}`)); for (const c of nb) { const k = `${c.loc.x},${c.loc.y},${c.loc.z}`; if (!seen.has(k)) { seen.add(k); prev.push(c); } } try { for (const c of nb) if (c && c.loc && c.typeId) noteSurveyObservation(bot.dimension.id, c.loc, c.typeId); } catch {} r.veinCands = capVeinCands(prev, bot.location); } } catch {} // 0-D1+0-P S4: 掘削で露出した面6近傍だけを次候補として保持し上限は距離順
+  rememberExposedVein(bot, r, w);
   try { if (isTrunkType(w.typeId)) { const mt = r.mission?.steps?.[r.mission?.currentStep]?.target ?? null;
     const mtTail = String(mt || "").split(":").pop();
     let al = null;
@@ -1572,7 +1572,7 @@ function stepBridgeEscape(bot, r, ctx) {
     return fail("SET_FAILED", err);
   }
 }
-function placeTorch(bot, r, ctx) {
+function placeTorch(bot, r, ctx, spot) {
   // cycle2117 torchfix: silent return を廃止し全不成立を理由つきで記録する (同一理由は5秒間引きで連発を防ぐ)
   const fail = (reason, err) => {
     try { if (reason === "API_ERROR") { if (!r.torchGuard) r.torchGuard = createTorchGuardState(); noteTorchFailure(r.torchGuard, reason, Date.now()); } } catch {} // TORCH-RETRY (cyc2500): 数えるのは API_ERROR/SET_FAILED のみ
@@ -1581,17 +1581,17 @@ function placeTorch(bot, r, ctx) {
   };
   if (!((ctx.x?.lightLevel ?? 15) <= 7)) return fail("NOT_DARK");
   if (!((ctx.x?.torchCount || 0) > 0)) return fail("NO_MATERIAL");
-  let feet = null, below = null;
+  const mark = spot || { x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) }; let feet = null, below = null;
   try {
-    feet = bot.dimension.getBlock({ x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) });
-    below = bot.dimension.getBlock({ x: Math.floor(bot.location.x), y: Math.floor(bot.location.y) - 1, z: Math.floor(bot.location.z) });
+    feet = bot.dimension.getBlock(mark);
+    below = bot.dimension.getBlock({ ...mark, y: mark.y - 1 });
   } catch (e) { return fail("API_ERROR", e); }
   if (!(feet && feet.typeId === "minecraft:air" && below && below.typeId !== "minecraft:air" && !below.isLiquid)) return fail("NO_SUPPORT");
   if (!takeFromInv(bot, "minecraft:torch", 1)) return fail("NO_MATERIAL");
   try {
     feet.setType("minecraft:torch");
-    let placed = false; try { const rb = bot.dimension.getBlock({ x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) }); placed = !!rb && rb.typeId === "minecraft:torch"; } catch {}
-    if (placed) { try { if (r.torchGuard) noteTorchSuccess(r.torchGuard); } catch {} try { r.torchDone = { cell: `${Math.floor(bot.location.x)},${Math.floor(bot.location.y)},${Math.floor(bot.location.z)}`, dim: bot.dimension.id, at: Date.now() }; } catch {} try { r.lastPlace = { act: "PLACE", mode: "torch", ok: true, reason: null, item: "minecraft:torch", at: Date.now() }; commitLastAction(r, r.lastPlace); } catch {} try { sfxPlace(bot.dimension, { x: Math.floor(bot.location.x) + 0.5, y: Math.floor(bot.location.y) + 0.5, z: Math.floor(bot.location.z) + 0.5 }, "minecraft:torch"); } catch {} return true; } // 作り込み POLISH-SND-PLACE-01 (v0.4.90): 設置音の実配線 (表示層のみ)
+    let placed = false; try { const rb = bot.dimension.getBlock(mark); placed = !!rb && rb.typeId === "minecraft:torch"; } catch {}
+    if (placed) { try { if (r.torchGuard) noteTorchSuccess(r.torchGuard); } catch {} try { r.torchDone = { cell: `${mark.x},${mark.y},${mark.z}`, dim: bot.dimension.id, at: Date.now() }; } catch {} try { r.lastPlace = { act: "PLACE", mode: "torch", ok: true, reason: null, item: "minecraft:torch", at: Date.now() }; commitLastAction(r, r.lastPlace); } catch {} try { sfxPlace(bot.dimension, { x: Math.floor(bot.location.x) + 0.5, y: Math.floor(bot.location.y) + 0.5, z: Math.floor(bot.location.z) + 0.5 }, "minecraft:torch"); } catch {} return true; } // 作り込み POLISH-SND-PLACE-01 (v0.4.90): 設置音の実配線 (表示層のみ)
     throw new Error("torch verify failed");
   } catch (err) {
     // Phase2 PLACE統一 (v0.4.9): station と同型に、消費後の設置失敗で松明を消失させない (ロールバック)
@@ -2222,7 +2222,7 @@ system.runInterval(() => {
   // 移動（2tickごと）: 既定はホバー飛行（fly）。fly が ground を返した時だけ nav/direct。
   for (const [id, r] of bots) {
     let bot = null; try { bot = world.getEntity(id); } catch {}
-    if (!bot) { try { if (r.wmem && r.wmem.dirty) r.wmem.save(); } catch {} try { bodies.release(r); } catch {} bots.delete(id); continue; } // v0.4.56 (外部レビュー指摘5): 消去前に未保存の世界記憶を書く
+    if (!bot) { if (r.structureBoat) stopExplorationBoat(r.structureBoat); try { if (r.wmem && r.wmem.dirty) r.wmem.save(); } catch {} try { bodies.release(r); } catch {} bots.delete(id); continue; } // v0.4.56 (外部レビュー指摘5): 消去前に未保存の世界記憶を書く
     // 作り込み POLISH-SND-SWIM-01 (cycle0731): 入水/出水の遷移でのみ水音を鳴らす (sfxSplash 実配線、表示層のみ・実機確認待ち)
     try { const inW = !!bot.isInWater; if (r._wasInWater !== undefined && inW !== r._wasInWater) { try { sfxSplash(bot.dimension, bot.location); } catch {} } r._wasInWater = inW; } catch {} try { if (typeof tickAnimState === "function") tickAnimState(bot, r); } catch {} // ANIM-01: 見た目の動き (歩き・腕振り) の状態を書く
     // 作り込み POLISH-SND-STEP-01 (v0.4.89): 移動中の足音を足元素材で鳴らす (sfxStep 実配線、350ms間引き、表示層のみ)
@@ -2243,7 +2243,7 @@ system.runInterval(() => {
           now: system.currentTick,
           probe: probeFor(bot.dimension),
           doors: updateSimDoors,
-          container: invOf(bot), solid: simSolidFor(bot.dimension), pitDig: simPitDig, typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, holdGiveUp: !excavation && !r.work && !r.mission && !r.longtask && !r.mineLeg && !r.advisorRun && !r.returnLatch, // v0.5.326 §2: 見切りの保持は主人への追従の間だけ / A1 (v0.5.320): 穴からの階段掘り / v0.5.322: 破壊の監督用
+          container: invOf(bot), solid: simSolidFor(bot.dimension), pitDig: r.structureRun ? undefined : simPitDig, typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, holdGiveUp: !excavation && !r.work && !r.mission && !r.longtask && !r.mineLeg && !r.advisorRun && !r.structureRun && !r.returnLatch, // v0.5.326 §2: 見切りの保持は主人への追従の間だけ / A1 (v0.5.320): 穴からの階段掘り / v0.5.322: 破壊の監督用
         });
       } catch (err) {
         if (r.simMove?.reason !== "api_error") noteFail(bot, "simmove:api_error", err);
@@ -2253,12 +2253,12 @@ system.runInterval(() => {
       }
       r.flyMode = "ground";
       r.navMode = "sim";
-      if (typeof noteSimHealth === "function") noteSimHealth(bot, r, status); r.navPartial = status === "blocked"; if (status === "blocked" && r.simMove?.reason === "unreachable") { try { if (excavation) { r.excBodyOffUntil = system.currentTick + 600; noteFail(bot, "excavation:legacy_fallback", new Error(`${excavation} unreachable`)); } else simGiveUpSay(bot, r); } catch {} } // A3 (v0.5.320): 見切りは理由を述べる
+      if (typeof noteSimHealth === "function") noteSimHealth(bot, r, status); r.navPartial = status === "blocked"; if (status === "blocked" && r.simMove?.reason === "unreachable") { try { if (excavation) { r.excBodyOffUntil = system.currentTick + 600; noteFail(bot, "excavation:legacy_fallback", new Error(`${excavation} unreachable`)); } else if (!r.structureRun) simGiveUpSay(bot, r); } catch {} } // A3 (v0.5.320): 見切りは理由を述べる
       r.stuckSec = r.navPartial ? (r.stuckSec || 0) + 0.1 : 0;
       r.lastPos = { ...bot.location };
       if (status === "arrived" && previous !== "arrived") recordMoveExp(r, { ok: true }, "sim");
       if (status === "blocked" && previous !== "blocked") recordMoveExp(r, { ok: false, reason: r.simMove?.reason || "NO_PATH" }, "sim");
-      observeDialogMovement(bot, r, status); noteMove(bot, r, status === "arrived" || status === "idle" ? "idle" : "sim");
+      if (r.structureBoat) tickStructureBoat(bot, r); observeDialogMovement(bot, r, status); noteMove(bot, r, status === "arrived" || status === "idle" ? "idle" : "sim");
       continue;
     }
 
@@ -2895,11 +2895,11 @@ function scanObsEye(bot){ const l=bot?.location; return l?{x:l.x,y:l.y+1.6,z:l.z
 function entityVisible(bot, e, opts = {}) { try { if (!bot || !e || !e.location) return false; const eye = scanObsEye(bot); if (!eye) return false; const pt = { x: e.location.x, y: e.location.y + 1.0, z: e.location.z }; const o2 = { ...opts }; const noFov = !!o2.noFov; delete o2.noFov; if (!noFov && !Number.isFinite(o2.yawDeg)) { try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) o2.yawDeg = ry; } catch {} } return canObserveEntity(scanObsProvider(bot), eye, pt, o2); } catch { return false; } } // 横断基盤 FOV 第1単位 (cyc2491): 現在の顔の向きを yawDeg として供給し正面視野を必須化する (向きが取れない場合は従来どおり LOS のみ)
 function gateFirstObserved(bot, raw){ try{ const eye=scanObsEye(bot); if(!eye||!Array.isArray(raw)) return null; let _yaw; try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) _yaw = ry; } catch {} const passed=gateScanResults(scanObsProvider(bot), eye, raw, {maxDist:SCAN_OBS_MAX_DIST, method:"seen", at:Date.now(), yawDeg:_yaw}); /* FOV第2単位 (cyc2492): scan/wide ゲートへ yaw 供給 */ return passed.length?passed[0].cell:null; }catch{ return null; } }
 // (旧 SCAN_SPECIES_PER_TICK は v0.4.64 で廃止: 樹種別分割走査が pending 固着の原因だったため一括走査へ)
-function scanCachePeek(r, typeId) {
+function scanCachePeek(r, typeId, bot) {
   const ent = r.mScanMap && r.mScanMap[typeId];
   if (!ent) return { state: "stale" };
   if (Date.now() - ent.at >= ent.ttl) return { state: "stale" };
-  if (ent.loc) return { state: "hit", loc: ent.loc };
+if (bot && !observationNearby(bot, ent.anchor, SCAN_ANCHOR_R)) return { state: "stale" }; if (ent.loc) { if (bot) { try { if (bot.dimension.getBlock(ent.loc)?.typeId !== typeId || scanBanned(r, ent.loc, typeId, Date.now()) || (isCropBlock(typeId) && !cropMatureAt(bot.dimension, ent.loc, typeId))) return { state: "stale" }; } catch { return { state: "stale" }; } } return { state: "hit", loc: ent.loc }; }
   // Phase2 INSPECT Step2: 失敗過半の走査は absent と偽らない (unknown)。旧形式エントリ (failedCells無し) で loc無しも unknown
   // 0-P S2: absence is never confirmed by scan failure; always unknown
   return { state: "unknown" };
@@ -2947,18 +2947,18 @@ function recheckKnownScan(bot, r, typeId, ttlJitter = 0) {
     raw.push({ x: b.location.x, y: b.location.y, z: b.location.z, _dd: Math.hypot(b.location.x - bot.location.x, b.location.y - bot.location.y, b.location.z - bot.location.z) });
   }
   let gated = gateFirstObserved(bot, raw.sort((a, b) => a._dd - b._dd)); try { const vw = visibleWindowHit(bot, r, typeId); const bl0 = bot.location; if (vw && (!gated || Math.hypot(vw.x - bl0.x, vw.y - bl0.y, vw.z - bl0.z) + 0.01 < Math.hypot(gated.x - bl0.x, gated.y - bl0.y, gated.z - bl0.z))) gated = vw; } catch {} // S304-015 (v0.5.309): 既知候補 (遠い木) が通っても、近傍に見えている同種があれば近い方を採る (従来は既知候補が優先で、途中で生えた/植えた近くの木を選ばなかった) // S304-007/001 (v0.5.305): 既知候補に無ければ、近傍窓のうち見えている (露出+視線+視野) セルだけを探す
-  r.mScanMap[typeId] = { at: now, ttl: SCAN_TTL_MS + ttlJitter, loc: gated, checkedCells, totalCells: checkedCells, obs: gated ? { state: "observed", method: "seen", at: now } : null, obsState: gated ? "observed" : "unknown" };
+  r.mScanMap[typeId] = { at: now, ttl: resourceScanTtl(typeId, SCAN_TTL_MS) + ttlJitter, anchor: observationAnchor(bot), loc: gated, checkedCells, totalCells: checkedCells, obs: gated ? { state: "observed", method: "seen", at: now } : null, obsState: gated ? "observed" : "unknown" };
   try { r.lastBlockScan = { typeId, checkedCells, totalCells: checkedCells, at: now }; } catch {}
   return gated;
 }
-function scanBlockNear(bot, r, typeId, ttlJitter = 0) {
+function observationAnchor(bot) { return { dim: bot.dimension.id, pos: { ...bot.location } }; }  function observationNearby(bot, anchor, radius) { return anchor?.dim === bot.dimension.id && dist(bot.location, anchor.pos) < radius; }  function resourceScanTtl(typeId, base) { return /_(log|wood|stem|hyphae)$/.test(typeId) ? base * 3 : base; }  function scanBlockNear(bot, r, typeId, ttlJitter = 0) {
   const pt = r.percTargets || {};
   const now0 = Date.now();
   for (const k of ["tree", "ore", "crop"]) if (pt[k] && pt[k].typeId === typeId && !scanBanned(r, pt[k], typeId, now0)) { const g=gateFirstObserved(bot,[{x:pt[k].x,y:pt[k].y,z:pt[k].z}]); if(g) return g; }
   const now = Date.now();
   if (!r.mScanMap) r.mScanMap = {};
   const ent = r.mScanMap[typeId];
-  if (ent && now - ent.at < ent.ttl) { if (!ent.loc || !scanBanned(r, ent.loc, typeId, now)) return ent.loc; delete r.mScanMap[typeId]; }
+if (ent && now - ent.at < ent.ttl && observationNearby(bot, ent.anchor, SCAN_ANCHOR_R)) { if (!ent.loc) return null; try { if (!scanBanned(r, ent.loc, typeId, now) && bot.dimension.getBlock(ent.loc)?.typeId === typeId && (!isCropBlock(typeId) || cropMatureAt(bot.dimension, ent.loc, typeId))) return ent.loc; } catch {} delete r.mScanMap[typeId]; }
   return recheckKnownScan(bot, r, typeId, ttlJitter);
 }
 // v0.4.64: 複数IDを1回の走査でまとめて確定させる。原木の樹種別分割走査 (1回2種まで) は
@@ -2966,7 +2966,7 @@ function scanBlockNear(bot, r, typeId, ttlJitter = 0) {
 // 1走査で全ID分のキャッシュを同時に書くため、状態は必ず揃う。負荷は1種ぶんと同じ。
 function scanBlocksNear(bot, r, typeIds) {
   const best = {}; try { visibleWindowScan(bot, r, typeIds); } catch {} // S304-001 (v0.5.305): 複数ID (原木の全樹種) は窓走査を1回にまとめる
-  for (const id of typeIds) best[id] = recheckKnownScan(bot, r, id, 0);
+for (const id of typeIds) { const cached = scanCachePeek(r, id, bot); best[id] = cached.state === "stale" ? recheckKnownScan(bot, r, id, 0) : cached.loc ?? null; }
   return best;
 }
 // Phase2 INSPECT 実体 (v0.4.8): scanBlockNear の三状態ラッパ。結果は {state, source, confidence, loc} で返し r.lastInspect へ記録のみ
@@ -2976,7 +2976,7 @@ function inspectBlockNear(bot, r, typeId) {
     const pt = r.percTargets || {};
     for (const k of ["tree", "ore", "crop"]) if (pt[k] && pt[k].typeId === typeId && bot?.dimension) { out = { state: "present", source: "perc", confidence: 0.9, loc: { x: pt[k].x, y: pt[k].y, z: pt[k].z } }; break; }
     if (!out) {
-      const peek = scanCachePeek(r, typeId);
+      const peek = scanCachePeek(r, typeId, bot);
       if (peek.state === "hit") out = { state: "present", source: "cache", confidence: 1, loc: peek.loc };
       else if (peek.state === "absent") out = { state: "unknown", source: "cache", confidence: 0, loc: null }; // 0-P S2 absent abolished
       else if (peek.state === "unknown") out = { state: "unknown", source: "cache", confidence: 0, loc: null };
@@ -3035,7 +3035,7 @@ function runWithdraw(bot, r, args) {
   const getBlockSafe = () => { try { return bot.dimension.getBlock({ x: Math.floor(targetPos.x), y: Math.floor(targetPos.y), z: Math.floor(targetPos.z) }) || null; } catch { return null; } };
   const getSrcCont = () => { const b = getBlockSafe(); if (!b) return null; try { return b.getComponent("minecraft:inventory")?.container || null; } catch { return null; } };
   const slotsOf = (cont) => { const out = []; if (!cont) return out; for (let i = 0; i < cont.size; i++) { let st = null; try { st = cont.getItem(i); } catch {} out.push(st ? { typeId: st.typeId, amount: st.amount, maxAmount: st.maxAmount || 64 } : null); } return out; };
-  const ex = createWithdrawExecutor({
+  const key = targetPos && warehouseKeyOf(targetDim, targetPos.x, targetPos.y, targetPos.z); const role = key && resolveRole(r.warehouse, key); if (role === "excluded" || role === "stale") return { ok: false, reason: "PROTECTED_STOCK" }; const stock = key && warehouseStockOf(r.warehouse, key); if (stock?.keep?.[args?.item]) { const available = warehouseAvailable(countItem(slotsOf(getSrcCont()), args.item), stock, args.item); if (available === 0) return { ok: false, reason: "PROTECTED_STOCK" }; args = { ...args, count: Math.min(args.count ?? 1, available) }; } const ex = createWithdrawExecutor({
     readSnapshot: () => {
       const b = (targetDim === bot.dimension.id) ? getBlockSafe() : null;
       let contKnown = false, contPresent = false;
@@ -3051,9 +3051,9 @@ function runWithdraw(bot, r, args) {
         let srcStack = null; try { srcStack = sc.getItem(t.srcSlot); } catch {}
         if (!srcStack || t.moved <= 0) continue;
         let give = null; try { give = srcStack.clone(); give.amount = t.moved; } catch { return false; }
-        let rest = null; try { rest = bc.addItem(give); } catch { return false; }
-        const actually = t.moved - (rest ? rest.amount : 0);
-        if (actually > 0) { try { const remain = srcStack.amount - actually; if (remain > 0) { const ns = srcStack.clone(); ns.amount = remain; sc.setItem(t.srcSlot, ns); } else sc.setItem(t.srcSlot, undefined); } catch { return false; } }
+        const allowed = warehouseAvailable(countItem(slotsOf(sc), srcStack.typeId), stock, srcStack.typeId);
+        if (allowed < t.moved || srcStack.amount < t.moved) return false;
+const remain = srcStack.amount - t.moved; try { const next = remain ? srcStack.clone() : undefined; if (next) next.amount = remain; sc.setItem(t.srcSlot, next); } catch { return false; } let rest; try { rest = bc.addItem(give); } catch { try { sc.setItem(t.srcSlot, srcStack); } catch {} return false; } if (rest?.amount) { try { const restore = srcStack.clone(); restore.amount = remain + rest.amount; sc.setItem(t.srcSlot, restore); } catch { try { bot.dimension.spawnItem(rest, bot.location); } catch {} return false; } }
       }
       return true;
     },
@@ -3487,10 +3487,10 @@ function findMissionTarget(bot, r, scan, step, scanUnknown = false) {
     try { if (Array.isArray(r.treeCands) && r.treeCands.length) { const liveT = []; for (const c of r.treeCands) { let t = null; try { t = bot.dimension.getBlock(c.loc)?.typeId || null; } catch {} if (t && t === c.typeId && ids.includes(t)) liveT.push({ loc: c.loc, typeId: t }); else if (!t) liveT.push(c); } const liveTB = filterBanned(liveT, r.mBanKey, r.mBanUntil, Date.now()); const liveReadable = liveTB.filter((c) => { try { return !!bot.dimension.getBlock(c.loc)?.typeId; } catch { return true; } }); r.treeCands = liveReadable; const treeSel = r.workBan ? filterWorkBanned(liveReadable, r.workBan, Date.now()) : liveReadable; const tp = veinPickNearest(treeSel, bot.location); if (tp) { try { const nb = (typeof nearerVisibleLog === "function") ? nearerVisibleLog(bot, r, ids, tp) : null; if (nb) return nb; } catch {} return { found: true, kind: "block", loc: tp.loc, typeId: tp.typeId, detail: { state: "present", via: "tree" } }; } } } catch {} /* S304-015 (v0.5.312): 既知の木 (treeCands) が先に返り、走査で見えている近い木 (途中で植えた木) を比べていなかった */ // 0-D3 R1 + LOG-SCAN-BAN-SHADOW-01 (cyc2456): 鉱脈型ガードつき workBan で選定
     // v0.4.64: 全樹種を1回の走査で確定させる (scanBlocksNear)。どれか1種でも stale なら一括走査し、
     // 全種の状態が必ず揃うため pending は発生しない。unknown (走査失敗過半) の扱いは従来どおり。
-    if (ids.some((id) => scanCachePeek(r, id).state === "stale")) scanBlocksNear(bot, r, ids);
+    if (ids.some((id) => scanCachePeek(r, id, bot).state === "stale")) scanBlocksNear(bot, r, ids);
     let best = null, sawUnknown = false;
     for (const id of ids) {
-      const peek = scanCachePeek(r, id);
+      const peek = scanCachePeek(r, id, bot);
       if (peek.state === "hit" && peek.loc) { if (!scanBanned(r, peek.loc, id, Date.now())) { const d = dist(bot.location, peek.loc); if (!best || d < best.d) best = { loc: peek.loc, typeId: id, d }; } } // LOG-SCAN-BAN-SHADOW-01 (cyc2456): null化でなく再選出
       else if (peek.state === "unknown") sawUnknown = true;
     }
@@ -3505,7 +3505,7 @@ function findMissionTarget(bot, r, scan, step, scanUnknown = false) {
   const sources = entry ? entry.sources : [];
   let anyUnknown = false;
   // Step 3b R3 (v0.4.13): unknown は記録だけでなく遮断する (後続 source/直接ID/ドロップへ素通りさせない)
-  const noteScanState = (id) => { try { if (scanCachePeek(r, id).state === "unknown") { anyUnknown = true; return true; } } catch {} return false; };
+  const noteScanState = (id) => { try { if (scanCachePeek(r, id, bot).state === "unknown") { anyUnknown = true; return true; } } catch {} return false; };
   // 0-C R-C4-4 S3 (cyc2381): 充填 (fill) 品目の目標探索。媒体を kind:"fill_medium" で返し work/entity へ接続しない。必ず return し後段の target 自身のブロック走査へ落とさない。
   try {
     const fillDef = fillDefOf(target);
@@ -3536,11 +3536,11 @@ function findMissionTarget(bot, r, scan, step, scanUnknown = false) {
     }
   } catch {}
   // 0-D1 (cycle1400): 継続中の鉱脈があれば survey/遠方より優先する (実在を再確認し、消えた候補は捨てる)
-  try { if (Array.isArray(r.veinCands) && r.veinCands.length && sources.some((s) => s.kind === "block")) { const live = []; for (const c of r.veinCands) { let t = null; try { t = bot.dimension.getBlock(c.loc)?.typeId || null; } catch {} if (t && veinSameResource(t, c.typeId) && sources.some((s) => s.kind === "block" && veinSameResource(s.id, t))) live.push({ loc: c.loc, typeId: t }); else if (!t) live.push(c); } const liveB = filterBanned(live, r.mBanKey, r.mBanUntil, Date.now());
-  r.veinCands = liveB.filter((c) => { try { return bot.dimension.getBlock(c.loc)?.typeId; } catch { return true; } }); // cyc2232 A02 (0-D1): 書き戻しは workBan を含めない (短期 ban 失効後に鉱脈片側を再提示するため)
-  const veinSel = r.workBan ? filterWorkBanned(liveB, r.workBan, Date.now()) : liveB; // cyc2232 A02: workBan 未生成時は fail-closed で vein が全滅する回帰の是正 (呼出側ガード)
-  const vp = veinPickNearest(veinSel.filter((c) => { try { return !!bot.dimension.getBlock(c.loc)?.typeId; } catch { return false; } }), bot.location);
-  if (vp) return { found: true, kind: "block", loc: vp.loc, typeId: vp.typeId, detail: { state: "present", via: "vein" } }; } } catch {}
+  const vein = selectVeinTarget(bot, r, sources);
+  if (vein) return { found: true, kind: "block", loc: vein.loc, typeId: vein.typeId, detail: { state: "present", via: "vein" } };
+
+
+
   { // 0-D1: block 候補は登録順でなく距離優先 (通常/深層は同一資源として横断比較する)
     const blockCands = [];
     let sawUnk = false; for (const s of sources) { if (s.kind !== "block") continue; const loc = scanBlockNear(bot, r, s.id); if (loc) blockCands.push({ loc, typeId: s.id }); else if (noteScanState(s.id)) sawUnk = true; } if (sawUnk && !blockCands.length) return { found: false, detail: { state: "unknown" } }; // CAVE-RAY-SCAN-01 (v0.5.308): 通常鉱石が未発見 (unknown) でも深層鉱石まで見てから返す (従来は先頭の源で打ち切り、深層の鉱石を見落としていた)
@@ -3797,7 +3797,7 @@ function startLongTask(bot, owner, r, mo, plan, announce = true) {
 function completeLongTask(bot, owner, r, ok = true, note = "", msg = null) {
   const lt = r.longtask; rememberDialogCompletion(bot, r, activeTask(r), ok); if (typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, lt && !lt.initiative, ok, "longtask", note); // v0.5.325 §2: 製作の終わりを見張りへ明示的に渡す
   const prevWin = lt?.window || null; // WINDOW-END-CHAINPHASE-SCOPE-01 (cyc2432): longtask を畳む前に window を捕捉し、次部位へ継承する
-  if (msg) say(owner, bot, msg, true);
+  if (lt && !lt.initiative) r.workReport = msg || (ok ? `${lt.name}${lt.amount}個の作業は完了しました。${note}` : `${lt.name}は納品待ちです。${note}`); if (msg) say(owner, bot, msg, true);
   else if (ok) say(owner, bot, `長期タスク、完了しました。${lt.name}を${lt.amount}個、${lt.returnTo === "home" ? "拠点へ入庫しました" : "お渡ししました"}${note}`, true);
   else say(owner, bot, `長期タスクは揃えたのですが、納品できませんでした。${note}`, true);
   r.longtask = null; r.mineLeg = null; r.spiral = null; r.ltLegActive = false; r.tunnel = null; r.d2Anchor = null; // TUNNELEXIT-STALE-TUNNEL-01 (cyc2402)
@@ -3848,9 +3848,9 @@ function ensureStation(bot, r, leg) {
   if (!need) return true;
   const present = leg.type === "smelt" ? isSmeltStationId : (id) => id === need; // SMELT-STATION-LIT-01 (cyc2477): 存在判定だけ設備集合へ広げる (設置・所持の need は furnace のまま)
   const pos = bot.location, dim = bot.dimension;
-  for (let dx = -4; dx <= 4; dx++) for (let dy = -2; dy <= 2; dy++) for (let dz = -4; dz <= 4; dz++) {
+  const remembered = r.localStation?.[need]; if (remembered?.dim === dim.id && Math.abs(remembered.x - Math.floor(pos.x)) <= 4 && Math.abs(remembered.y - Math.floor(pos.y)) <= 2 && Math.abs(remembered.z - Math.floor(pos.z)) <= 4) { try { if (present(dim.getBlock({ x: remembered.x, y: remembered.y, z: remembered.z })?.typeId)) return true; } catch {} } for (let dx = -4; dx <= 4; dx++) for (let dy = -2; dy <= 2; dy++) for (let dz = -4; dz <= 4; dz++) {
     let b = null; try { b = dim.getBlock({ x: Math.floor(pos.x) + dx, y: Math.floor(pos.y) + dy, z: Math.floor(pos.z) + dz }); } catch {}
-    if (b && present(b.typeId)) return true;
+if (b && present(b.typeId)) { (r.localStation ??= {})[need] = { dim: dim.id, x: Math.floor(pos.x) + dx, y: Math.floor(pos.y) + dy, z: Math.floor(pos.z) + dz }; return true; }
   }
   if (leg.type === "smelt") { // SMELT-STATION-RANGE-01 R1a (cyc2478): 箱走査が外れたら既知設備を1回だけ再読確認する (cap=32。接近移動 R1b は分離し統合しない)
     // SMELT-STATION-REPAIR-CLASS-01 (cyc2480): 再読を最寄り1件で止めず候補列を反復し (B10 遮蔽の吸収)、
@@ -4295,7 +4295,7 @@ function shrinkLegToRemain(leg, have) {
 }
 function tickLongTask(bot, owner, r, ctx) {
   const lt = r.longtask; if (!lt) return false;
-  // R-C4-1 (cyc2375): leg が切り替わるたびに指定道具の装備を再適用する読み手 (工程中の持ち替えで外れた場合の復帰)
+  if (lt.waitForStock && Date.now() - (lt.waitForStock.at || 0) > STOCK_WAIT_MAX_MS) { try { noteFail(bot, "longtask:stock_wait_timeout", new Error(String(lt.waitForStock.item))); } catch {} say(owner, bot, `${nameOfItem(lt.waitForStock.item)}が届かなかったので、長期タスクを中断します`, true); lt.waitForStock = null; return abortLongTask(bot, owner, r); } if (lt.userHold || lt.waitForStock) { if (lt.waitForStock && countOfGroup(countInv(bot), lt.waitForStock.item) >= lt.waitForStock.amount) { lt.waitForStock = null; lt.toolPrepFails = 0; r.toolPrepFailTotal = 0; saveLongTask(bot, r); say(owner, bot, "不足していた物を確認できたので、残りの作業を続けます。", true); } if (lt.userHold || lt.waitForStock) { r.target = { ...bot.location }; return !safetyDanger(ctx); } } if (lt.supplyRun && tickSupplyRecovery(bot, owner, r, lt, ctx)) return true; // R-C4-1 (cyc2375): leg が切り替わるたびに指定道具の装備を再適用する読み手 (工程中の持ち替えで外れた場合の復帰)
   try { if (lt.tool && r.toolAppliedLegIdx !== lt.legIdx) { r.toolAppliedLegIdx = lt.legIdx; applyRequestedTool(bot, owner, r, lt.tool); if (r.toolUseNote) r.toolUseNote = null; } } catch {}
   let fbIds = Array.isArray(lt.forbiddenTargets) ? [...lt.forbiddenTargets] : []; try { if (!Array.isArray(lt.baseForbiddenTargets)) lt.baseForbiddenTargets = deriveBaseForbiddenIds(lt.forbiddenTargets, r.sessionForbids, "gather"); fbIds = recomputeForbiddenIds(lt.baseForbiddenTargets, r.sessionForbids, "gather"); lt.forbiddenTargets = fbIds; } catch {} // v0.5.79: 和集合の単調増加を置換へ (解除が実行中タスクへ反映される) // cycle0117 G6-b: lt スナップショットと現行セッション禁止の和集合 (開始後の禁止も拾う)。断片ハーネス等で純粋核が無い環境ではスナップショットへ fail-safe
   if (lt.phase === "deliver") {
@@ -4310,7 +4310,7 @@ function tickLongTask(bot, owner, r, ctx) {
       if (dist(bot.location, rp) <= DELIVER_RANGE) { r.justDeposited = false; doDeliver(bot, owner, r, { order: { returnTo: "home" } }); if (r.justDeposited) { completeLongTask(bot, owner, r); return true; } lt.deliverFails = (lt.deliverFails || 0) + 1; if (lt.deliverFails > LT_DELIVER_FAIL_LIMIT) { noteFail(bot, "longtask:deliver_failed", new Error(lt.target)); completeLongTask(bot, owner, r, false, "", `長期タスク、ここまでです。${lt.name}は揃えたのですが、拠点へ入庫できませんでした。チェストの空きや設置を確認してください`); return true; } saveLongTask(bot, r); return true; } // v0.4.79 B-1+C-2: 入庫実測なしで完了しない。事前クリアで残留フラグの偽完了も防ぐ
       r.target = rp; r.moveAct = "follow"; return true;
     }
-    if (owner.dimension.id === bot.dimension.id && dist(bot.location, owner.location) <= DELIVER_RANGE) { // cycle0659 F2 dim gate
+const meeting = typeof cooperativeStand === "function" ? cooperativeStand(bot, owner, r, true) : null; if (owner.dimension.id === bot.dimension.id && dist(bot.location, owner.location) <= DELIVER_RANGE && (!meeting || dist(bot.location, meeting) <= 1.4 || (typeof meetWaitOver === "function" && meetWaitOver(r)))) { /* cycle0659 F2 dim gate */
       const bc = invOf(bot), oc = invOf(owner);
       let delivered = 0;
       // v0.4.70: 手持ちが足りない (探し尽くしても見つからなかった等) 時は、ある分だけ渡して正しく伝える。
@@ -4332,7 +4332,7 @@ function tickLongTask(bot, owner, r, ctx) {
       else { noteFail(bot, "longtask:deliver_failed", new Error(lt.target)); completeLongTask(bot, owner, r, false, "相手の持ち物がいっぱいのようです"); }
       return true;
     }
-    r.target = behindOf(owner, 2); r.moveAct = "follow"; return true;
+    r.target = meeting || behindOf(owner, 2); r.moveAct = "follow"; return true;
   }
   // cycle0942 キュー0副次: toolNeed の消費点 (道具準備 leg への移行)。tickWork/branchmine が記録した
   // 道具不足を、station 修理差し込みと同型で「必要等級のツルハシを作る工程」へ変換する。
@@ -4340,7 +4340,7 @@ function tickLongTask(bot, owner, r, ctx) {
   if (r.toolNeed && (Date.now() - (r.toolNeed.at || 0) >= 300000 || bestPickLevel(bot) >= (r.toolNeed.reqLv || 0))) r.toolNeed = null; // 鮮度切れ/充足済みは掃除
   if (r.toolNeed) {
     const pickId = pickaxeItemForLevel(r.toolNeed.reqLv || 0);
-    // cycle1234 (キュー0副次 R2, a02監査): toolRepairs は差し込み成功時だけ数える
+    if (!lt.sustainToolRemake && typeof startSupplyRecovery === "function" && startSupplyRecovery(bot, owner, r, lt, pickId, 1, "tool", fbIds)) return true; // cycle1234 (キュー0副次 R2, a02監査): toolRepairs は差し込み成功時だけ数える
     // (従来は成否判定より前に無条件加算され、上限の意味が弱まっていた)。
     // 上限到達時は station 修理と同型に、理由を述べて長期タスクを中断する終端分岐を持つ
     // (従来は終端が無く、元の leg 再開→再発→再消費の緩いループが残っていた)。
@@ -4368,7 +4368,7 @@ function tickLongTask(bot, owner, r, ctx) {
     if (lt.toolPrepFails >= 3) {
       noteFail(bot, "longtask:tool_prep_exhausted", new Error(pickId));
       if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true;
-      say(owner, bot, `長期タスクを中断しました。${nameOfItem(pickId)}を用意する手順が、3回続けて組み立てられませんでした`, true);
+      if (typeof holdForMissingStock === "function" && holdForMissingStock(bot, owner, r, lt, pickId, 1)) return true; say(owner, bot, `長期タスクを中断しました。${nameOfItem(pickId)}を用意する手順が、3回続けて組み立てられませんでした`, true);
       return abortLongTask(bot, owner, r);
     }
     saveLongTask(bot, r);
@@ -4445,7 +4445,7 @@ function tickLongTask(bot, owner, r, ctx) {
         try { say(owner, bot, `持ち物がいっぱいで、作った${nameOfItem(res.produced || leg.item)}が${res.producedKept}個手持ちに残っています。材料は戻していません`, true); } catch {}
       }
       if (res.ok) { say(owner, bot, `工程${lt.legIdx + 1}/${lt.legs.length}：${nameOfItem(res.produced || leg.item)}ができました`, true); lt.legIdx++; saveLongTask(bot, r); continue; }
-      if (res.missing) { // 材料不足は、不足分の工程を組み立て直して差し込む (自己修正)
+      if (res.missing && typeof startSupplyRecovery === "function" && startSupplyRecovery(bot, owner, r, lt, res.missing, res.missingCount || 1, "material", fbIds)) return true; if (res.missing) { // 材料不足は、不足分の工程を組み立て直して差し込む (自己修正)
         // v0.4.67: 以前は「不足数」を必要数にした採取工程を差し込んでいた。工程側は「手持ちの合計 >= 必要数」で完了と
         // 判定するため、手持ちが少しでもあると即完了→クラフトがまた不足→差し込み…を 1 回の判断で 40 回繰り返し、
         // 工程が数分で 2000 を超えて cb_longtask の保存 (上限 32KB) に失敗していた。板材のように「集められない」材料もあった。
@@ -4523,7 +4523,7 @@ function cancelMission(bot, owner, r, silent = false) {
   if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); dps(bot, "cb_order", ""); }
   r.work = null; r.workHoldLeg = null; r.workChain = null; r.dialogRetreat = null; r.dialogDraft = null; // cycle0033 F2: cancelled work must not keep occupying tickAutonomy
   r.tunnel = null; r.d2Anchor = null; // TUNNELEXIT-STALE-TUNNEL-01 (cyc2402): 中止も終了経路として掘進状態を畳む (tunnelPath は残す)
-  r.buildPlan = null;
+  if (r.buildPlan && typeof buildProgressReport === "function") { r.workReport = buildProgressReport(bot, r.buildPlan); r.buildResume = r.buildPlan; } r.buildPlan = null;
   r.buildStallKey = null; r.buildStallSince = 0; r.buildStallBest = null; r.buildDangerSince = null; r.buildDangerNoted = false; r.buildProgressAt = null; r.buildProgressIdx = null; r.buildProgressPlaced = null; // 基礎 R-3 (v0.4.81, cycle0417-a04): 中止した建築の stall/危険時計を残さない + BUILD-HOLD-NOEXIT (cycle1343)
   clearPendingGearSet(bot, r); // 0-F R-2 (cyc2379): 中止は一式の残り部位も畳む (残すと次ミッション完了時に未依頼部位が開始する)
   if (!silent) say(owner, bot, "指示、中止しました。……今の作業はここまでです", true); if (!silent && typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, true, false, "cancelled", "中止の指示"); // v0.5.325 §2
@@ -4976,14 +4976,14 @@ function applyDirective(bot, owner, r, ctx, scan, d) {
       const t = d.target;
       if (!t || typeof t.x !== "number") { r.target = { ...bot.location }; break; }
       const center = { x: t.x + 0.5, y: t.y + 0.5, z: t.z + 0.5 };
-      if (dist(bot.location, center) > WITHDRAW_RANGE) { r.target = center; r.moveAct = "follow"; r.withdrawTargetKey = d.withdrawKey || null; break; }
+if (t.dim && t.dim !== bot.dimension.id) { handleWithdrawResult(bot, r, m, t, { reason: "WRONG_DIMENSION" }); r.target = { ...bot.location }; break; } if (dist(bot.location, center) > WITHDRAW_RANGE) { const approach = containerStand(bot, r, t); const unloaded = !approach && containerUnloaded(bot, t); r.target = approach || center; /* v0.5.342: 立ち位置が見つからない時は従来どおり箱へ寄る (狭い所の箱を即失敗にしない) */ r.moveAct = "follow"; r.withdrawTargetKey = d.withdrawKey || null; break; }
       const res = runWithdraw(bot, r, { from: { x: t.x, y: t.y, z: t.z, dim: t.dim || bot.dimension.id }, item: t.item, count: Math.max(1, d.needRemaining || 1) });
       handleWithdrawResult(bot, r, m, t, res);
       r.target = { ...bot.location };
       break;
     }
     case "zap": { const e = scan?.nearestVisibleHostile; if (e) { r.target = { ...e.location }; if (dist(bot.location, e.location) < 3.2) zapEntity(bot, r, e); } r.moveAct = "zap"; break; } // 0-P S5: 指令 zap も見えている敵だけ
-    case "deliver": { const rp = returnPoint(bot, owner, m); r.target = rp; if (r.mAtReturn) doDeliver(bot, owner, r, m); r.moveAct = "follow"; break; }
+case "deliver": { const rp = returnPoint(bot, owner, m); const meeting = m.order.returnTo === "home" || typeof cooperativeStand !== "function" ? null : cooperativeStand(bot, owner, r, true); r.target = meeting || rp; if (r.mAtReturn && (!meeting || dist(bot.location, meeting) <= 1.4 || (typeof meetWaitOver === "function" && meetWaitOver(r)))) doDeliver(bot, owner, r, m); r.moveAct = "follow"; break; }
     case "say": handleMissionSay(bot, owner, r, d); r.target = { ...bot.location }; break;
     default: r.target = { ...bot.location }; break;
   }
@@ -4995,7 +4995,7 @@ function preemptNearTarget(bot, r, scan, step, ft) {
       if (ft && ft.found && ft.kind === "block" && ft.loc && step && step.type === "gather_block" && !r.work && !r.tunnel && Date.now() - (r.preemptAt || 0) > 3000) {
         r.preemptAt = Date.now();
         const dOld = dist(bot.location, { x: ft.loc.x + 0.5, y: ft.loc.y + 0.5, z: ft.loc.z + 0.5 });
-        if (dOld > 4) { // S304-015 (v0.5.309): 10 → 4 (近い候補への乗り換え範囲を広げる)
+        if (dOld > 4 && ft.detail?.via !== "vein") { // S304-015 (v0.5.309): 10 → 4 (近い候補への乗り換え範囲を広げる)
           const alt = findMissionTarget(bot, r, scan, step, false);
           if (alt && alt.found && alt.kind === "block" && alt.loc && !isBanned(alt.loc, alt.typeId, r.mBanKey, r.mBanUntil, Date.now())) {
             const dNew = dist(bot.location, { x: alt.loc.x + 0.5, y: alt.loc.y + 0.5, z: alt.loc.z + 0.5 });
@@ -5207,7 +5207,7 @@ function tickMission(bot, owner, ctx, scan) {
     if (curHave !== r.mLastHave) { r.mLastHave = curHave; r.mTargetSince = Date.now(); }
     else if (r.mTargetLoc && r.mTargetSince && Date.now() - r.mTargetSince > 45000 && !(r.tunnel && r.tunnel.key === r.mTargetKey && Date.now() - r.tunnel.lastStepAt < 15000)) { /* v0.4.66: 掘り進めている間は見切らない */ r.mBanKey = (((r.mTargetKind === "entity") || (r.mTargetKind === "item") || (r.mTargetKind === "fill_medium" && r.mTargetEntity)) && r.mTargetEntity?.id) ? (entityBanKey(r.mTargetEntity.id) || banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey) : (banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey); r.mBanUntil = Date.now() + 60000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = Date.now(); } // queue0-A bug2 (cycle1728): trunk-unit ban (was found-cell key, looped on same trunk) // HUNT-BAN-CELL-01 (cyc2385): 実体対象は ID 単位で ban (セルキーでは移動で即すり抜けた)
     // 目標の固定: 一度狙った対象は、消える/壊れるまで変えない（毎tickの最寄り再選択による上下動・迷走を断つ）
-    try { if (typeof stallNoProgressCheck === "function") stallNoProgressCheck(bot, r, curHave, step); } catch {} try { if (typeof targetLockCheck === "function") targetLockCheck(bot, r, curHave); } catch {} /* A5 S316-001 (v0.5.320): 対象ロックの見切り */ if (r.mTargetLoc && missionTargetValid(bot, r)) ft = { found: true, kind: r.mTargetKind, loc: r.mTargetLoc, typeId: r.mTargetType, entity: r.mTargetEntity, fillItem: r.mTargetFillItem || undefined, mediumKind: r.mTargetMediumKind || undefined, stand: r.mTargetFillStand || undefined };
+    try { if (typeof stallNoProgressCheck === "function") stallNoProgressCheck(bot, r, curHave, step); } catch {} try { if (typeof targetLockCheck === "function") targetLockCheck(bot, r, curHave); } catch {} /* A5 S316-001 (v0.5.320): 対象ロックの見切り */ if (r.mTargetLoc && missionTargetValid(bot, r)) ft = { found: true, kind: r.mTargetKind, loc: r.mTargetLoc, typeId: r.mTargetType, entity: r.mTargetEntity, fillItem: r.mTargetFillItem || undefined, mediumKind: r.mTargetMediumKind || undefined, stand: r.mTargetFillStand || undefined, detail: { via: r.mTargetVia } };
     else {
       ft = findMissionTarget(bot, r, scan, step, ctx.x?.obs ? ctx.x.obs.scan !== "ok" : ctx.x?.scanOk === false);
       if (ft.found && ft.loc && (isBanned(ft.loc, ft.typeId, r.mBanKey, r.mBanUntil, Date.now()) || isEntityBanned(r.mBanKey, r.mBanUntil, Date.now(), ft.entity?.id))) { // queue0-A bug2 (cycle1728) // HUNT-BAN-CELL-01 (cyc2385): 実体は ID で照合
@@ -5369,7 +5369,7 @@ function tickMission(bot, owner, ctx, scan) {
       }
     }
   } catch {}
-  if (ft.found) { try { if (r.lookSweepState) noteSweepFound(r.lookSweepState, Date.now()); } catch {} const key = ft.loc ? `${ft.loc.x},${ft.loc.y},${ft.loc.z}` : ""; if (key !== r.mTargetKey) { r.mTargetKey = key; r.mTargetSince = Date.now(); } r.mTargetLoc = ft.loc; r.mTargetType = ft.typeId; r.mTargetEntity = ft.entity || null; r.mTargetKind = ft.kind; if (ft.kind === "fill_medium") { if (ft.fillItem) r.mTargetFillItem = ft.fillItem; if (ft.mediumKind) r.mTargetMediumKind = ft.mediumKind; r.mTargetFillStand = ft.stand || null; } else { r.mTargetFillItem = null; r.mTargetMediumKind = null; r.mTargetFillStand = null; } }
+  if (ft.found) { try { if (r.lookSweepState) noteSweepFound(r.lookSweepState, Date.now()); } catch {} const key = ft.loc ? `${ft.loc.x},${ft.loc.y},${ft.loc.z}` : ""; if (key !== r.mTargetKey) { r.mTargetKey = key; r.mTargetSince = Date.now(); } r.mTargetLoc = ft.loc; r.mTargetType = ft.typeId; r.mTargetEntity = ft.entity || null; r.mTargetKind = ft.kind; r.mTargetVia = ft.detail?.via; if (ft.kind === "fill_medium") { if (ft.fillItem) r.mTargetFillItem = ft.fillItem; if (ft.mediumKind) r.mTargetMediumKind = ft.mediumKind; r.mTargetFillStand = ft.stand || null; } else { r.mTargetFillItem = null; r.mTargetMediumKind = null; r.mTargetFillStand = null; } }
   // Phase2 INSPECT Step 3c-2 (v0.4.34, U4): 位置スナップショットと距離・帰還判定を1つの try で確定させる。位置が読めなければ posKnown=false とし、捏造値ではなく既存定義 (nearestDist 不明=-1 / atReturn=false) で obs を作って advance へ届ける
   let rp = null, nearestDist = -1, posSnap = null, dimSnap = null, posKnown = true, gotoHoriz = -1, gotoDy = -1;
   try {
@@ -5500,14 +5500,14 @@ function computeMissing(bot, owner, summary) {
   const invB = countInv(bot); // BLD-01 (cycle1133): 判定は設置・消費するリゼ単独の在庫で見る (主人所持との合算は gather→全量納品で在庫0に戻り設置不能になる)
   return Object.entries(summary).filter(([item, n]) => (invB[item] || 0) < n).map(([item, n]) => ({ item, amount: n - (invB[item] || 0) }));
 }
-function startBuild(bot, owner, r, name, cells, origin, gatherFirst, win = null) { // cyc2429: win は window 写し (任意)
+function startBuild(bot, owner, r, name, cells, origin, gatherFirst, win = null, approved = []) { const conflicts = buildConflicts(cells, origin, (pos) => idAt(owner.dimension, pos), (cell) => cell.item || resolveMaterialItem(cell.material)).filter(({ pos, typeId }) => !approved.includes(buildConflictKey(pos, typeId))); if (conflicts.length) { r.buildReview = { name, cells, origin: { ...origin }, gatherFirst, win, dim: owner.dimension.id, at: Date.now(), conflicts }; const sample = conflicts.slice(0, 4).map(({ pos, typeId }) => `${nameOfItem(typeId)}（${pos.x}, ${pos.y}, ${pos.z}）`).join("、"); say(owner, bot, `${name}は既存のブロック${conflicts.length}箇所と重なります。${sample}。「重なる所は残して建てて」か「東に1マスずらして」と頼んでください。`, true); return; } r.buildReview = null; r.buildUnknownSince = null; r.buildUnknownNoted = false; beginReviewedBuild(bot, owner, r, name, cells, origin, gatherFirst, win); if (r.buildPlan) r.buildPlan.approvedConflicts = approved; } function beginReviewedBuild(bot, owner, r, name, cells, origin, gatherFirst, win = null) { /* cyc2429: win は window 写し (任意) */
   const summary = Object.create(null);
   for (const cell of cells) { if (cell.skipCount) continue; const item = cell.item || resolveMaterialItem(cell.material); if (item) summary[item] = (summary[item] || 0) + 1; }
   // U5-2 (cyc2387, U5-0 ruling): allowOnly verb="build" の限定がある場合のみ、対象外の材料を含む建築を開始しない。verb:null / gather / hunt の限定では建築を止めない (過剰ブロック防止)
   try { const blockedBuildItem = Object.keys(summary).find((it) => isBuildAllowedByAllowOnly(r.allowOnly, it) === false); if (blockedBuildItem) { say(owner, bot, `その建築は開始できません。許可されている対象だけに限定されています`, true); return; } } catch {}
-  const missing = computeMissing(bot, owner, summary);
+const stillNeeded = Object.create(null); const dim = owner.dimension; for (const cell of cells) { if (cell.skipCount) continue; const item = cell.item || resolveMaterialItem(cell.material); if (!item) continue; const pos = { x: Math.floor(origin.x) + (cell.dx ?? cell.x ?? 0), y: Math.floor(origin.y) + (cell.dy ?? cell.y ?? 0), z: Math.floor(origin.z) + (cell.dz ?? cell.z ?? 0) }; const current = idAt(dim, pos); if (!current || current === "minecraft:air") stillNeeded[item] = (stillNeeded[item] || 0) + 1; } const missing = computeMissing(bot, owner, stillNeeded); r.buildResume = null;
   r.buildPlan = { name, cells, origin: { x: Math.floor(origin.x), y: Math.floor(origin.y), z: Math.floor(origin.z) }, dim: (() => { try { return owner?.dimension?.id || null; } catch { return null; } })(), idx: 0, placed: 0, skipped: [], stage: gatherFirst && missing.length ? "gather" : "build", missing, missingIdx: 0, window: win ? { raw: win.raw || "", kind: win.kind } : null }; // buildPlan次元ガード (cycle0821) + cyc2429 window 写し保持
-  r.buildStallKey = null; r.buildStallSince = 0; r.buildStallBest = null; r.buildDangerSince = null; r.buildDangerNoted = false; r.buildDimSince = null; r.buildDimNoted = false; r.buildProgressAt = Date.now(); r.buildProgressIdx = 0; r.buildProgressPlaced = 0; r.buildGatherProgIdx = 0; r.buildGatherProgInv = 0; r.buildGatherProgSnap = null; r.buildGatherHw = null; r.buildGatherL3BaseAt = null; r.buildGatherSuspendSince = null; r.buildUnknownSince = null; r.buildUnknownNoted = false; try { if (r.buildGateHold) clearBuildGateHold(r.buildGateHold); if (r.buildGateSkipStreak) clearBuildGateSkipStreak(r.buildGateSkipStreak); } catch {} // BUILD-GATE-STATE-LEAK-01 (cyc2427): gate見切り2状態も開始時に掃除し別建築へ持ち越さない + 基礎 R-3 (v0.4.81, cycle0417-a04): 前の建築の stall/危険時計を持ち越さない + BUILD-HOLD-NOEXIT (cycle1343): 無進捗時計の起点 + GATHER-NOEXIT snapshot + F1 (cycle2200): buildUnknown も開始時に掃除する
+  r.buildStallKey = null; r.buildStallSince = 0; r.buildStallBest = null; r.buildDangerSince = null; r.buildDangerNoted = false; r.buildDimSince = null; r.buildDimNoted = false; r.buildProgressAt = Date.now(); r.buildProgressIdx = 0; r.buildProgressPlaced = 0; r.buildGatherProgIdx = 0; r.buildGatherProgInv = 0; r.buildGatherProgSnap = null; r.buildGatherHw = null; r.buildGatherL3BaseAt = null; r.buildGatherSuspendSince = null; try { if (r.buildGateHold) clearBuildGateHold(r.buildGateHold); if (r.buildGateSkipStreak) clearBuildGateSkipStreak(r.buildGateSkipStreak); } catch {} // BUILD-GATE-STATE-LEAK-01 (cyc2427): gate見切り2状態も開始時に掃除し別建築へ持ち越さない + 基礎 R-3 (v0.4.81, cycle0417-a04): 前の建築の stall/危険時計を持ち越さない + BUILD-HOLD-NOEXIT (cycle1343): 無進捗時計の起点 + GATHER-NOEXIT snapshot + F1 (cycle2200): buildUnknown も開始時に掃除する
   if (r.buildPlan.stage === "gather") { say(owner, bot, `承知しました。${name}ですね。材料が${missing.length}種、足りません。先に集めてきます`, true); startNextGather(bot, owner, r); }
   else say(owner, bot, `承知しました。${name}を建てます。場所は、あなたの今の位置です`, true);
 }
@@ -5562,7 +5562,7 @@ function tickGatherNoProgress(bot, owner, r) {
 
 function tickBuild(bot, owner, r, ctx) {
   const bp = r.buildPlan; if (!bp || bp.stage !== "build") return false;
-  if (!bp.dim) { try { bp.dim = bot.dimension.id; } catch {} } // buildPlan次元ガード (cycle0821): dim 欠落の計画は現在次元を採用して捨てない (移行形)
+  if (bp.conflictReview) { r.target = { ...bot.location }; return !safetyDanger(ctx); } if (!bp.dim) { try { bp.dim = bot.dimension.id; } catch {} } // buildPlan次元ガード (cycle0821): dim 欠落の計画は現在次元を採用して捨てない (移行形)
   // BUILD-HOLD-NOEXIT (cycle1343, 案A): 無進捗の最終上限。進捗は idx/placed の増加のみ (距離短縮は数えない)。
   // 判定は次元・危険の両保留より前で、保留中も実時間で数える (stall 時計への保留差し引きは本時計に適用しない)。
   {
@@ -5616,13 +5616,13 @@ function tickBuild(bot, owner, r, ctx) {
       r.target = { ...bot.location }; return true; }
     if (r.buildUnknownSince != null) { if (r.buildStallSince) r.buildStallSince += Math.max(0, Date.now() - r.buildUnknownSince); r.buildUnknownSince = null; r.buildUnknownNoted = false; }
     // Phase2 PLACE build: 非 air は上書きしない (L-15)
-    if (cur.typeId !== "minecraft:air") { try { r.lastPlace = { act: "PLACE", mode: "build", ok: false, reason: "CELL_OCCUPIED", item, at: Date.now() }; commitLastAction(r, r.lastPlace); } catch {} bp.skipped.push({ item, reason: "CELL_OCCUPIED", pos }); bp.idx++; continue; }
+    if (cur.typeId !== "minecraft:air" && typeof newBuildConflict === "function" && newBuildConflict(bot, owner, r, bp, pos, cur.typeId)) return true; if (cur.typeId !== "minecraft:air") { try { r.lastPlace = { act: "PLACE", mode: "build", ok: false, reason: "CELL_OCCUPIED", item, at: Date.now() }; commitLastAction(r, r.lastPlace); } catch {} bp.skipped.push({ item, reason: "CELL_OCCUPIED", pos }); bp.idx++; continue; }
     if (!hasItem(bot, item)) { try { r.lastPlace = { act: "PLACE", mode: "build", ok: false, reason: "NO_MATERIAL", item, at: Date.now() }; commitLastAction(r, r.lastPlace); } catch {} bp.skipped.push({ item, reason: "NO_MATERIAL", pos }); bp.idx++; continue; }
-    r.target = { x: pos.x + 0.5, y: pos.y, z: pos.z + 0.5 };
+    r.target = { ...bot.location };
     r.moveAct = "follow";
-    const cellDist = dist(bot.location, { x: pos.x + 0.5, y: pos.y, z: pos.z + 0.5 }); // BLD1621-03: r.target と同じ中心基準に揃える (角基準だと最大0.707ずれる)
+    const buildStand = () => interactionStand(bot, r, pos, "build", { reach: 3.4, centerY: 0, variant: item, gate: (read, point, feetCell) => evaluatePlace(read, { ...point, y: point.y + 1.6 }, pos, { reach: WORK_REACH, feetCell, selfCells: bodyCells(point), ownerCells: bodyCells(owner.location), itemSolid: solidOfTypeId(item), via: "build", })?.action === "place", }); const cellDist = dist(bot.location, { x: pos.x + 0.5, y: pos.y, z: pos.z + 0.5 }); // BLD1621-03: r.target と同じ中心基準に揃える (角基準だと最大0.707ずれる)
     if (cellDist > 3.4) {
-      // Phase2 PLACE build 停滞検出 (v0.4.12) + 基礎 R-2 (v0.4.81, cycle0417-a04):
+      r.target = buildStand() || { x: pos.x + 0.5, y: pos.y, z: pos.z + 0.5 }; /* v0.5.342: 立ち位置が見つからない時は従来どおりセルへ寄る (その場で止まらない) */ // Phase2 PLACE build 停滞検出 (v0.4.12) + 基礎 R-2 (v0.4.81, cycle0417-a04):
       // 見切りは「到達不能」にだけ使う。最良距離から 0.5 超の短縮がある間は
       // 進捗として時計を延長する (判定順は key変更→進捗→経過の順が必須)。
       // 真に近づけない場合は従来どおり 45 秒で skip する。
@@ -5636,7 +5636,7 @@ function tickBuild(bot, owner, r, ctx) {
     // PLACE-GATE段2 (cycle0522): 消費直前の設置ゲート (build のみ)。非placeは消費せず・setTypeせず・idxも進めない。出口は既存の300秒無進捗終端が担う
     { let gate = null; try { gate = evaluatePlace(digBlockAt(bot), { x: bot.location.x, y: bot.location.y + 1.6, z: bot.location.z }, pos, { reach: WORK_REACH, feetCell: { x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) }, selfCells: bodyCells(bot.location), ownerCells: bodyCells(owner.location), itemSolid: solidOfTypeId(item), via: "build" }); } catch { gate = { action: "hold", why: "gate_error" }; }
       if (gate && gate.action === "place") { try { if (r.buildGateHold) clearBuildGateHold(r.buildGateHold); if (r.buildGateSkipStreak) clearBuildGateSkipStreak(r.buildGateSkipStreak); } catch {} }
-      if (!gate || gate.action !== "place") { try { r.lastPlaceHold = placeHoldRecord(gate || { action: "hold", why: "gate_error" }, { via: "build", at: Date.now() }); r.lastPlace = { act: "PLACE", mode: "build", ok: false, reason: "OUT_OF_RANGE", item, at: Date.now() }; commitLastAction(r, r.lastPlace); } catch {}
+if (!gate || gate.action !== "place") { r.target = buildStand() || { x: pos.x + 0.5, y: pos.y, z: pos.z + 0.5 }; /* v0.5.342: 立ち位置が見つからない時は従来どおりセルへ寄る (その場で止まらない) */ try { r.lastPlaceHold = placeHoldRecord(gate || { action: "hold", why: "gate_error" }, { via: "build", at: Date.now() }); r.lastPlace = { act: "PLACE", mode: "build", ok: false, reason: "OUT_OF_RANGE", item, at: Date.now() }; commitLastAction(r, r.lastPlace); } catch {}
         // BUILD-GATE-HOLD (cycle0553): 同一セルの gate hold が累計45秒を超えたら、そのセルだけを skip して建築を進める (従来は近距離では45秒 skip 枝が無く300秒全体終端のみだった)
         // BUILD-FLOOR-SELF-01 (cyc2368, cyc2367 A11 是正候補2): 同一 why の GATE_HOLD skip が3セル連続したら、残りを45秒ずつ払わず建築全体を保留・報告する (skip の idx 増加が無進捗時計を延命し placed=0 のまま完了へ進む形の解消)
         try { if (!r.buildGateHold) r.buildGateHold = createBuildGateHoldState(); const gh = noteBuildGateHold(r.buildGateHold, { key: buildGateHoldKey(bp.idx, pos), why: gate?.why || "hold", nowMs: Date.now() }); if (gh.exhausted) { clearBuildGateHold(r.buildGateHold); bp.skipped.push({ item, reason: "GATE_HOLD", pos }); noteFail(bot, "place:build_gate_hold_exhausted", new Error(`build gate hold 45s: idx=${bp.idx} why=${gate?.why || "hold"}`), { expDone: true }); bp.idx++;
@@ -5660,7 +5660,7 @@ function tickBuild(bot, owner, r, ctx) {
       return true;
     }
   }
-  const noMat = bp.skipped.filter((x) => x?.reason === "NO_MATERIAL").length;
+  r.workReport = buildProgressReport(bot, bp); r.buildResume = bp.skipped.length ? { ...bp, gatherFirst: true } : null; const noMat = bp.skipped.filter((x) => x?.reason === "NO_MATERIAL").length;
   const otherSkip = bp.skipped.length - noMat;
   say(owner, bot, `${bp.name}、建て終わりました。${bp.placed}箇所、置きました。${noMat ? `材料不足で${noMat}箇所、空いています` : ""}${otherSkip ? `置けなかった場所が${otherSkip}箇所あります` : ""}`, true);
   r.buildPlan = null;
@@ -6092,7 +6092,7 @@ const GOAL_TAG = {
   follow_owner: "追従中", explore_nearby: "周囲を確認中", idle_near_owner: "そばにいます",
 };
 function statusTagOf(bot, r, effAct) {
-  if (r.longtask) {
+  if (r.structureRun) { const { label, phase } = r.structureRun; if (r.structureBoat) return "ボートで探索中"; if (phase === "interior") return "構造物の中を調べています"; if (phase === "portal") return "ポータルを探しています"; if (phase === "gateway") return "エンドゲートウェイを探しています"; return phase === "return" ? "探索から帰還中" : phase === "guide" ? `${label}へ案内中` : `${label}を探索中`; } if (r.longtask) {
     const lt = r.longtask;
     if (lt.phase === "deliver") return `${lt.name}をお届け中`;
     const leg = lt.legs[lt.legIdx];
@@ -6177,20 +6177,20 @@ system.runInterval(() => {
     if (!consumed && !r.longtask && r.toolNeed && tickToolPrepPromote(bot, p, r)) consumed = true;
     tickConditionWindow(bot, p, r, ctx); // R-C2-4 (cyc2380): window 終了監視は mission 稼働中にも評価する (保留側ガードの外)
     if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; if (!consumed && r.whAfterCraft && typeof tickWarehouseAfterCraft === "function" && tickWarehouseAfterCraft(bot, p, r)) consumed = true; if (r.capStall && typeof tickCapStall === "function") { try { if (tickCapStall(bot, p, r)) consumed = true; } catch {} } /* v0.5.325 §3 */ // WH-AUTO-01: チェストを作り終えたら置いて整理し直す // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
-    let liqEsc = false; try { liqEsc = tickLiquidEscape(bot, p, r); } catch {} // LIQUID-STAND-ESCAPE-01
+    let liqEsc = false; try { if (!r.structureBoat && !r.structureRun?.landing) liqEsc = tickLiquidEscape(bot, p, r); } catch {} // LIQUID-STAND-ESCAPE-01
     if (!liqEsc && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
     if (!liqEsc && !consumed && tickSustainDescent(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-b: 持続採掘の降下駆動 (mission/longtask 稼働中は decide 側で譲るため、ここでは consumed のみを見る)
     if (!liqEsc && !consumed && r.sustain?.phase === "at_depth" && tickSustainBranch(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-c2b: ブランチ幾何の駆動接続 (形B)。降下が手を離した at_depth でのみ幾何駆動へ渡す
     if (!liqEsc && !consumed && r.sustain?.kind === "pit" && tickSustainPit(bot, p, r, ctx)) consumed = true; // SUSTAIN-PIT-01 (v0.5.303): 露天掘りの駆動
-    if (!consumed && r.buildPlan && r.buildPlan.stage === "gather" && tickGatherNoProgress(bot, p, r)) consumed = true; // GATHER-NOEXIT: suspended でも評価されるよう active ゲートの外・前
-    if (r.mission && r.mission.status === "active") {
+    if (!consumed && r.buildPlan && r.buildPlan.stage === "gather" && !r.buildPlan.userHold && tickGatherNoProgress(bot, p, r)) consumed = true; // GATHER-NOEXIT: suspended でも評価されるよう active ゲートの外・前
+    if (r.mission && r.mission.status === "active" && !r.mission.userHold && !r.longtask?.userHold && !r.longtask?.waitForStock && !r.longtask?.supplyRun && !r.buildPlan?.userHold) {
       const hm = r.mission.order.constraints.hostiles;
       const suppressed = hm === "ignore" && move && ["guard", "zap", "flee"].includes(move.act) && ctx.self.hpPct >= 0.25;
       const interrupt = move && (move.p || 0) >= 900 && LIFE_CRITICAL_ACTS.has(move.act) && !suppressed;
       if (!interrupt && !liqEsc) consumed = tickMission(bot, p, ctx, scan);
     }
     if (liqEsc && r.liquidEscape?.dest) { r.excavationMove = null; r.target = { ...r.liquidEscape.dest }; consumed = true; } // LIQUID-STAND-ESCAPE-01: 退避中は退避先へ固定
-    if (!consumed && r.buildPlan && r.buildPlan.stage === "build") consumed = tickBuild(bot, p, r, ctx);
+if (!consumed && (r.buildPlan?.userHold || r.mission?.userHold) && !safetyDanger(ctx)) { r.target = { ...bot.location }; consumed = true; } if (!consumed && r.buildPlan && r.buildPlan.stage === "build" && !r.buildPlan.userHold) consumed = tickBuild(bot, p, r, ctx); if (r.structureRun && (!consumed || advisorBusy(r) || r.advisorRun || r.returnLatch)) { if (tickStructureExploration(bot, p, r, ctx)) consumed = true; }
     try { if (typeof tickAffect === "function") tickAffect(bot, p, r, ctx, scan); } catch {} if (!consumed && typeof tickAdvisorAction === "function") { try { if (tickAdvisorAction(bot, p, r, ctx, scan)) consumed = true; } catch {} } /* v0.5.323: 確認済みの行動案を実行 */ /* AFFECT-01: 内部状態の更新と感情由来の発話 (行動は変えない) */ if (!consumed && !liqEsc && (!(move && (move.p || 0) >= 500) || (typeof homeCareOverride === "function" && homeCareOverride(bot, r, ctx, move))) && typeof tickInitiative === "function") { try { if (tickInitiative(bot, p, r, ctx, scan, mode)) consumed = true; } catch {} } if (!consumed) { /* INITIATIVE-01 (v0.5.314): 指示が無い間の自発行動 */
       const effRaw = move || { act: mode === "stay" ? "stay_anchor" : "follow", id: "default" };
       const eff0 = mode === "stay" && effRaw.act === "idle_hover" ? { ...effRaw, act: "stay_anchor", id: "stay_anchor_override" } : effRaw; // stay時は気分アイドルよりアンカー維持を優先
@@ -6224,7 +6224,7 @@ system.runInterval(() => {
       } catch {}
       r.ownerPosCache = { x: p.location.x, y: p.location.y, z: p.location.z };
       r.target = execTarget(bot, p, eff, ctx, scan);
-      // INSPECT-MOVE-BIND-01 (cyc2629): consume INSPECT move pending (same shape as returnLatch). Not entered on consumed ticks, so it never steals the move target during a mission
+      if (["follow", "follow_close", "follow_high", "idle_hover"].includes(eff.act) && !safetyDanger(ctx)) { r.target = cooperativeStand(bot, p, r, false) || r.target; } // INSPECT-MOVE-BIND-01 (cyc2629): consume INSPECT move pending (same shape as returnLatch). Not entered on consumed ticks, so it never steals the move target during a mission
       try {
         const pd = r.inspectMovePending;
         if (pd && !r.returnLatch) {
@@ -6323,7 +6323,7 @@ system.runInterval(() => {
 
 // オフラインの持ち主のBotはその場で待機
 system.runInterval(() => {
-  for (const d of DIMS) { try { for (const e of world.getDimension(d).getEntities({ type: BOT_ID })) { const oid = dp(e, "cb_owner", ""); if (oid && !getPlayer(oid)) { const r = rt(e); r.target = e.location; try { tickEndgoalShadow(e, r, null); } catch {} /* ENDGOAL W-A C2 (cyc2363): 無人経路 (M1 本体)。shadow は r.target を触らない */ } } } catch {} }
+  for (const d of DIMS) { try { for (const e of world.getDimension(d).getEntities({ type: BOT_ID })) { const oid = dp(e, "cb_owner", ""); if (oid && !getPlayer(oid)) { const r = rt(e); if (r.structureRun) tickStructureOffline(e, r); else r.target = e.location; try { tickEndgoalShadow(e, r, null); } catch {} /* ENDGOAL W-A C2 (cyc2363): 無人経路 (M1 本体)。shadow は r.target を触らない */ } } } catch {} }
 }, 40);
 
 // 世界記憶の定期保存（30秒ごと・dirty のときだけ）
@@ -6587,12 +6587,12 @@ function runWarehouseSort(p, bot, r, scopeKey) {
     if (!snaps.length) { say(p, bot, "登録された箱を1つも開けませんでした。近くの箱だけが対象です", true); return; }
     const plan = planSortMoves(buildSortInput(reg, snaps, scopeKey || null));
     if (!plan.moves.length) { say(p, bot, `整理しました。移動はありませんでした${plan.leftovers.length ? `。行き先が分からない物が${plan.leftovers.length}件、元の箱に残っています` : ""}${unreadable ? `。開けなかった箱が${unreadable}件あります` : ""}`, true); return; }
-    let applied = 0; let stopReason = null;
-    for (const mv of plan.moves) {
+    let applied = 0; let protectedMoves = 0; let stopReason = null;
+for (const plannedMove of plan.moves) { const mv = { ...plannedMove };
       // 移動直前の再確認: 関係する2箱だけを撮り直して verifyMove に通す
       const fresh = [];
       for (const b of regBoxes) if (b.key === mv.fromKey || b.key === mv.toKey) { const s = snapshotWarehouseBox(bot, b); if (s) fresh.push(s); }
-      const v = verifyMove(fresh, mv);
+      if (mv.fromKey !== mv.toKey) { const stock = warehouseStockOf(reg, mv.fromKey); const item = mv.item.typeId; const slots = fresh.find((box) => box.key === mv.fromKey)?.slots || []; const total = slots.reduce((n, slot) => n + (slot?.item?.typeId === item ? slot.amount : 0), 0); const allowed = stock?.supply ? 0 : warehouseAvailable(total, stock, item); if (stock && allowed < mv.amount) { protectedMoves++; if (!allowed) continue; mv.amount = allowed; } } const v = verifyMove(fresh, mv);
       if (!v.ok) { stopReason = v.reason; break; }
       const fromCont = contByKey.get(mv.fromKey); const toCont = contByKey.get(mv.toKey);
       if (!fromCont || !toCont) { stopReason = "container_missing"; break; }
@@ -6600,17 +6600,17 @@ function runWarehouseSort(p, bot, r, scopeKey) {
       if (!fs) { stopReason = "from_empty"; break; }
       try {
         const moving = fs.clone(); moving.amount = mv.amount;
-        if (ts) { const merged = ts.clone(); merged.amount = ts.amount + mv.amount; toCont.setItem(mv.toSlot, merged); }
-        else toCont.setItem(mv.toSlot, moving);
+
+
         const remain = fs.amount - mv.amount;
-        if (remain > 0) { const rem = fs.clone(); rem.amount = remain; fromCont.setItem(mv.fromSlot, rem); }
-        else fromCont.setItem(mv.fromSlot, undefined);
+        const rem = remain > 0 ? fs.clone() : undefined;
+if (rem) rem.amount = remain; const merged = ts ? ts.clone() : moving; if (ts) merged.amount = ts.amount + mv.amount; fromCont.setItem(mv.fromSlot, rem); try { toCont.setItem(mv.toSlot, merged); } catch (err) { fromCont.setItem(mv.fromSlot, fs); throw err; }
       } catch { stopReason = "apply_error"; break; }
       applied++;
     }
     const sum = summarizeSort(plan, { ok: stopReason === null, applied, reason: stopReason, remaining: plan.moves.slice(applied) });
     if (stopReason) say(p, bot, `整理を途中で止めました。${applied}件は移動済みです。理由は ${stopReason} で、残り${sum.remaining}件は元の箱に残っています`, true);
-    else say(p, bot, `整理しました。${applied}件を移動しました${sum.leftoverCount ? `。行き先が分からない物が${sum.leftoverCount}件、元の箱に残っています` : ""}${unreadable ? `。開けなかった箱が${unreadable}件あります` : ""}`, true);
+    else say(p, bot, `整理しました。${applied}件を移動しました${protectedMoves ? `。補給・取り置きで${protectedMoves}件を残しました` : ""}${sum.leftoverCount ? `。行き先が分からない物が${sum.leftoverCount}件、元の箱に残っています` : ""}${unreadable ? `。開けなかった箱が${unreadable}件あります` : ""}`, true);
   } catch { try { say(p, bot, "整理の途中で問題が起きました。移動済みの分以外は元の箱に残っています", true); } catch {} }
 }
 function openWarehouseMenu(p, bot) {
@@ -7127,7 +7127,7 @@ function handleChatMessage(p, rawIn) {
   let langIR = null; try { langIR = buildLangIR(und); } catch { langIR = null; } // R01 U1
   if (und?.features?.praise) r.lastPraiseAt = now;
   const ctx = r.lastCtx || buildContext(bot, p).ctx;
-  if (handleTaskDialog(p, bot, r, raw, now) || handleLocalAdvisor(p, bot, r, raw, now)) return;
+  if (handleWorkCoordination(p, bot, r, raw, now)) return; if (handleStructureExploration(p, bot, r, raw, now)) return; if (handleTaskDialog(p, bot, r, raw, now) || handleLocalAdvisor(p, bot, r, raw, now)) return;
   // GATE-CANCEL-3STATE-01 (cyc2620): 中止は mission の状態でなく「畳む対象があるか」で届ける。従来の3分岐は longtask との組合せで届かない・残る欠陥があったため統一する
   if ((r.mission || r.longtask || r.pendingConditionOrder || (r.sustain && r.sustain.phase !== "suspended")) && gateCancel(und?.normalized || raw).fire) {
     const hadMission = !!r.mission, hadLongtask = !!r.longtask, hadPending = !!r.pendingConditionOrder;
@@ -7519,7 +7519,7 @@ function applyLongTaskCorrection(p, bot, r, o) {
   if (corr.type === "amount") { // S304-008 (v0.5.309): 数量訂正の到達済み判定
     let have = 0; try { have = countOfGroup(countInv(bot), target); } catch {}
     try { noteFail(bot, "correction:amount", new Error(`${lt.amount}->${amount} have=${have}`)); } catch {}
-    if (have >= amount) { abortLongTask(bot, null, r); say(p, bot, `分かりました。${amount}個なら、もう${have}個そろっています。作業はここまでにします`, true); return true; }
+    if (have >= amount && !lt.keepResult && !lt.setParts && !lt.placement) { if (r.mission) { r.mission = null; persistMission(bot, r, true); } r.ltLegActive = false; r.mineLeg = null; r.spiral = null; r.toolNeed = null; lt.amount = amount; lt.phase = "deliver"; lt.userHold = false; lt.waitForStock = null; lt.supplyRun = null; lt.deliverSince = Date.now(); lt.deliverFails = 0; saveLongTask(bot, r); say(p, bot, `分かりました。揃っている${amount}個を持って戻ります。`, true); return true; } if (have >= amount) { abortLongTask(bot, null, r); say(p, bot, `分かりました。${amount}個なら、もう${have}個そろっています。作業はここまでにします`, true); return true; }
   } else { try { noteFail(bot, "correction:target", new Error(`${lt.target}->${target}`)); } catch {} }
   const mo = { kind: "gather", give: false, target, amount, constraints: { hostiles: lt.hostiles || "avoid", forbiddenTargets: Array.isArray(lt.forbiddenTargets) ? lt.forbiddenTargets : [], caps: [], window: null }, sideTasks: [], returnTo: lt.returnTo || "owner", dialogPolicy: lt.dialogPolicy ?? null, name };
   abortLongTask(bot, null, r);
@@ -7540,7 +7540,7 @@ try { world.afterEvents?.weatherChange?.subscribe((ev) => { try { weatherNoteCha
 const VW_SCAN_TTL_MS = 3000, VW_R = 8, VW_DY_MIN = -4, VW_DY_MAX = 5;
 function visibleWindowScan(bot, r, typeIds) {
   const now = Date.now(); if (!r.vwScan) r.vwScan = {};
-  const want = new Set((typeIds || []).filter((id) => { const m = r.vwScan[id]; return !(m && now - m.at < VW_SCAN_TTL_MS); }));
+  const want = new Set((typeIds || []).filter((id) => { const m = r.vwScan[id]; return !(m && observationNearby(bot, m.anchor, SCAN_ANCHOR_R) && now - m.at < resourceScanTtl(id, VW_SCAN_TTL_MS)); }));
   if (!want.size) return;
   const dim = bot.dimension, bx = Math.floor(bot.location.x), by = Math.floor(bot.location.y), bz = Math.floor(bot.location.z);
   const raw = {}; for (const id of want) raw[id] = [];
@@ -7557,7 +7557,7 @@ function visibleWindowScan(bot, r, typeIds) {
     let loc = null; try { loc = gateFirstObserved(bot, cand); } catch {}
     // 正面視野に無いだけの近傍 (露出+視線は通る) は、振り向けば見える。FOV を外した同じゲートで拾い、その方向を向く
     if (!loc && cand.length) { try { const eye = scanObsEye(bot); const passed = eye ? gateScanResults(scanObsProvider(bot), eye, cand, { maxDist: VW_R + 2, method: "seen", at: now }) : []; if (passed.length) { loc = passed[0].cell; try { const dx0 = loc.x + 0.5 - bot.location.x, dz0 = loc.z + 0.5 - bot.location.z; bot.setRotation?.({ x: 0, y: Math.atan2(-dx0, dz0) * 180 / Math.PI }); } catch {} } } catch {} }
-    r.vwScan[id] = { at: now, loc };
+    r.vwScan[id] = { at: now, anchor: observationAnchor(bot), loc };
     if (loc) { try { noteSurveyObservation(dim.id, loc, id); } catch {} }
   }
   // CAVE-RAY-SCAN-01 (v0.5.308): 窓 (±8) の外でも、目から光線が届く (=見えている) ブロックは見つける。
@@ -7566,7 +7566,7 @@ function visibleWindowScan(bot, r, typeIds) {
   if (missing.length && typeof dim.getBlockFromRay === "function") {
     try {
       const hits = rayVisibleScan(bot, new Set(missing));
-      for (const id of missing) { const h = hits[id]; if (h) { r.vwScan[id] = { at: now, loc: h, via: "ray" }; try { noteSurveyObservation(dim.id, h, id); } catch {} } }
+      for (const id of missing) { const h = hits[id]; if (h) { r.vwScan[id] = { at: now, anchor: observationAnchor(bot), loc: h, via: "ray" }; try { noteSurveyObservation(dim.id, h, id); } catch {} } }
     } catch {}
   }
 }
@@ -7587,9 +7587,9 @@ function rayVisibleScan(bot, want) {
   return out;
 }
 function visibleWindowHit(bot, r, typeId) {
-  const m = r.vwScan && r.vwScan[typeId];
-  if (!(m && Date.now() - m.at < VW_SCAN_TTL_MS)) visibleWindowScan(bot, r, [typeId]);
-  return (r.vwScan && r.vwScan[typeId] && r.vwScan[typeId].loc) || null;
+  visibleWindowScan(bot, r, [typeId]);
+  const loc = r.vwScan?.[typeId]?.loc;
+try { if (loc && bot.dimension.getBlock(loc)?.typeId === typeId && !scanBanned(r, loc, typeId, Date.now()) && (!isCropBlock(typeId) || cropMatureAt(bot.dimension, loc, typeId))) return loc; } catch {} if (loc) delete r.vwScan[typeId]; return null;
 }
 // S304-009: エンチャント復元は EnchantmentType オブジェクトで渡す (文字列 type は無言で失敗していた)
 try { setEnchantmentResolver((id) => { const T = mcServer.EnchantmentTypes; let t = null; try { t = T?.get?.(id) || null; } catch {} if (!t && typeof id === "string" && !id.includes(":")) { try { t = T?.get?.("minecraft:" + id) || null; } catch {} } if (!t && typeof mcServer.EnchantmentType === "function") { try { t = new mcServer.EnchantmentType(id); } catch {} } return t; }); } catch {}
@@ -7844,9 +7844,9 @@ function chatHomeRegister(p, bot, r, raw) {
 // 既知の木を返す前に、可視走査の結果で 1.5 ブロック以上近い木があればそちらを選ぶ。乗り換え (preemptNearTarget) も
 // findMissionTarget を通るため、作業の合間に近い木が見えれば固定目標から乗り換わる。
 function nearerVisibleLog(bot, r, ids, tp) {
-  if (ids.some((id) => scanCachePeek(r, id).state === "stale")) scanBlocksNear(bot, r, ids);
+  if (ids.some((id) => scanCachePeek(r, id, bot).state === "stale")) scanBlocksNear(bot, r, ids);
   const dTp = dist(bot.location, tp.loc); let best = null;
-  for (const id of ids) { const pk = scanCachePeek(r, id); if (pk.state !== "hit" || !pk.loc) continue; if (scanBanned(r, pk.loc, id, Date.now())) continue; if (r.workBan && isWorkBanned(r.workBan, pk.loc, id, Date.now())) continue; const d = dist(bot.location, pk.loc); if (!best || d < best.d) best = { loc: pk.loc, typeId: id, d }; }
+  for (const id of ids) { const pk = scanCachePeek(r, id, bot); if (pk.state !== "hit" || !pk.loc) continue; if (scanBanned(r, pk.loc, id, Date.now())) continue; if (r.workBan && isWorkBanned(r.workBan, pk.loc, id, Date.now())) continue; const d = dist(bot.location, pk.loc); if (!best || d < best.d) best = { loc: pk.loc, typeId: id, d }; }
   if (!best || best.d + 1.5 > dTp) return null;
   const k = `${best.loc.x},${best.loc.y},${best.loc.z}`;
   if (r.nearLogNoted !== k) { r.nearLogNoted = k; try { noteFail(bot, "mission:target_select_near", new Error(`${best.typeId} d=${best.d.toFixed(1)} < known ${dTp.toFixed(1)}`)); } catch {} }
@@ -8020,8 +8020,8 @@ function tickInitiative(bot, owner, r, ctx, scan, mode) {
   const inv = initiativeInv(bot);
   const seen = { animals: 0, trees: 0, crops: 0 };
   try { seen.animals = [...(scan?.animals || []), ...(scan?.animalsLos || [])].filter((x) => x && x.location && dist(bot.location, x.location) <= 16 && /(cow|pig|chicken|sheep|rabbit)$/.test(x.typeId)).length; } catch {}
-  try { if (LOG_BLOCK_IDS.some((id) => scanCachePeek(r, id).state === "stale")) scanBlocksNear(bot, r, LOG_BLOCK_IDS); seen.trees = LOG_BLOCK_IDS.filter((id) => { const pk = scanCachePeek(r, id); return pk.state === "hit" && pk.loc && dist(bot.location, pk.loc) <= 16; }).length; } catch {}
-  try { const crops = Object.keys(CROP_DROPS); if (crops.some((id) => scanCachePeek(r, id).state === "stale")) scanBlocksNear(bot, r, crops); seen.crops = crops.filter((id) => { const pk = scanCachePeek(r, id); return pk.state === "hit" && pk.loc && dist(bot.location, pk.loc) <= 12; }).length; } catch {}
+  try { if (LOG_BLOCK_IDS.some((id) => scanCachePeek(r, id, bot).state === "stale")) scanBlocksNear(bot, r, LOG_BLOCK_IDS); seen.trees = LOG_BLOCK_IDS.filter((id) => { const pk = scanCachePeek(r, id, bot); return pk.state === "hit" && pk.loc && dist(bot.location, pk.loc) <= 16; }).length; } catch {}
+  try { const crops = Object.keys(CROP_DROPS); if (crops.some((id) => scanCachePeek(r, id, bot).state === "stale")) scanBlocksNear(bot, r, crops); seen.crops = crops.filter((id) => { const pk = scanCachePeek(r, id, bot); return pk.state === "hit" && pk.loc && dist(bot.location, pk.loc) <= 12; }).length; } catch {}
   const dec = decideInitiative({ mode, enabled: en, busy, idleMs: now - r.idleSince, ownerPresent: true, ownerDist, danger: !!(ctx?.danger?.safetyNearestDist < 7 || ctx?.x?.bossNear), night: !!ctx?.env?.isNight, ownerHpPct, inv, seen, cool: r.initCool || {}, now });
   if (!dec) return false;
   r.initCool = { ...(r.initCool || {}), [dec.act]: now + (INIT_COOL_MS[dec.act] || 300000) };
@@ -8035,7 +8035,7 @@ function tickInitiative(bot, owner, r, ctx, scan, mode) {
       if (moved > 0) say(owner, bot, `${dec.say}（${nameOfItem(id)}×${moved}）`, true);
       return moved > 0;
     }
-    case "harvest_crops": { say(owner, bot, dec.say, false); const crop = Object.keys(CROP_DROPS).find((id) => scanCachePeek(r, id).state === "hit"); if (!crop) return false; startMission(bot, owner, r, mk("gather", crop, 8, null), false); if (r.mission) r.mission.order.initiative = true; return true; }
+    case "harvest_crops": { say(owner, bot, dec.say, false); const crop = Object.keys(CROP_DROPS).find((id) => scanCachePeek(r, id, bot).state === "hit"); if (!crop) return false; startMission(bot, owner, r, mk("gather", crop, 8, null), false); if (r.mission) r.mission.order.initiative = true; return true; }
     case "gather_food": { const a = [...(scan?.animals || []), ...(scan?.animalsLos || [])].filter((x) => x && x.location && /(cow|pig|chicken|sheep|rabbit)$/.test(x.typeId)).sort((x, y) => dist(bot.location, x.location) - dist(bot.location, y.location))[0]; if (!a) return false; say(owner, bot, dec.say, false); startMission(bot, owner, r, mk("hunt", a.typeId, dec.amount || 2, null), false); if (r.mission) r.mission.order.initiative = true; return true; }
     case "gather_logs": { say(owner, bot, dec.say, false); startMission(bot, owner, r, mk("gather", "log", dec.amount || 8, "原木"), false); if (r.mission) { r.mission.order.initiative = true; } return true; }
     case "gather_cobble": { say(owner, bot, dec.say, false); startMission(bot, owner, r, mk("gather", "minecraft:cobblestone", dec.amount || 16, "丸石"), false); if (r.mission) r.mission.order.initiative = true; if (r.longtask) r.longtask.initiative = true; return true; }
@@ -8964,7 +8964,7 @@ function isHuntStep(r) {
 //   表示と判定は status_menu.js (純粋)。ここでは既存の状態からスナップショットを作り、フォームを出し、中断を既存の「やめて」の経路へ渡す。
 //   権限: 既存の cb_owner (持ち主) 判定。持ち主以外には中断ボタンを出さず、押された時も実行側で判定し直す。
 function workSnapshotOf(bot, r) {
-  const snap = { advisor: null, longtask: null, mission: null, sustain: null, pending: !!r.pendingConditionOrder, moveText: null };
+const snap = { advisor: null, longtask: null, mission: null, sustain: null, pending: !!r.pendingConditionOrder, moveText: null }; if (r.buildPlan && typeof buildProgressReport === "function") { const bp = r.buildPlan; snap.build = { key: `build:${bp.name}:${bp.origin.x},${bp.origin.y},${bp.origin.z}`, text: (bp.userHold ? "一時停止中。 " : bp.conflictReview ? "建築先の確認待ち。 " : "") + buildProgressReport(bot, bp) }; } if (r.structureRun) snap.exploration = { key: `structure:${r.structureRun.startedAt}`, text: explorationStatus(r.structureRun) };
   try { if (r.advisorRun) snap.advisor = { id: r.advisorRun.id, label: (r.advisorRun.kinds || []).map((k) => localAdvisorActionLabels[k]).filter(Boolean).join("、") }; } catch {}
   try {
     const lt = r.longtask;
@@ -9014,7 +9014,7 @@ function openMenu(p, bot, note = "") {
 // 中断は既存の「やめて」の経路へ渡す (チャットと同じ処理)。提案実行は相談側の「やめて」、それ以外は GATE-CANCEL-3STATE-01。
 function cancelWorkViaChat(p, bot, r) {
   if (r.advisorRun) { handleLocalAdvisor(p, bot, r, "やめて", Date.now()); return; }
-  const mine = findBotEntity(p.id);
+  if (r.buildPlan && dp(bot, "cb_owner", "") === p.id) { if (r.longtask) abortLongTask(bot, null, r); cancelMission(bot, p, r, true); say(p, bot, "置いた分を残して、建築を中断しました。", true); return; } const mine = findBotEntity(p.id);
   if (!mine || mine.id !== bot.id) { say(p, bot, "……今は中断を受け付けられません。チャットで「やめて」と言ってください", true); return; }
   handleChatMessage(p, "やめて");
 }
@@ -9384,3 +9384,1463 @@ function tickDigUp(bot, r) {
   r.target = { x: p.x, y: p.y, z: p.z };
   return true;
 }
+
+// ---- (GPT 追加分: 行番号ピンを保つため末尾へ移動) ----
+// ---- moved block (元の 1384 行目付近) ----
+// Share approach selection across mining, placement and container access.
+function rememberExposedVein(bot, r, work) {
+  if (!work.typeId?.includes("_ore") && work.typeId !== "minecraft:ancient_debris") return;
+  try {
+    const dim = bot.dimension, now = Date.now();
+    const previous = r.veinDimension === dim.id ? r.veinCands || [] : [];
+    const { x, y, z } = work.loc;
+    const pos = { x: x + 0.5, y: y + 0.5, z: z + 0.5 };
+    const read = scanObsProvider(bot);
+    // Only the six faces exposed by the completed break can add candidates.
+    // 0-P S4 / FOV 第2単位: method:"dug" は掘削で露出した面6近傍だけ (掘ったセルの中心から見えるものに限る。見えていない鉱石は候補にしない)
+    const exposed = veinNeighbors(work.loc, work.typeId, (p) => read(p.x, p.y, p.z)).filter((candidate) =>
+      canObserve(read, pos, candidate.loc, { maxDist: 32 })
+    ).map((candidate) => ({ ...candidate, method: "dug", at: now }));
+    for (const candidate of filterBanned(exposed, r.mBanKey, r.mBanUntil, now)) {
+      try { noteSurveyObservation(dim.id, candidate.loc, candidate.typeId); } catch {}
+    }
+    const unbroken = previous.filter(({ loc }) => loc.x !== x || loc.y !== y || loc.z !== z);
+    r.veinCands = capVeinCands(filterBanned([...unbroken, ...exposed], r.mBanKey, r.mBanUntil, now), bot.location);
+    r.veinDimension = dim.id;
+  } catch {}
+}
+
+function interactionStand(bot, r, loc, mode, { reach, preferred, gate, variant = "", centerY = 0.5 }) {
+  const read = digBlockAt(bot);
+  const blocks = new Map();
+  const at = (p) => {
+    const id = `${p.x},${p.y},${p.z}`;
+    if (!blocks.has(id)) blocks.set(id, read(p.x, p.y, p.z));
+    return blocks.get(id);
+  };
+  const key = `${bot.dimension.id}:${mode}:${loc.x},${loc.y},${loc.z}:${variant}`;
+  const approaches = r.interactionApproaches ??= new Map();
+  const state = approaches.get(key) || { failed: new Map() };
+  approaches.delete(key);
+  approaches.set(key, state);
+  if (approaches.size > 16) approaches.delete(approaches.keys().next().value);
+  const now = Date.now();
+  const foot = (p) => ({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) });
+  const target = { x: loc.x + 0.5, y: loc.y + centerY, z: loc.z + 0.5 };
+  const standPoint = (p) => ({ x: p.x + 0.5, y: p.y, z: p.z + 0.5 });
+  const inspect = (p) => {
+    const point = standPoint(p);
+    if (dist(point, target) > reach) return null;
+    const feet = at(p), head = at({ ...p, y: p.y + 1 }), floor = at({ ...p, y: p.y - 1 });
+    if (!feet || !head || !floor?.solid || feet.solid || head.solid ||
+        [feet, head, floor].some((b) => b.liquid || /lava|magma|campfire|cactus|powder_snow|fire|sweet_berry_bush/.test(b.typeId))) return null;
+    if (gate) {
+      try { if (!gate((x, y, z) => at({ x, y, z }), point, p)) return null; }
+      catch { return null; }
+    }
+    const stamp = [feet.typeId, head.typeId, floor.typeId, at(loc)?.typeId];
+    for (const [dx, dz] of ACCESS.DIRS) {
+      const beside = at({ x: p.x + dx, y: p.y, z: p.z + dz })?.typeId;
+      if (beside === "minecraft:lava" || beside === "minecraft:flowing_lava") return null;
+      stamp.push(beside, at({ x: p.x + dx, y: p.y + 1, z: p.z + dz })?.typeId,
+        at({ x: p.x + dx, y: p.y - 1, z: p.z + dz })?.typeId);
+    }
+    return { point, stamp: stamp.join("|"), id: `${p.x},${p.y},${p.z}` };
+  };
+  if (state.active) {
+    const here = inspect(foot(state.active.point));
+    if (here && here.stamp === state.active.stamp) {
+      const distance = dist(bot.location, here.point);
+      if (distance < state.best - 0.5) { state.best = distance; state.progress = now; }
+      if (distance < 0.6 || now - state.progress < 7000) return here.point;
+      state.failed.set(here.id, { stamp: here.stamp, origin: { ...bot.location } });
+    }
+    state.active = null;
+  }
+  if (state.scanAt != null && now - state.scanAt < 900) return null;
+  state.scanAt = now;
+  const cells = [foot(bot.location)];
+  if (preferred) cells.push(foot(preferred));
+  for (const dy of [1, ...ACCESS.STAND_DY]) {
+    for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) {
+      cells.push({ x: loc.x + dx, y: loc.y + dy, z: loc.z + dz });
+    }
+  }
+  const score = (p) => dist(bot.location, standPoint(p)) + Math.abs(bot.location.y - p.y) * 0.5;
+  const preferredCell = preferred ? foot(preferred) : null;
+  const priority = (p) => preferredCell && p.x === preferredCell.x && p.y === preferredCell.y && p.z === preferredCell.z ? 0 : 1;
+  cells.sort((a, b) => priority(a) - priority(b) || score(a) - score(b));
+  for (const p of cells) {
+    const candidate = inspect(p);
+    if (!candidate) continue;
+    const failed = state.failed.get(candidate.id);
+    if (failed?.stamp === candidate.stamp && dist(failed.origin, bot.location) < 3) continue;
+    state.active = candidate;
+    state.progress = now;
+    state.best = dist(bot.location, candidate.point);
+    return candidate.point;
+  }
+  return null;
+}
+
+function miningStand(bot, r, w) {
+  const via = w.gateVia || "work";
+  return interactionStand(bot, r, w.loc, "dig", {
+    reach: WORK_REACH + 1, preferred: w.stand, variant: `${w.typeId}:${via}:${bestPickLevel(bot)}`,
+    gate: (read, point, feetCell) => evaluateDig(read, { ...point, y: point.y + 1.6 }, w.loc,
+      { reach: WORK_REACH, feetCell, via })?.action === "dig",
+  });
+}
+
+function containerUnloaded(bot, loc) {
+  try { return !bot.dimension.getBlock({ x: loc.x, y: loc.y, z: loc.z }); } catch { return true; }
+}
+
+function containerStand(bot, r, loc) {
+  return interactionStand(bot, r, loc, "container", {
+    reach: WITHDRAW_RANGE,
+    gate: (_read, point) => canObserve(scanObsProvider(bot), { ...point, y: point.y + 1.6 }, loc, { maxDist: WITHDRAW_RANGE + 1 }),
+  });
+}
+// ---- moved block (元の 3668 行目付近) ----
+function selectVeinTarget(bot, r, sources) {
+  try {
+    if (r.veinDimension && r.veinDimension !== bot.dimension.id) r.veinCands = [];
+    const blockSources = sources.filter((source) => source.kind === "block");
+    if (blockSources.length && r.veinCands?.length) {
+      const available = [], retained = [];
+      const now = Date.now();
+      for (const candidate of filterBanned(r.veinCands, r.mBanKey, r.mBanUntil, now)) {
+        let typeId;
+        try { typeId = bot.dimension.getBlock(candidate.loc)?.typeId; } catch {}
+        if (!typeId) { retained.push(candidate); continue; }
+        if (!veinSameResource(typeId, candidate.typeId)) continue;
+        retained.push(candidate);
+        if (blockSources.some((source) => veinSameResource(source.id, typeId))) {
+          available.push({ ...candidate, typeId });
+        }
+      }
+      r.veinCands = retained;
+      const candidates = r.workBan ? filterWorkBanned(available, r.workBan, now) : available;
+      return veinPickNearest(candidates, bot.location);
+    }
+  } catch {}
+  return null;
+}
+// ---- moved block (元の 4522 行目付近) ----
+const SUPPLY_TIMEOUT = 90000;
+
+function supplyChestCandidates(bot, r) {
+  const registry = r.warehouse;
+  const boxes = (registry?.stockRules || []).filter((entry) => entry.supply).flatMap((entry) => {
+    const key = canonicalKeyOf(registry, entry.key);
+    const [dim, coords] = key.split("|");
+    const [x, y, z] = (coords || "").split(",").map(Number);
+    const role = resolveRole(registry, key);
+    return dim === bot.dimension.id && !["excluded", "stale"].includes(role) && [x, y, z].every(Number.isFinite)
+      ? [{ dim, x, y, z }] : [];
+  }).sort((a, b) => dist(bot.location, a) - dist(bot.location, b));
+  const home = homeOf(bot);
+  if (home?.dim === bot.dimension.id && !boxes.some((box) => box.x === home.x && box.y === home.y && box.z === home.z)) {
+    const role = resolveRole(registry, warehouseKeyOf(home.dim, home.x, home.y, home.z));
+    if (!["excluded", "stale"].includes(role)) boxes.push({ x: home.x, y: home.y, z: home.z, dim: home.dim });
+  }
+  return boxes.slice(0, 6);
+}
+
+function nearbySupplyNeeds(bot, lt, item, count, forbidden) {
+  const counts = countInv(bot);
+  const legs = lt.legs?.slice(lt.legIdx, lt.legIdx + 3) || [];
+  const materials = {};
+  let smeltInput = 0;
+  for (const leg of legs) {
+    if (leg.type !== "craft" && leg.type !== "smelt") continue;
+    const remaining = shrinkLegToRemain(leg, countOfGroup(counts, leg.item));
+    if (!remaining) continue;
+    for (const [id, amount] of Object.entries(remaining.needs)) {
+      materials[id] = (materials[id] || 0) + amount;
+      if (leg.type === "smelt") smeltInput += amount;
+    }
+  }
+  if (smeltInput > 0) {
+    const burn = FUEL_FALLBACK.reduce((sum, [id, value]) => {
+      const members = id.startsWith("group:") ? (GROUPS[id] || []) : [id];
+      const reserved = members.reduce((total, member) => total + (materials[member] || 0), 0);
+      return sum + Math.max(0, countOfGroup(counts, id) + (item === id ? count : 0) - reserved) * value;
+    }, 0);
+    if (burn < smeltInput) {
+      const [coal, value] = FUEL_FALLBACK[0];
+      materials[coal] = Math.max(materials[coal] || 0, countOfGroup(counts, coal)) + Math.ceil((smeltInput - burn) / value);
+    }
+  }
+  if (legs.some((leg) => leg.type === "gather" && mineLegForLeg(leg, bot))) {
+    const torch = "minecraft:torch";
+    materials[torch] = Math.max(8, materials[torch] || 0);
+  }
+  return Object.entries(materials).flatMap(([id, amount]) => {
+    const have = countOfGroup(counts, id) + (id === item ? count : 0);
+    return id.startsWith("minecraft:") && amount > have && !forbidden?.includes(id)
+      ? [{ item: id, remaining: Math.min(64, amount - have) }] : [];
+  }).slice(0, 4);
+}
+
+function startSupplyRecovery(bot, owner, r, lt, item, count, type, forbidden) {
+  if (!item?.startsWith("minecraft:") || count <= 0 || forbidden?.includes(item)) return false;
+  const key = `${lt.legIdx}:${type}:${item}`;
+  if (lt.supplyTried?.includes(key)) return false;
+  const boxes = supplyChestCandidates(bot, r);
+  if (!boxes.length) return false;
+  lt.supplyTried = [...(lt.supplyTried || []), key].slice(-24);
+  lt.supplyRun = { item, count, type, boxes, extras: nearbySupplyNeeds(bot, lt, item, count, forbidden), index: 0, from: { ...bot.location, dim: bot.dimension.id }, stage: "fetch", startedAt: Date.now() };
+  saveLongTask(bot, r);
+  say(owner, bot, `${nameOfItem(item)}を${count}個、補給用の箱から探してきます。残りの作業は覚えています。`, true);
+  return true;
+}
+
+function tickSupplyRecovery(bot, owner, r, lt, ctx) {
+  const run = lt.supplyRun;
+  if (!run) return false;
+  if (safetyDanger(ctx)) return false;
+  const now = Date.now();
+  if (now - run.startedAt > SUPPLY_TIMEOUT || bot.dimension.id !== run.from.dim) {
+    lt.supplyRun = null;
+    saveLongTask(bot, r);
+    return false;
+  }
+  if (run.stage === "return") {
+    if (dist(bot.location, run.from) > 3) {
+      r.target = run.from; r.moveAct = "follow"; return true;
+    }
+    lt.supplyRun = null;
+    saveLongTask(bot, r);
+    return false;
+  }
+  const box = run.boxes[run.index];
+  if (!box || run.count <= 0) {
+    if (dist(bot.location, run.from) > 3) {
+      run.stage = "return"; run.startedAt = now; saveLongTask(bot, r); return true;
+    }
+    lt.supplyRun = null; saveLongTask(bot, r); return false;
+  }
+  const center = { x: box.x + 0.5, y: box.y + 0.5, z: box.z + 0.5 };
+  if (dist(bot.location, center) > WITHDRAW_RANGE) {
+    const approach = containerStand(bot, r, box);
+    if (approach || containerUnloaded(bot, box)) {
+      r.target = approach || center;
+      run.blockedSince = null;
+    } else {
+      r.target = { ...bot.location };
+      run.blockedSince ??= now;
+      if (now - run.blockedSince >= 1000) {
+        run.index++;
+        run.blockedSince = null;
+        saveLongTask(bot, r);
+      }
+    }
+    r.moveAct = "follow";
+    return true;
+  }
+  const result = runWithdraw(bot, r, { from: box, item: run.item, count: run.count });
+  run.count = Math.max(0, run.count - (result?.detail?.taken || 0));
+  run.blockedSince = null;
+  // Additional supplies may come from a box already on the route.
+  for (const extra of run.extras || []) {
+    if (extra.remaining <= 0 || (invOf(bot)?.emptySlotsCount ?? 0) <= (run.count > 0 ? 1 : 0)) continue;
+    if (isForbiddenWorkTarget(r.sessionForbids, extra.item, dropOfWorkTarget)) continue;
+    const taken = runWithdraw(bot, r, { from: box, item: extra.item, count: extra.remaining });
+    extra.remaining = Math.max(0, extra.remaining - (taken?.detail?.taken || 0));
+  }
+  run.index++;
+  saveLongTask(bot, r);
+  return true;
+}
+
+function holdForMissingStock(bot, owner, r, lt, item, amount) {
+  if (lt.initiative || lt.sustainToolRemake || !item) return false;
+  const counts = countInv(bot);
+  const have = countOfGroup(counts, lt.target);
+  const missing = Math.max(1, amount - countOfGroup(counts, item));
+  lt.waitForStock = { item, amount, at: Date.now() };
+  r.target = { ...bot.location };
+  saveLongTask(bot, r);
+  say(owner, bot, `${lt.name}は${have}/${lt.amount}個です。${nameOfItem(item)}を${missing}個渡してくれたら、同じ工程から続けます。`, true);
+  return true;
+}
+// ---- moved block (元の 7597 行目付近) ----
+
+import { advanceExploration, discoveryReport, explorationStatus, readExplorationLog, readExplorationRequest, restoreStructureCheckpoint, retryExplorationShore, startExploration, structureCheckpoint, STRUCTURES, updateExplorationLog } from "./structure_explore.js";
+import { advanceExplorationBoat, EXPLORATION_BOAT, findStructureVoyage, launchExplorationBoat, planExplorationBoat, replanExplorationLanding, returnExplorationVoyage, stopExplorationBoat } from "./structure_voyage.js";
+
+import { planStructureRoute, portalLeg, routeStep, scanTravelPortal, structureArrival, structureBlock } from "./structure_route.js";
+import { expeditionCell, expeditionRelay, gatewayCrossed, gatewaySide, radialCandidates } from "./structure_expedition.js";
+
+import { interiorLandmark, junctionTorchSpot } from "./structure_interior.js";
+
+const structureCell = (p) => ({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) });
+const structureCellKey = (p) => Object.values(structureCell(p)).join(",");
+
+function planStructureDetour(bot, run, goal, approach = false, portal = false, allowEdits = true) {
+  const banned = run.blockedSteps ??= new Set();
+  const accepts = approach ? (p) => structureArrival(bot.dimension, run.id, p, goal) : undefined;
+  const nether = bot.dimension.id === "minecraft:nether";
+  const opts = { banned, isSolid: solidOfTypeId, accepts, portal,
+    ...(nether && !portal ? { limit: 640, radius: 48 } : {}) };
+  let steps = planStructureRoute(bot.dimension, bot.location, goal, opts);
+  if (!steps && (approach || run.phase === "return") && allowEdits && run.edits < 18) {
+    const dig = approach && run.terrain === "deep" && bestPickLevel(bot) > 0 ? Math.min(18 - run.edits, 6) : 0;
+    const bridge = nether ? Math.min(4 - run.bridges, 18 - run.edits, structureBridgeBlocks(bot)) : 0;
+    if (dig > 0 || bridge > 0) steps = planStructureRoute(bot.dimension, bot.location, goal, { ...opts, dig, bridge, caveOnly: dig > 0, bankedBridge: nether });
+  }
+  if (!steps) return false;
+  run.walkRoute = { steps, at: Date.now(), portal };
+  return true;
+}
+
+const STRUCTURE_BRIDGE_BLOCKS = ["minecraft:cobblestone", "minecraft:cobbled_deepslate"];
+function pickStructureBridgeBlock(bot) {
+  const items = countInv(bot);
+  return STRUCTURE_BRIDGE_BLOCKS.find((id) => items[id] > 0);
+}
+function structureBridgeBlocks(bot) {
+  const items = countInv(bot);
+  return STRUCTURE_BRIDGE_BLOCKS.reduce((total, id) => total + (items[id] || 0), 0);
+}
+
+function markStructureJunction(bot, owner, r, run, previous, next) {
+  if (run.terrain !== "deep" || !["cave", "approach", "interior"].includes(run.phase)) return;
+  if ((run.torchesPlaced || 0) >= 12) return;
+  const here = bot.location;
+  const marked = run.torchJunctions ??= new Set();
+  const key = structureCellKey(here);
+  if (marked.has(key)) return;
+  const light = r.lastCtx?.x?.lightLevel;
+  if (!Number.isFinite(light) || light > 7) return;
+  const torches = countInv(bot)["minecraft:torch"] || 0;
+  if (torches <= 0 || isForbiddenWorkTarget(r.sessionForbids, "minecraft:torch", dropOfWorkTarget)) return;
+  const spot = junctionTorchSpot(bot.dimension, here, next, previous, solidOfTypeId);
+  if (!spot) return;
+  const gate = evaluatePlace(digBlockAt(bot), { ...here, y: here.y + 1.6 }, spot, {
+    reach: WORK_REACH, feetCell: structureCell(here), selfCells: bodyCells(here),
+    ownerCells: owner.dimension.id === bot.dimension.id ? bodyCells(owner.location) : [],
+    itemSolid: false, via: "torch",
+  });
+  if (gate.action !== "place") return;
+  marked.add(key);
+  if (placeTorch(bot, r, { x: { lightLevel: light, torchCount: torches } }, spot)) {
+    run.torchesPlaced = (run.torchesPlaced || 0) + 1;
+  }
+}
+
+function advanceStructureDetour(bot, owner, r, run) {
+  const route = run.walkRoute;
+  let step = route?.steps[0];
+  if (!step) return false;
+  const fail = () => {
+    run.blockedSteps.add(structureCellKey(step.target));
+    run.walkRoute = null;
+    r.target = { ...bot.location };
+    if (run.phase === "portal") {
+      run.portalState.excluded.add(structureCellKey(run.portalState.portal));
+      run.portalState.portal = null;
+    } else if (run.phase === "gateway") {
+      if (run.gateway.portal) run.gateway.excluded.add(expeditionCell(run.gateway.portal));
+      run.gateway.portal = null;
+      run.gateway.throwStand = null;
+    } else run.legSince = 0;
+    return true;
+  };
+  if (Date.now() - route.at > 6000) return fail();
+  if (dist(bot.location, step.target) < 0.74) {
+    route.steps.shift();
+    if (run.phase === "approach" || run.phase === "search" || run.phase === "cave" || run.phase === "interior") run.path.push({ ...bot.location });
+    route.at = Date.now();
+    step = route.steps[0];
+    if (!step) { run.walkRoute = null; return false; }
+    markStructureJunction(bot, owner, r, run, run.path?.at(-2), step.target);
+  }
+  if (run.phase === "guide" && dist(bot.location, owner.location) > 12) {
+    route.at = Date.now();
+    r.target = { ...bot.location };
+    return true;
+  }
+  const to = structureCell(step.target);
+  const edge = routeStep(bot.dimension, structureCell(bot.location), to, {
+    dig: !!step.dig && run.edits < 18,
+    caveOnly: !!step.dig && run.terrain === "deep",
+    bridge: step.place ? Math.min(4 - run.bridges, structureBridgeBlocks(bot)) : 0,
+    bankedBridge: !!step.place,
+    portal: route.portal,
+  }, solidOfTypeId);
+  if (!edge) return fail();
+  if (edge.dig?.length || edge.place) {
+    r.target = { ...bot.location };
+    if (edge.dig?.length) {
+      const c = edge.dig[0];
+      if (breakForPath(bot, r, c, { via: "structure_route" })) {
+        run.edits++;
+        route.at = Date.now();
+      } else if (r.lastDigHold?.why !== "body_breaking") return fail();
+    } else {
+      const material = pickStructureBridgeBlock(bot);
+      const c = edge.place;
+      if (!material || lavaNear(bot.dimension, c) || isForbiddenWorkTarget(r.sessionForbids, material, dropOfWorkTarget)) return fail();
+      const here = bot.location;
+      const gate = evaluatePlace(digBlockAt(bot), { ...here, y: here.y + 1.6 }, c, {
+        reach: WORK_REACH, feetCell: structureCell(here), selfCells: bodyCells(here),
+        ownerCells: owner.dimension.id === bot.dimension.id ? bodyCells(owner.location) : [],
+        itemSolid: true, via: "build",
+      });
+      if (gate.action !== "place" || !takeFromInv(bot, material, 1)) return fail();
+      try { bot.dimension.getBlock(c).setType(material); } catch {
+        const inv = invOf(bot);
+        if (!inv || addTo(inv, material, 1) > 0) bot.dimension.spawnItem(new ItemStack(material, 1), here);
+        return fail();
+      }
+      run.edits++;
+      run.bridges++;
+      route.at = Date.now();
+    }
+    return true;
+  }
+  if (!route.portal && !routeStep(bot.dimension, to, structureCell(bot.location), {}, solidOfTypeId)) return fail();
+  r.target = step.target;
+  r.moveAct = "follow";
+  return true;
+}
+
+function structureGatewayState(bot, side, returnText) {
+  const here = { ...bot.location };
+  const heading = (Math.round(Math.atan2(-here.x, here.z) / (Math.PI / 4)) + 8) % 8;
+  return { side, origin: here, cursor: 0, excluded: new Set(), portal: null, returnText,
+    relay: { origin: here, heading, range: side === "outer" ? 115 : 36, terrain: "land", reached: [] },
+    nextRelay: null, relayAt: 0 };
+}
+
+function enterStructureGateway(bot, r, gateway) {
+  const sim = r.body?.sim;
+  const pearl = "minecraft:ender_pearl";
+  const inventory = sim && invOf(sim);
+  if (!inventory || typeof sim.lookAtBlock !== "function" || typeof sim.useItemInSlot !== "function") return "unavailable";
+  const slot = Array.from({ length: Math.min(inventory.size, 9) }, (_, index) => index)
+    .find((index) => !inventory.getItem(index));
+  // The first crossing always keeps one pearl available for the return gateway.
+  const reserve = r.structureRun?.gateway?.side === "outer" ? 1 : 0;
+  if (slot === undefined || (countInv(bot)[pearl] || 0) <= reserve || !takeFromInv(bot, pearl, 1)) return "unavailable";
+  let handed = false;
+  try {
+    sim.lookAtBlock(gateway);
+    inventory.setItem(slot, new ItemStack(pearl, 1));
+    handed = true;
+    return sim.useItemInSlot(slot) ? "thrown" : "blocked";
+  } catch (err) {
+    noteFail(bot, "structure:gateway", err);
+    return "blocked";
+  } finally {
+    // Once handed over, the existing SimulatedPlayer inventory transfer returns an unused pearl.
+    if (!handed) {
+      const container = invOf(bot);
+      if (!container || addTo(container, pearl, 1) > 0) bot.dimension.spawnItem(new ItemStack(pearl, 1), bot.location);
+    }
+  }
+}
+
+function tickStructureGateway(bot, player, r, run, now) {
+  const state = run.gateway;
+  const here = bot.location;
+  const dim = bot.dimension;
+  if (gatewayCrossed(state.transitFrom, here, state.side)) {
+    if (state.returnText) {
+      if (player.dimension.id === dim.id) {
+        finishStructureExploration(player, bot, r, "ゲートウェイで中央島に戻りました。" + state.returnText);
+      } else {
+        const leg = portalLeg(dim.id, player.dimension.id);
+        if (!leg) { finishStructureExploration(player, bot, r, state.returnText); return true; }
+        r.structureRun = { ...run, gateway: null, phase: "portal", walkRoute: null, deadline: now + 150000,
+          portalState: { destination: player.dimension.id, ownerOrigin: player.dimension.id,
+            returnText: state.returnText, origin: { ...here }, leg, cursor: 0, excluded: new Set(), portal: null } };
+      }
+    } else {
+      const next = startExploration(run.travelRequest, {
+        dimension: dim.id, ownerId: player.id, here, owner: here, log: explorationLog(bot, r, player.id), now,
+      });
+      if (!next.run) { finishStructureExploration(player, bot, r, next.text); return true; }
+      r.structureRun = { ...next.run, offWorld: player.dimension.id !== dim.id, crossedGateway: true, edits: 0, bridges: 0 };
+      say(player, bot, "外縁島に着きました。エンドシティの探索を再開します。", true);
+    }
+    r.target = { ...here };
+    return true;
+  }
+  if (now >= run.deadline || (state.transitFrom && now - state.thrownAt > 8000 && !hasItem(bot, "minecraft:ender_pearl"))) {
+    finishStructureExploration(player, bot, r, (state.returnText || "") + "使えるエンドゲートウェイを通れませんでした。");
+    return true;
+  }
+  if (state.transitFrom) {
+    if (now - state.thrownAt <= 8000) return true;
+    state.transitFrom = null;
+    state.excluded.add(expeditionCell(state.portal));
+    state.portal = null;
+    state.throwStand = null;
+  }
+  if (state.portal && structureBlock(dim, state.portal) !== "minecraft:end_gateway") {
+    state.excluded.add(expeditionCell(state.portal));
+    state.portal = null;
+    state.throwStand = null;
+    run.walkRoute = null;
+  }
+  if (advanceStructureDetour(bot, player, r, run)) return true;
+  if (state.portal && state.throwStand && dist(here, state.throwStand) < 1.1) {
+    const result = enterStructureGateway(bot, r, state.portal);
+    if (result === "unavailable") {
+      finishStructureExploration(player, bot, r, (state.returnText || "") + "ゲートウェイを通るには、投げられる身体とエンダーパールが必要です。外縁島へ出るときは帰りの分を含めて2個必要です。");
+      return true;
+    }
+    if (result === "thrown") {
+      state.transitFrom = { ...here };
+      state.thrownAt = now;
+      r.target = { ...here };
+      return true;
+    }
+    state.excluded.add(expeditionCell(state.portal));
+    state.portal = null;
+    state.throwStand = null;
+  }
+  if (state.nextRelay) {
+    if (dist(here, state.nextRelay) <= 2 || now - state.relayAt > 13000) {
+      if (dist(here, state.nextRelay) <= 2) state.relay.reached.push({ ...here });
+      state.origin = { ...here };
+      state.cursor = 0;
+      state.nextRelay = null;
+    } else {
+      r.target = state.nextRelay;
+      r.moveAct = "follow";
+      return true;
+    }
+  }
+  const sample = scanTravelPortal(dim, state.origin, ["minecraft:end_gateway"], state.cursor, state.excluded);
+  state.cursor = sample.cursor;
+  if (sample.portal) {
+    const gate = sample.portal;
+    const center = { x: gate.x + 0.5, y: gate.y + 0.5, z: gate.z + 0.5 };
+    for (const probe of radialCandidates(center, here, [2, 3, 4])) {
+      const stand = structureAccessStand(bot, probe);
+      if (!stand || dist(stand, center) > 5) continue;
+      const eye = { ...stand, y: stand.y + 1.62 };
+      const steps = Math.ceil(dist(eye, center) * 8);
+      const clear = Array.from({ length: steps }, (_, step) => {
+        const t = step / steps;
+        return structureBlock(dim, { x: eye.x + (center.x - eye.x) * t, y: eye.y + (center.y - eye.y) * t,
+          z: eye.z + (center.z - eye.z) * t });
+      }).every((id) => ["minecraft:air", "minecraft:cave_air", "minecraft:end_gateway"].includes(id));
+      if (!clear || (dist(here, stand) >= 1.1 && !planStructureDetour(bot, run, stand))) continue;
+      state.portal = gate;
+      state.throwStand = stand;
+      return true;
+    }
+    state.excluded.add(expeditionCell(gate));
+  }
+  if (sample.done) {
+    state.nextRelay = expeditionRelay(state.relay, here, (point) => structureAccessStand(bot, point));
+    state.relayAt = now;
+    if (!state.nextRelay) finishStructureExploration(player, bot, r, (state.returnText || "") + "周囲に通れるエンドゲートウェイがありませんでした。");
+  }
+  r.target = { ...here };
+  return true;
+}
+
+function tickStructurePortal(bot, player, r, run, now) {
+  const dim = bot.dimension;
+  const state = run.portalState;
+  if (dim.id !== run.dimension) {
+    if (dim.id !== state.leg.to) {
+      finishStructureExploration(player, bot, r, "ポータルの転送先が想定と違ったので、探索を中断しました。");
+      return true;
+    }
+    if (dim.id === state.destination) {
+      if (state.returnText) {
+        finishStructureExploration(player, bot, r, `ポータルを通って戻りました。${state.returnText}`);
+        return true;
+      }
+      if (run.id === "end_city" && gatewaySide(bot.location) === "central") {
+        r.structureRun = { ...run, dimension: dim.id, phase: "gateway", walkRoute: null,
+          gateway: structureGatewayState(bot, "outer"), deadline: now + 540000 };
+        say(player, bot, "中央島に着きました。外縁島へ通じるゲートウェイを探します。", true);
+        return true;
+      }
+      const next = startExploration(run.travelRequest, {
+        dimension: dim.id, ownerId: player.id, here: bot.location, owner: bot.location,
+        log: explorationLog(bot, r, player.id), now,
+      });
+      if (!next.run) { finishStructureExploration(player, bot, r, next.text); return true; }
+      r.structureRun = { ...next.run, offWorld: state.ownerOrigin !== dim.id, edits: 0, bridges: 0 };
+      r.target = { ...bot.location };
+      say(player, bot, "目的の次元に着いたので、構造物の探索を再開します。", true);
+      return true;
+    }
+    state.leg = portalLeg(dim.id, state.destination);
+    state.origin = { ...bot.location };
+    state.cursor = 0;
+    state.excluded.clear();
+    state.portal = null;
+    state.enteredAt = null;
+    run.walkRoute = null;
+    run.blockedSteps = new Set();
+    run.dimension = dim.id;
+    run.deadline = now + 150000;
+  }
+  if (now >= run.deadline) {
+    finishStructureExploration(player, bot, r, (state.returnText || "") + "使える起動済みポータルまで到達できませんでした。");
+    return true;
+  }
+  if (state.portal && !state.leg.ids.includes(structureBlock(dim, state.portal))) {
+    state.excluded.add(structureCellKey(state.portal));
+    state.portal = null;
+    run.walkRoute = null;
+  }
+  if (!state.portal) {
+    const sample = scanTravelPortal(dim, state.origin, state.leg.ids, state.cursor, state.excluded);
+    state.cursor = sample.cursor;
+    if (!sample.portal) {
+      if (sample.done) finishStructureExploration(player, bot, r, (state.returnText || "") + "周囲に起動済みポータルが見つかりませんでした。");
+      return true;
+    }
+    state.portal = sample.portal;
+    state.enteredAt = null;
+    if (!planStructureDetour(bot, run, state.portal, false, true) &&
+        dist(bot.location, { ...state.portal, x: state.portal.x + 0.5, z: state.portal.z + 0.5 }) > 1.5) {
+      state.excluded.add(structureCellKey(state.portal));
+      state.portal = null;
+      return true;
+    }
+  }
+  if (advanceStructureDetour(bot, player, r, run)) return true;
+  state.enteredAt ??= now;
+  if (now - state.enteredAt > 10000) {
+    state.excluded.add(structureCellKey(state.portal));
+    state.portal = null;
+    return true;
+  }
+  r.target = { x: state.portal.x + 0.5, y: state.portal.y, z: state.portal.z + 0.5 };
+  r.moveAct = "follow";
+  return true;
+}
+
+function returnExplorationBoatItem(bot) {
+  const cont = invOf(bot);
+  if (!cont || addTo(cont, EXPLORATION_BOAT, 1) > 0) {
+    bot.dimension.spawnItem(new ItemStack(EXPLORATION_BOAT, 1), bot.location);
+  }
+}
+
+function tryStructureVoyage(bot, r, run) {
+  const dim = bot.dimension;
+  const sim = r.body?.sim;
+  const foot = structureCell(bot.location);
+  const route = dryStandOk(dim, foot.x, foot.y, foot.z) && findStructureVoyage(dim, bot.location, run.record.found);
+  run.retryShore = !route;
+  if (!route) return "ボートで安全に通れる水面は見つかりませんでした。";
+  if (!sim) return "今はボートに乗るための身体を使えません。";
+  try {
+    const inv = countInv(bot);
+    const tableLeg = { type: "craft", station: "table" };
+    const forbidden = recomputeForbiddenIds([], r.sessionForbids, "craft");
+    const tableNearby = !inv[EXPLORATION_BOAT] && !inv["minecraft:crafting_table"] && ensureStation(bot, r, tableLeg);
+    const plan = planExplorationBoat(inv, tableNearby, forbidden);
+    if (plan.reason) return `${plan.reason}。岸から確認した位置を報告します。`;
+    for (const leg of plan.steps) {
+      if (leg.station === "table" && !ensureStation(bot, r, leg)) return "岸で作業台を使える場所がありません。";
+      const outcome = executeCraftLeg(invOf(bot), leg);
+      if (!outcome.ok) {
+        noteFail(bot, "structure:boat_craft", new Error(JSON.stringify(outcome)));
+        return "ボートを作れませんでした。岸から確認した位置を報告します。";
+      }
+    }
+    const voyage = launchExplorationBoat({
+      dim, sim, route,
+      consume: () => takeFromInv(bot, EXPLORATION_BOAT, 1),
+      refund: () => returnExplorationBoatItem(bot),
+      noteError: (err) => noteFail(bot, "structure:boat_launch", err),
+    });
+    if (!voyage) {
+      run.retryShore = true;
+      return "ボートを安全に出せませんでした。";
+    }
+    r.structureBoat = voyage;
+    voyage.landing = { shore: { ...bot.location }, dock: route.launch };
+    run.launchShore = { ...bot.location };
+    run.voyage = true;
+    r.target = { ...bot.location };
+    return plan.steps.length ? "海にあるようです。ボートを作ったので、水面から近くを調べます。" : "持ってきたボートで水面から近くを調べます。";
+  } catch (err) {
+    noteFail(bot, "structure:boat_prepare", err);
+    return "ボートを準備できませんでした。岸から確認した位置を報告します。";
+  } finally {
+    pickUpPlacedStation(bot, r);
+  }
+}
+
+function tickStructureBoat(bot, r) {
+  const voyage = r.structureBoat;
+  if (!voyage) return;
+  const run = r.structureRun;
+  const owner = run ? getPlayer(run.ownerId) : null;
+  if (run && !owner) {
+    run.pauseOnLanding = true;
+    voyage.noMoreDives = true;
+    if (voyage.dive) voyage.dive.up = true;
+    else if (!voyage.returning) returnExplorationVoyage(voyage);
+  }
+  const result = run && (!owner || owner.dimension.id === bot.dimension.id || run.offWorld) && r.body?.sim?.id === voyage.sim.id ?
+    advanceExplorationBoat(voyage, bot.dimension, system.currentTick, run.record && { id: run.id, found: run.record.found, entranceOnly: run.shipEntranceOnly }) : "interrupted";
+  if (result === "scouted" && owner) {
+    say(owner, bot, "船の開口部を下見しました。息を整えてから同じ口で入ります。", true);
+  }
+  if (["sailing", "observed", "diving", "scouted", "breathing"].includes(result)) {
+    if (result === "observed") {
+      run.observedFromBoat = true;
+      if (run.stopAfterDive && owner) finishStructureExploration(owner, bot, r, "浮上して探索を中止しました。ボートはその場にあります。");
+    }
+    return;
+  }
+  if (result === "blocked" && !voyage.returning) {
+    returnExplorationVoyage(voyage);
+    return;
+  }
+  if (result === "blocked" && (voyage.replans ?? 0) < 3) {
+    voyage.replans = (voyage.replans ?? 0) + 1;
+    const here = voyage.boat.location;
+    const shore = voyage.landing?.shore || run.launchShore;
+    const candidates = radialCandidates({ ...here, y: bot.location.y }, shore, [5, 10, 16, 22])
+      .map((p) => structureAccessStand(bot, p)).filter(Boolean);
+    const unique = [...new Map(candidates.map((p) => [expeditionCell(p), p])).values()];
+    if (replanExplorationLanding(voyage, bot.dimension, unique)) return;
+  }
+  stopExplorationBoat(voyage);
+  r.structureBoat = null;
+  if (!run) return;
+  run.voyage = false;
+  if (result !== "docked") {
+    const text = "水上の経路が塞がれたか、乗船を続けられませんでした。ボートはその場に残します。";
+    if (owner) finishStructureExploration(owner, bot, r, text);
+    else pauseStructureExpedition(bot, r);
+    return;
+  }
+  // The boat remains alongside the landing for reuse by the player.
+  const voyageReport = run.observedFromBoat ? "ボートで現地の水面まで行き、岸に戻りました。ボートは着岸地点にあります。" :
+    "水上の経路を通れなかったので岸に戻りました。ボートは着岸地点にあります。";
+  if (voyage.submerged && run.record) {
+    run.record = { ...run.record, reached: true, submerged: true,
+      ...(voyage.surfaced ? { surfaced: voyage.surfaced } : {}),
+      ...(voyage.scout ? { shipOpening: voyage.scout.opening } : {}),
+      ...(voyage.entered ? { shipInside: voyage.scout.inside } : {}) };
+    saveStructureDiscovery(bot, r, run.ownerId, run.record);
+    run.message = discoveryReport(run);
+  }
+  const now = Date.now();
+  run.landing = { target: voyage.landing?.shore || run.launchShore, deadline: now + 14000, report: voyageReport };
+  run.deadline = now + 150000;
+}
+
+
+function explorationLog(bot, r, ownerId) {
+  if (r.explorationLog?.ownerId === ownerId) return r.explorationLog.records;
+  let records = [], checkpoint;
+  try {
+    const stored = JSON.parse(dp(bot, "cb_structure_log", ""));
+    if (stored.v === 1 && stored.ownerId === ownerId) {
+      records = readExplorationLog(stored.records);
+      checkpoint = stored.checkpoint;
+    }
+  } catch {}
+  r.explorationLog = { ownerId, records, checkpoint };
+  return records;
+}
+
+function saveStructureDiscovery(bot, r, ownerId, record) {
+  const records = updateExplorationLog(explorationLog(bot, r, ownerId), record);
+  r.explorationLog.records = records;
+  writeStructureLog(bot, r);
+}
+
+function writeStructureLog(bot, r) {
+  const { ownerId, records, checkpoint } = r.explorationLog;
+  dps(bot, "cb_structure_log", JSON.stringify({ v: 1, ownerId, records, checkpoint }));
+}
+
+function noteStructureCheckpoint(bot, r, force = false) {
+  const run = r.structureRun;
+  const here = bot.location;
+  const foot = structureCell(here);
+  if (!run || r.structureBoat) return;
+  if (dryStandOk(bot.dimension, foot.x, foot.y, foot.z)) run.safePoint = { ...here };
+  else if (!force || !run.safePoint) return;
+  if (!force && Date.now() - (run.checkpointAt || 0) < 15000) return;
+  const checkpoint = structureCheckpoint(run);
+  if (!checkpoint) return;
+  run.checkpointAt = Date.now();
+  explorationLog(bot, r, run.ownerId);
+  r.explorationLog.checkpoint = checkpoint;
+  writeStructureLog(bot, r);
+}
+
+function pauseStructureExpedition(bot, r) {
+  if (!r.structureRun || r.structureRun.paused) return;
+  r.structureRun.paused = true;
+  r.structureRun.walkRoute = null;
+  r.target = { ...bot.location };
+  r.moveAct = "stay_anchor";
+  noteStructureCheckpoint(bot, r, true);
+}
+
+function tickStructureOffline(bot, r) {
+  const run = r.structureRun;
+  if (r.structureBoat || run.paused) return;
+  if (run.landing && Date.now() < run.landing.deadline && !completeStructureLanding(bot, r)) {
+    r.target = run.landing.target;
+    r.moveAct = "follow";
+    return;
+  }
+  run.pauseOnLanding = false;
+  pauseStructureExpedition(bot, r);
+}
+
+function completeStructureLanding(bot, r) {
+  const run = r.structureRun;
+  const landing = run.landing;
+  const foot = structureCell(bot.location);
+  if (!landing || dist(bot.location, landing.target) > 1.4 ||
+      !dryStandOk(bot.dimension, foot.x, foot.y, foot.z)) return false;
+  run.landing = null;
+  if (run.record) {
+    const here = { ...bot.location };
+    const oldPath = run.record.path || [];
+    run.record = { ...run.record, landing: here, approach: here,
+      path: dist(here, run.launchShore) < 4 ? oldPath : [] };
+    saveStructureDiscovery(bot, r, run.ownerId, run.record);
+    run.message = discoveryReport(run);
+  }
+  return true;
+}
+
+function structureChunkReady(dim, point) {
+  try { return dim.isChunkLoaded?.(point) !== false; } catch { return false; }
+}
+
+function restoreStructureTransit(bot, ownerId, saved, now) {
+  if (!saved || saved.dimension !== bot.dimension.id || !saved.here || dist(bot.location, saved.here) > 6) return null;
+  const feature = STRUCTURES.get(saved.id);
+  if (!feature || !["portal", "gateway"].includes(saved.phase)) return null;
+  const base = { id: saved.id, label: feature.label, dimension: saved.dimension, ownerId,
+    startedAt: now, phase: saved.phase, travelRequest: saved.travelRequest, edits: 0, bridges: 0 };
+  const excluded = new Set(Array.isArray(saved.excluded) ? saved.excluded.filter((id) => typeof id === "string").slice(-96) : []);
+  if (saved.phase === "gateway" && ["outer", "central"].includes(saved.side)) {
+    const gateway = structureGatewayState(bot, saved.side, saved.returnText);
+    gateway.excluded = excluded;
+    return { ...base, gateway };
+  }
+  const leg = portalLeg(saved.dimension, saved.destination);
+  if (!leg) return null;
+  return { ...base, portalState: { destination: saved.destination, ownerOrigin: saved.ownerOrigin,
+    returnText: saved.returnText, origin: { ...bot.location }, leg, cursor: 0, excluded, portal: null } };
+}
+
+function resumeStructureExpedition(player, bot, r, now) {
+  if (r.structureRun && !r.structureRun.paused) return "今の遠征を続けています。";
+  if (r.mission?.status === "active" || advisorBusy(r) || r.advisorRun || r.work) return "今の作業を終えてから再開してください。";
+  explorationLog(bot, r, player.id);
+  const current = r.structureRun?.ownerId === player.id ? r.structureRun : null;
+  const saved = r.explorationLog.checkpoint;
+  const run = current || restoreStructureTransit(bot, player.id, saved, now) || restoreStructureCheckpoint(saved, {
+    here: bot.location, dimension: bot.dimension.id, ownerId: player.id, now,
+  });
+  if (!run || run.dimension !== bot.dimension.id) return "この場所から再開できる遠征の記録がありません。";
+  if (!structureChunkReady(bot.dimension, run.target || bot.location)) {
+    return "進む先がまだ読み込まれていません。読み込まれたら「続き」と頼んでください。";
+  }
+  run.paused = false;
+  run.deadline = now + (run.range > 112 || run.phase === "gateway" ? 540000 : 150000);
+  if (run.shoreDeadline) run.shoreDeadline = run.deadline;
+  run.legSince = now;
+  run.bestDistance = Infinity;
+  run.returnBlocked = new Set();
+  run.checkedOutbound = undefined;
+  r.structureRun = run;
+  return "保存した地点から遠征を再開します。";
+}
+
+function finishStructureExploration(player, bot, r, text) {
+  const run = r.structureRun;
+  if (r.structureBoat) {
+    stopExplorationBoat(r.structureBoat);
+    r.structureBoat = null;
+  }
+  r.structureRun = null;
+  if (run.phase !== "guide" && r.explorationLog?.ownerId === run.ownerId && r.explorationLog.checkpoint) {
+    r.explorationLog.checkpoint = undefined;
+    writeStructureLog(bot, r);
+  }
+  r.target = { ...bot.location };
+  r.moveAct = "stay_anchor";
+  if (run.phase !== "guide") r.lastStructureSearch = { id: run.id, dimension: run.dimension, heading: run.heading, ownerId: run.ownerId };
+  if (r.initYieldedAct) {
+    const cooldowns = { ...r.initCool };
+    delete cooldowns[r.initYieldedAct];
+    r.initCool = cooldowns;
+    r.initLastAt = 0;
+    r.initYieldedAct = null;
+  }
+  say(player, bot, text, true);
+}
+
+function handleStructureExploration(player, bot, r, raw, now) {
+  const active = r.structureRun?.ownerId === player.id;
+  const request = readExplorationRequest(raw, active);
+  if (!request) return false;
+  if (request.kind === "resume" || (request.resume && !request.id && active && r.structureRun.paused)) {
+    say(player, bot, resumeStructureExpedition(player, bot, r, now), true);
+  } else if (request.kind === "pause") {
+    if (r.structureBoat) {
+      r.structureRun.pauseOnLanding = true;
+      r.structureBoat.noMoreDives = true;
+      if (r.structureBoat.dive) r.structureBoat.dive.up = true;
+      else if (!r.structureBoat.returning) returnExplorationVoyage(r.structureBoat);
+      say(player, bot, "先に岸へ戻ってから遠征を一時停止します。", true);
+    } else {
+      pauseStructureExpedition(bot, r);
+      say(player, bot, "遠征を一時停止しました。「続き」で再開できます。", true);
+    }
+  } else if (request.kind === "stop") {
+    if (r.structureBoat?.dive) {
+      r.structureBoat.dive.up = true;
+      r.structureBoat.noMoreDives = true;
+      r.structureRun.stopAfterDive = true;
+      say(player, bot, "中止します。まず水面まで浮上します。", true);
+    } else finishStructureExploration(player, bot, r, "構造物の探索・案内を中止しました。");
+  } else if (request.kind === "status") {
+    say(player, bot, explorationStatus(active ? r.structureRun : null), true);
+  } else if (request.kind === "list") {
+    const records = explorationLog(bot, r, player.id).slice(-8).reverse();
+    const lines = records.map(({ id, dimension, found }) =>
+      `${STRUCTURES.get(id).label}（${dimension.replace("minecraft:", "")}） X ${Math.floor(found.x)}、Y ${Math.floor(found.y)}、Z ${Math.floor(found.z)}`);
+    say(player, bot, lines.length ? lines.join("\n") : "構造物の発見記録はまだありません。", true);
+  } else if (request.kind === "clarify") {
+    say(player, bot, request.text, true);
+  } else if (r.structureRun || r.advisorRun || r.returnLatch || r.work || r.tunnelExiting || advisorBusy(r)) {
+    say(player, bot, "今の作業が終わってから、もう一度頼んでください。「やめて」で中止できます。", true);
+  } else if (player.dimension.id !== bot.dimension.id) {
+    say(player, bot, "リゼと同じ次元で探索を頼んでください。", true);
+  } else if (request.kind === "search" && typeof bot.dimension.getGeneratedStructures !== "function") {
+    say(player, bot, "このワールドでは構造物情報を読み取れません。対応する統合版と Beta APIs が必要です。", true);
+  } else {
+    const unsafe = advisorSafety(buildContext(bot, player).ctx);
+    if (unsafe) {
+      say(player, bot, `${unsafe}、今は探索・案内に出られません。`, true);
+      return true;
+    }
+    const feature = request.kind === "search" && STRUCTURES.get(request.id);
+    const dim = bot.dimension.id;
+    if (feature && !feature.dimensions.includes(dim)) {
+      const destination = feature.dimensions[0];
+      const leg = portalLeg(dim, destination);
+      if (leg) {
+        yieldInitiativeForAdvisor(player, bot, r);
+        r.structureRun = { id: feature.id, label: feature.label, dimension: dim, ownerId: player.id,
+          startedAt: now, deadline: now + 150000, phase: "portal", travelRequest: request,
+          edits: 0, bridges: 0, portalState: { destination, ownerOrigin: player.dimension.id,
+            origin: { ...bot.location }, leg, cursor: 0, excluded: new Set(), portal: null } };
+        say(player, bot, "行き先の次元へ通じる、起動済みポータルを探します。", true);
+        return true;
+      }
+    }
+    if (feature?.id === "end_city" && dim === "minecraft:the_end" && gatewaySide(bot.location) === "central") {
+      yieldInitiativeForAdvisor(player, bot, r);
+      r.structureRun = { id: feature.id, label: feature.label, dimension: dim, ownerId: player.id,
+        startedAt: now, deadline: now + 540000, phase: "gateway", travelRequest: request,
+        edits: 0, bridges: 0, gateway: structureGatewayState(bot, "outer") };
+      say(player, bot, "外縁島へ通じるエンドゲートウェイを探します。", true);
+      return true;
+    }
+    const result = startExploration(request, {
+      dimension: bot.dimension.id, ownerId: player.id, here: bot.location, owner: player.location,
+      log: explorationLog(bot, r, player.id), previous: r.lastStructureSearch?.ownerId === player.id ? r.lastStructureSearch : null, now,
+    });
+    if (result.run) {
+      yieldInitiativeForAdvisor(player, bot, r);
+      r.structureRun = { ...result.run, edits: 0, bridges: 0 };
+    }
+    say(player, bot, result.text, true);
+  }
+  return true;
+}
+
+function structureAccessStand(bot, point) {
+  const dim = bot.dimension;
+  const { x, z } = structureCell(point);
+  const y = Math.floor(groundY(dim, x, z, bot.location.y, bot.location.y));
+  if (dryStandOk(dim, x, y, z)) return { x: x + 0.5, y, z: z + 0.5 };
+  return findDryStand(dim, { x, y, z }, 2);
+}
+
+function chooseStructureShore(bot, found, tried) {
+  if (tried.size >= 8) return null;
+  const here = bot.location;
+  const dim = bot.dimension;
+  const foot = structureCell(here);
+  if (!tried.has(expeditionCell(here)) && dryStandOk(dim, foot.x, foot.y, foot.z) &&
+      findStructureVoyage(dim, here, found)) return { ...here };
+  const probes = new Set();
+  let planned = 0;
+  for (const candidate of radialCandidates(here, found, [5, 10, 16, 22])) {
+    const stand = structureAccessStand(bot, candidate);
+    if (!stand) continue;
+    const key = expeditionCell(stand);
+    if (tried.has(key) || probes.has(key) || dist(stand, here) < 2) continue;
+    if (Math.hypot(stand.x - found.x, stand.z - found.z) > 24) continue;
+    probes.add(key);
+    if (findStructureVoyage(dim, stand, found)) return stand;
+    if (++planned >= 12) break;
+  }
+  return null;
+}
+
+function chooseStructureCave(bot, found, tried) {
+  const dim = bot.dimension;
+  const here = bot.location;
+  if (here.y - found.y < 4 || tried.size >= 12) return null;
+  const candidates = [];
+  for (const probe of radialCandidates(here, found, [5, 10, 16, 22])) {
+    const cell = structureCell(probe);
+    for (let depth = 2; depth <= 12; depth += 2) {
+      const y = Math.floor(here.y) - depth;
+      const point = { x: cell.x + 0.5, y, z: cell.z + 0.5 };
+      if (tried.has(expeditionCell(point)) || !dryStandOk(dim, cell.x, y, cell.z)) continue;
+      let covered = false;
+      for (let up = 2; up <= 6; up++) {
+        const block = structureBlock(dim, { x: cell.x, y: y + up, z: cell.z });
+        if (block && solidOfTypeId(block)) { covered = true; break; }
+      }
+      if (covered) candidates.push(point);
+    }
+  }
+  candidates.sort((a, b) => dist(a, found) + dist(a, here) - dist(b, found) - dist(b, here));
+  for (const candidate of candidates.slice(0, 8)) {
+    if (planStructureRoute(dim, here, candidate, { isSolid: solidOfTypeId })) return candidate;
+  }
+  return null;
+}
+
+function inspectStructureInterior(bot, run, observeOnly) {
+  const dim = bot.dimension;
+  const here = bot.location;
+  const found = run.record.found;
+  const landmark = interiorLandmark(dim, here, run.interior, run.id, found);
+  if (landmark) return { landmark };
+  if (observeOnly) return null;
+  const checked = run.interiorChecked ??= new Set();
+  checked.add(structureCellKey(here));
+  if (checked.size >= 18) return null;
+  const entry = run.interiorEntry;
+  const within = (point) => dist(entry, point) <= 24;
+  const goal = { ...found, y: here.y };
+  const steps = planStructureRoute(dim, here, goal, {
+    isSolid: solidOfTypeId, radius: 15, limit: 320, within, banned: run.blockedSteps,
+    accepts: (point) => {
+      const gap = dist(point, here);
+      return gap >= 4 && gap <= 9 && !checked.has(structureCellKey(point)) &&
+        structureArrival(dim, run.id, point, found);
+    },
+  });
+  if (!steps?.length) return null;
+  const target = steps.at(-1).target;
+  checked.add(structureCellKey(target));
+  run.walkRoute = { steps, at: Date.now(), portal: false };
+  return { target };
+}
+
+function tickStructureExploration(bot, player, r, ctx) {
+  const run = r.structureRun;
+  if (!run || run.ownerId !== player.id) return false;
+  if (advisorBusy(r) || r.advisorRun || r.returnLatch) {
+    finishStructureExploration(player, bot, r, "新しい指示を受けたので、構造物の探索・案内を中断しました。");
+    return false;
+  }
+  const unsafe = advisorSafety(ctx);
+  if (run.paused) {
+    r.target = { ...bot.location };
+    return !unsafe;
+  }
+  if (run.phase === "gateway") {
+    if (!unsafe) noteStructureCheckpoint(bot, r);
+    if (unsafe) {
+      finishStructureExploration(player, bot, r, `${unsafe}、ゲートウェイの探索を中断します。`);
+      return false;
+    }
+    return tickStructureGateway(bot, player, r, run, Date.now());
+  }
+  if (run.phase === "portal") {
+    if (!unsafe && run.dimension === bot.dimension.id) noteStructureCheckpoint(bot, r);
+    if (unsafe) { finishStructureExploration(player, bot, r, `${unsafe}、ポータルへの移動を中断しました。${run.portalState.returnText || ""}`); return false; }
+    return tickStructurePortal(bot, player, r, run, Date.now());
+  }
+  if (player.dimension.id !== bot.dimension.id && !run.offWorld) {
+    finishStructureExploration(player, bot, r, "次元が変わったので探索・案内を中断しました。");
+    return false;
+  }
+  if (r.structureBoat) {
+    const unsafe = advisorSafety(ctx);
+    if (unsafe && r.structureBoat.dive) {
+      r.structureBoat.dive.up = true;
+      r.structureBoat.noMoreDives = true;
+      return true;
+    }
+    if (unsafe) finishStructureExploration(player, bot, r, `${unsafe}、水上探索を中断します。ボートはその場に残します。`);
+    return !unsafe;
+  }
+  if (run.landing && !unsafe) {
+    const landing = run.landing;
+    const cell = structureCell(bot.location);
+    if (dist(bot.location, landing.target) <= 1.4 && dryStandOk(bot.dimension, cell.x, cell.y, cell.z)) {
+      if (completeStructureLanding(bot, r)) say(player, bot, landing.report, true);
+      if (run.pauseOnLanding) {
+        run.pauseOnLanding = false;
+        pauseStructureExpedition(bot, r);
+        return true;
+      }
+    } else if (Date.now() >= landing.deadline) {
+      finishStructureExploration(player, bot, r, "ボートは岸の近くにありますが、上陸できる足場まで戻れませんでした。");
+      return true;
+    } else {
+      r.target = landing.target;
+      r.moveAct = "follow";
+      return true;
+    }
+  }
+  const dim = bot.dimension;
+  if (run.target && !structureChunkReady(dim, run.walkRoute?.steps[0]?.target || run.target)) {
+    pauseStructureExpedition(bot, r);
+    say(player, bot, "進む先が読み込まれていないので停止しました。「続き」で再試行できます。", true);
+    return true;
+  }
+  if (!unsafe) noteStructureCheckpoint(bot, r);
+  if (run.walkRoute) {
+    if (unsafe || Date.now() >= run.deadline) run.walkRoute = null;
+    else if (advanceStructureDetour(bot, player, r, run)) return true;
+  }
+  const previousRecord = run.record;
+  const result = advanceExploration(run, {
+    now: Date.now(), here: bot.location, owner: (run.offWorld && player.dimension.id !== dim.id) || (run.crossedGateway && gatewaySide(player.location) !== "outer") ? run.origin : player.location,
+    ownerId: player.id, dimension: dim, unsafe,
+    reachedAt: (here, found) => structureArrival(dim, run.id, here, found),
+    interiorAt: (observeOnly) => inspectStructureInterior(bot, run, observeOnly),
+    detour: (goal, approach, allowEdits) => planStructureDetour(bot, run, goal, approach, false, allowEdits),
+    shoreAt: (found, tried) => chooseStructureShore(bot, found, tried),
+    caveAt: run.terrain === "deep" ? (found, tried) => chooseStructureCave(bot, found, tried) : undefined,
+    findEye() {
+      try {
+        return dim.getEntities({
+          type: "minecraft:eye_of_ender_signal", location: player.location, maxDistance: 16, closest: 1,
+        })[0]?.location;
+      } catch {
+        return null;
+      }
+    },
+    standAt(point, terrain) {
+      const x = Math.floor(point.x), z = Math.floor(point.z);
+      const y = groundY(dim, x, z, point.y, bot.location.y);
+      if (dryStandOk(dim, x, Math.floor(y), z)) return { x: x + 0.5, y: Math.floor(y), z: z + 0.5 };
+      if (terrain === "land" || terrain === "sea" || terrain === "shore") {
+        for (const offset of [8, -8, 16, -16]) {
+          const refY = bot.location.y + offset;
+          const floorY = Math.floor(groundY(dim, x, z, refY, refY));
+          if (dryStandOk(dim, x, floorY, z)) return { x: x + 0.5, y: floorY, z: z + 0.5 };
+        }
+      }
+      if (terrain === "deep" || terrain === "cavern") {
+        const knownY = Math.floor(point.y);
+        if (Math.abs(knownY - bot.location.y) <= 16 && dryStandOk(dim, x, knownY, z)) {
+          return { x: x + 0.5, y: knownY, z: z + 0.5 };
+        }
+      }
+      return findDryStand(dim, { x, y, z }, 2);
+    },
+  });
+  if (run.record && run.record !== previousRecord) {
+    saveStructureDiscovery(bot, r, player.id, run.record);
+  }
+  if (result.launch) {
+    const text = tryStructureVoyage(bot, r, run);
+    if (r.structureBoat) {
+      say(player, bot, text, true);
+      return true;
+    }
+    if (run.retryShore && retryExplorationShore(run, bot.location, Date.now(), (found, tried) => chooseStructureShore(bot, found, tried))) {
+      r.target = run.target;
+      say(player, bot, "ここから出航できないので、別の岸を試します。", true);
+      return true;
+    }
+    run.message += text;
+  }
+  if (result.pause) {
+    pauseStructureExpedition(bot, r);
+    say(player, bot, result.text, true);
+    return true;
+  }
+  if (result.done) {
+    const text = run.offWorld && player.dimension.id !== dim.id
+      ? result.text.replace(/^戻りました。/, "移動先の出発地点に戻りました。") : result.text;
+    if (run.crossedGateway && run.phase === "return" && !unsafe &&
+        (player.dimension.id !== dim.id || gatewaySide(player.location) !== "outer")) {
+      r.structureRun = { ...run, phase: "gateway", walkRoute: null, blockedSteps: new Set(),
+        deadline: Date.now() + 150000, gateway: structureGatewayState(bot, "central",
+          text.replace(/^戻りました。/, "外縁島の出発地点に戻りました。")) };
+      r.target = { ...bot.location };
+      return true;
+    }
+    const back = run.offWorld && run.phase === "return" && !unsafe && portalLeg(dim.id, player.dimension.id);
+    if (back) {
+      const returnText = text;
+      r.structureRun = { ...run, phase: "portal", walkRoute: null, blockedSteps: new Set(), deadline: Date.now() + 150000,
+        portalState: { destination: player.dimension.id, ownerOrigin: player.dimension.id, returnText,
+          origin: { ...bot.location }, leg: back, cursor: 0, excluded: new Set(), portal: null } };
+      r.target = { ...bot.location };
+      say(player, bot, "帰るための起動済みポータルを探します。", true);
+      return true;
+    }
+    finishStructureExploration(player, bot, r, text);
+    return !unsafe;
+  }
+  if (!run.walkRoute && !run.landing && ["search", "shore", "cave", "approach", "return"].includes(run.phase) &&
+      result.target && dist(bot.location, result.target) > 1) {
+    const key = expeditionCell(result.target);
+    if (run.checkedOutbound !== key) {
+      run.checkedOutbound = key;
+      if (!planStructureDetour(bot, run, result.target)) {
+        // Let the phase select a different relay, entrance, or beach on the next brain tick.
+        if (run.phase === "return" && !run.target) {
+          pauseStructureExpedition(bot, r);
+          say(player, bot, "合流地点まで安全に戻れる道が見つかりません。「続き」で再試行できます。", true);
+          return true;
+        }
+        run.legSince = 0;
+        r.target = { ...bot.location };
+        return true;
+      }
+    } else {
+      // A completed route may stop short of the original floating-point center.
+      r.target = { ...bot.location };
+      return true;
+    }
+  }
+  r.target = run.walkRoute ? { ...bot.location } : result.target;
+  r.moveAct = "follow";
+  if (result.text) say(player, bot, result.text, true);
+  return true;
+}
+
+function buildConflictKey(pos, item) { return `${pos.x},${pos.y},${pos.z}:${item}`; }
+function newBuildConflict(bot, owner, r, plan, pos, item) {
+  const key = buildConflictKey(pos, item);
+  if (plan.approvedConflicts?.includes(key)) return false;
+  plan.conflictReview = key;
+  r.target = { ...bot.location };
+  say(owner, bot, `建築先の ${pos.x}, ${pos.y}, ${pos.z} に${nameOfItem(item)}があります。「重なる所は残して建てて」でここを残して続けます。`, true);
+  return true;
+}
+
+function buildProgressReport(bot, plan, state) {
+  const remaining = Object.create(null);
+  let pending = 0, known = 0, first;
+  for (const cell of plan.cells) {
+    if (cell.skipCount) continue;
+    const item = cell.item || resolveMaterialItem(cell.material);
+    if (!item) continue;
+    const pos = { x: plan.origin.x + (cell.dx ?? cell.x ?? 0), y: plan.origin.y + (cell.dy ?? cell.y ?? 0),
+      z: plan.origin.z + (cell.dz ?? cell.z ?? 0) };
+    const current = bot.dimension.id === plan.dim ? idAt(bot.dimension, pos) : undefined;
+    if (current === item) { known++; continue; }
+    first ??= pos;
+    remaining[item] = (remaining[item] || 0) + 1;
+    pending++;
+  }
+  const materials = Object.entries(remaining).slice(0, 5).map(([id, n]) => `${nameOfItem(id)}${n}個`).join("、");
+  let supply = "";
+  if (pending && state) {
+    for (const box of supplyChestCandidates(bot, state)) {
+      try {
+        const cont = bot.dimension.getBlock(box)?.getComponent("minecraft:inventory")?.container;
+        const contents = countsOf(cont);
+        const rule = warehouseStockOf(state.warehouse, warehouseKeyOf(box.dim, box.x, box.y, box.z));
+        if (!Object.keys(remaining).some((id) => warehouseAvailable(contents[id] || 0, rule, id) > 0)) continue;
+        supply = `補給できる材料は ${box.x}, ${box.y}, ${box.z} の箱にあります。`;
+        break;
+      } catch {}
+    }
+  }
+  return `${plan.name}は${known}箇所を確認済み。残り${pending}箇所。${first ? `次の位置は ${first.x}, ${first.y}, ${first.z}。残りの材料は${materials}。` : ""}${supply}`;
+}
+
+function cooperativeStand(bot, player, r, delivery) {
+  if (bot.dimension.id !== player.dimension.id || dist(bot.location, player.location) > 12) return null;
+  try {
+    const loc = player.location;
+    const view = player.getViewDirection();
+    const feet = structureCell(loc);
+    const blocked = (dx, dz) => solidOfTypeId(structureBlock(bot.dimension, { x: feet.x + dx, y: feet.y, z: feet.z + dz }) || "minecraft:air");
+    const tool = player.getComponent("minecraft:equippable")?.getEquipment(EquipmentSlot.Mainhand)?.typeId || "";
+    const mining = /_pickaxe$|_shovel$/.test(tool) && !!player.getBlockFromViewDirection({ maxDistance: 4 })?.block;
+    const narrow = blocked(-1, 0) && blocked(1, 0) || blocked(0, -1) && blocked(0, 1);
+    if (!delivery && !narrow && !mining) return null;
+    const safe = (p) => {
+      const cell = structureCell(p);
+      return dryStandOk(bot.dimension, cell.x, cell.y, cell.z);
+    };
+    for (const p of workSideSpots(loc, view)) {
+      if (!safe(p)) continue;
+      if (delivery && (dist(p, loc) >= DELIVER_RANGE - 0.35 || workSideSpots(p, view).filter(safe).length < 2)) continue;
+      return { x: Math.floor(p.x) + 0.5, y: Math.floor(p.y), z: Math.floor(p.z) + 0.5 };
+    }
+    return !delivery && narrow && safe(bot.location) ? { ...bot.location } : null;
+  } catch { return null; }
+}
+
+function handleWorkCoordination(player, bot, r, raw, now) {
+  const request = readWorkCoordination(raw);
+  if (!request) return false;
+  const speak = (message) => { say(player, bot, message, true); return true; };
+  const lt = r.longtask, m = r.mission, build = r.buildPlan;
+  if (request.kind === "report") {
+    if (build) return speak(buildProgressReport(bot, build, r));
+    if (lt) {
+      const leg = lt.legs[lt.legIdx];
+      const have = countOfGroup(countInv(bot), lt.target);
+      const wait = lt.waitForStock;
+      const detail = wait ? `補充待ちの品は${nameOfItem(wait.item)}です。` :
+        lt.supplyRun ? `${nameOfItem(lt.supplyRun.item)}を補給しに行っています。` :
+        leg ? `次の工程は${nameOfItem(leg.item)}。` : "納品の段階です。";
+      return speak(`${lt.name}は${have}/${lt.amount}個。工程${Math.min(lt.legIdx, lt.legs.length)}/${lt.legs.length}。 ${detail}`);
+    }
+    if (m) return speak(explainDialogTask(activeTask(r), r.dialogMoveBlocked, true));
+    return speak(r.workReport || "直近の作業報告はありません。");
+  }
+  if (request.kind === "supply" || request.kind === "reserve") {
+    let block;
+    try { block = player.getBlockFromViewDirection({ maxDistance: 8 })?.block; } catch {}
+    if (!block || !isContainerBlock(block.typeId)) return speak("設定したいチェストを見ながら頼んでください。");
+    const { x, y, z } = block.location;
+    let key = warehouseKeyOf(player.dimension.id, x, y, z);
+    let registry = r.warehouse || createWarehouseRegistry();
+    key = canonicalKeyOf(registry, key);
+    try {
+      const container = block.getComponent("minecraft:inventory")?.container;
+      if (container?.size > 27 && !registry.boxes.some((box) => box.key === key && box.pairKey)) {
+        return speak("ラージチェストは、倉庫メニューで両側を登録してから設定してください。");
+      }
+    } catch { return speak("このチェストの中身を確認できませんでした。"); }
+    const role = resolveRole(registry, key);
+    if (role === "excluded" || role === "stale") return speak("その箱は除外中か、再確認が必要です。");
+    if (!role) {
+      const registration = registerBox(registry, { key, dim: player.dimension.id, role: "source" });
+      if (!registration.ok) return speak("このチェストを登録できませんでした。");
+      registry = registration.reg;
+    }
+    let item;
+    if (request.kind === "reserve") {
+      const target = parseOrder(`${request.item}を1個集めて`)?.target;
+      item = target?.item || target?.block || ({"鉄": "minecraft:iron_ingot"}[request.item]);
+      if (request.item === "鉄") item = "minecraft:iron_ingot";
+      if (!item?.startsWith("minecraft:")) return speak("残す品の名前を具体的に教えてください。");
+    }
+    const updated = configureWarehouseStock(registry, key, request.kind === "supply" ? { supply: true } : { item, amount: request.amount });
+    if (!updated) return speak("取り置きの設定を保存できませんでした。");
+    r.warehouse = updated;
+    saveWarehouse(bot, r);
+    return speak(item ? `このチェストに${nameOfItem(item)}を${request.amount}個残します。` : "このチェストを補給用にしました。");
+  }
+  if (request.kind.startsWith("build_")) {
+    const review = r.buildReview;
+    if (!review && build?.conflictReview && build.dim === player.dimension.id) {
+      if (request.kind === "build_keep") {
+        build.approvedConflicts = [...(build.approvedConflicts || []), build.conflictReview];
+        build.conflictReview = null;
+        r.buildProgressAt = now;
+        return speak("確認した場所は残して続けます。");
+      }
+      if (request.kind === "build_cancel") {
+        cancelMission(bot, player, r, true);
+        return speak("置いた分を残して、建築を中断しました。");
+      }
+      return speak("作業中の建築です。ずらす場合は建築を中断して、場所を指定し直してください。");
+    }
+    if (!review) return false;
+    if (request.kind === "build_cancel") { r.buildReview = null; return speak("建築案を取り下げました。"); }
+    if (review.dim !== player.dimension.id || now - review.at > 600000 || advisorBusy(r) || r.structureRun) {
+      return speak("建築案の場所か作業状況が変わりました。もう一度建築を頼んでください。");
+    }
+    r.buildReview = null;
+    const { name, cells, gatherFirst, win } = review;
+    if (request.kind === "build_shift") {
+      startBuild(bot, player, r, name, cells, { ...review.origin, x: review.origin.x + request.x, z: review.origin.z + request.z }, gatherFirst, win);
+    } else {
+      startBuild(bot, player, r, name, cells, review.origin, gatherFirst, win,
+        review.conflicts.map(({ pos, typeId }) => buildConflictKey(pos, typeId)));
+    }
+    return true;
+  }
+  if (request.kind === "pause" || request.kind === "resume") {
+    if (request.kind === "pause" && (r.structureRun || r.advisorRun)) return false;
+    if (!lt && !m && !build) {
+      const last = r.buildResume;
+      if (request.kind === "resume" && last?.dim === player.dimension.id && !r.structureRun && !r.advisorRun) {
+        startBuild(bot, player, r, last.name, last.cells, last.origin, true, last.window);
+        return true;
+      }
+      return request.kind === "resume" ? speak("再開できる作業はありません。") : false;
+    }
+    const hold = request.kind === "pause";
+    if (lt) {
+      lt.userHold = hold;
+      if (!hold && lt.supplyRun) lt.supplyRun.startedAt = now;
+      saveLongTask(bot, r);
+    }
+    if (m) { m.userHold = hold; persistMission(bot, r, true); }
+    if (build) {
+      build.userHold = hold;
+      if (hold) r.workReport = buildProgressReport(bot, build);
+      else {
+        r.buildProgressAt = now;
+        r.buildStallSince = now;
+        r.buildGatherProgSnap = null;
+        r.buildGatherHw = null;
+      }
+    }
+    r.target = { ...bot.location };
+    return speak(hold ? "進み具合を残して待ちます。「作業再開」で続けます。" : "残りの作業を確認して続けます。");
+  }
+  if (r.structureRun || r.advisorRun || build || lt?.keepResult || lt?.setParts || lt?.placement || (lt?.phase === "deliver")) return false;
+  const task = activeTask(r);
+  if (!task || !["gather", "hunt"].includes(task.kind) || player.dimension.id !== bot.dimension.id) return false;
+  const current = countOfGroup(countInv(bot), task.target);
+  const step = m?.steps?.find((s) => s.target === task.target && ["gather_block", "hunt_entity"].includes(s.type));
+  const gathered = lt ? Math.min(current, lt.amount) : Math.min(current, step?.have || 0);
+  const amount = request.kind === "amount" ? (Number.isInteger(request.amount) ? request.amount + (request.remaining ? gathered : 0) : NaN) : gathered;
+  if (!Number.isInteger(amount) || amount < 0 || amount > 2304) return false;
+  if (request.kind === "amount" && amount > gathered) {
+    applyMissionCorrection(player, bot, r, { correctionOfMission: { type: "amount", amount } });
+    return true;
+  }
+  if (m) cancelMission(bot, player, r, true);
+  if (lt) abortLongTask(bot, null, r);
+  if (!amount) return speak("作業を切り上げました。渡せる分はまだ集まっていません。");
+  r.longtask = { target: task.target, name: nameOfItem(task.target), amount, legs: [], legIdx: 0,
+    phase: "deliver", returnTo: "owner", startedAt: now };
+  saveLongTask(bot, r);
+  return speak(`作業を切り上げ、${nameOfItem(task.target)}を${amount}個持って戻ります。`);
+}
+
+// ---- 統合時の是正 (v0.5.342) ----
+// 走査結果の使い回し: 3 ブロック動くたびに全走査し直すと重い (ベンチは TPS 18.5 未満の run を無効にする)。
+// 見えている対象のセルは使う直前に実物の種類で確かめているので、8 ブロックまでは使い回す。
+const SCAN_ANCHOR_R = 8;
+// 足りない品を渡してもらう待ちは 3 分まで。主人がいない・渡さない時に、中止の代わりに無期限に止まらないようにする。
+const STOCK_WAIT_MAX_MS = 180000;
+// 受け渡しの待ち合わせ場所へ 15 秒着けなければ、手渡しできる距離なら渡す (待ち合わせ場所に届かない地形で止まらない)。
+function meetWaitOver(r) { const now = Date.now(); if (!r.meetWaitAt || now - r.meetWaitAt > 60000) r.meetWaitAt = now; return now - r.meetWaitAt > 15000; }
