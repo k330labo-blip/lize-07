@@ -53,7 +53,7 @@ export function detectCave(cellAt, origin, { ignore = null, scanMax = CAVE.SCAN_
       if (isOreId(id) && !ores.has(k)) ores.set(k, { ...n, typeId: id });
     }
     if (edge && !own) frontier.push(c);
-    if (c.y > o.y + 6) { let open = true; for (let y = c.y + 1; y <= c.y + 12; y++) { const id = cellAt(c.x, y, c.z); if (id == null || !isAir(id)) { open = false; break; } } if (open) sky++; }
+    if (!own && c.y > o.y + 6) { /* v0.5.343: 自分の竪穴の空は数えない (341: 螺旋の中から毎回 open_to_sky と判定し 2 秒ごとに約 1100 セル×上 12 を読んでいた) */ let open = true; for (let y = c.y + 1; y <= c.y + 12; y++) { const id = cellAt(c.x, y, c.z); if (id == null || !isAir(id)) { open = false; break; } } if (open) sky++; }
   }
   const spans = [maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1];
   const wide = spans.filter((s) => s >= CAVE.MIN_SPAN).length;
