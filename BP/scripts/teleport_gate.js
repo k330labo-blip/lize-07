@@ -116,7 +116,13 @@ export function guardedTeleport(probe, from, to, opts = {}) {
       if (opts.canDig && cells.every((c) => opts.canDig(c))) return { action: "dig", cells, dest: { ...to } };
       return { action: "hold", why: "landing_blocked" };
     }
-    const segT = segmentBlocked(probe, from, to, opts);
+    // v0.5.329 §1 形3: 1 段上がる移動 (高さ +0.5〜+1.5、水平 1.5 以内) は「登る」動き。目的の段の床は踏み台で、道を塞ぐブロックではない。
+    //   旧形は今の足元の高さから水平の線分で見ていたため、螺旋を上って戻る時に毎回「上の段の床を掘る」(階段を壊す) か、
+    //   掘れなければ hold (segment_blocked → tunnel:exit_hold) になっていた。登る時は足元 +1 の高さから線分を見る
+    //   (今立っている所の頭上 = 足元 +2 も線分の体積で一緒に確かめられる)。
+    const rise = to.y - from.y, flat = Math.hypot(to.x - from.x, to.z - from.z);
+    const segFrom = (rise > 0.5 && rise <= 1.5 && flat <= 1.5) ? { x: from.x, y: from.y + 1, z: from.z } : from;
+    const segT = segmentBlocked(probe, segFrom, to, opts);
     if (!segT.ok) {
       const cells = [...new Map(segT.cells.map((c) => [`${c.x},${c.y},${c.z}`, c])).values()];
       if (opts.canDig && cells.length && cells.every((c) => opts.canDig(c))) return { action: "dig", cells, dest: { ...to } };

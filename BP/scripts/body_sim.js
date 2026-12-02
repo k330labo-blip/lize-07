@@ -476,13 +476,15 @@ export function createBodyManager(gt, mc, hooks) {
     if (!body.walk || body.walk.key !== key) {
       stop(body);
       let issued = false;
-      try { if (dest.y <= sp.y + 0.5 && body.actions.straight) { sim.moveToLocation(dest); issued = true; } } catch {}
+      const climb = dest.y > sp.y + 0.5 && dest.y <= sp.y + 1.6 && Math.hypot(sp.x - dest.x, sp.z - dest.z) <= 1.6; // v0.5.329 §1 形3: 1 段上り
+      try { if ((dest.y <= sp.y + 0.5 || climb) && body.actions.straight) { sim.moveToLocation(dest); issued = true; } } catch {} // 坑内の 1 段上りは経路探索 (1 マス幅で失敗しやすく、進まず時間切れ → テレポートで代用していた) ではなく直進 + 跳ぶ
       if (!issued) { try { sim.navigateToLocation(dest, 1); issued = true; } catch (err) { hooks.noteFail(bot, "body:walk_api_error", err); } }
       body.walk = { key, at: now, best: Infinity, bestAt: now };
       if (!issued) { stats.walkFailed++; body.walk = null; return { status: "failed", reason: "api_error" }; }
     }
     const d = distance(sim.location, dest);
     if (d < body.walk.best - 0.1) { body.walk.best = d; body.walk.bestAt = now; }
+    if (dest.y > sim.location.y + 0.5 && dest.y <= sim.location.y + 1.6 && sim.isOnGround !== false && typeof sim.jump === "function" && now - body.walk.at >= 2) { try { sim.jump(); stats.climbJump = (stats.climbJump || 0) + 1; } catch {} } // v0.5.329 §1 形3: 段の手前で跳んで上る
     follow();
     if (now - body.walk.bestAt > BODY.WALK_NO_PROGRESS_TICKS) { try { sim.stopMoving(); } catch {} body.walk = null; stats.walkFailed++; traceSim(r, now, { ev: "walk_failed", dest: round(dest), pos: round(sim.location) }); return { status: "failed", reason: "no_progress" }; }
     return { status: "walking" };
