@@ -354,6 +354,20 @@ export function createBodyManager(gt, mc, hooks) {
       r.simMove = { status: "moving" };
       return "moving";
     }
+    const float = r.liquidEscape?.float && cellKey(r.liquidEscape.dest) === cellKey(r.target);
+    if (float && sim.isInWater && typeof sim.jump === "function") {
+      const goal = cellKey(r.target);
+      if (body.goalKey !== goal || body.floatEscape !== r.liquidEscape) {
+        stop(body);
+        body.goalKey = goal;
+        body.floatEscape = r.liquidEscape;
+        hooks.noteFail(bot, "liquid:float_drive", new Error(goal));
+      }
+      try { sim.jump(); } catch {}
+      r.simMove = { status: "moving" };
+      return "moving";
+    }
+    body.floatEscape = null;
     opts.doors(bot, r, pos, body.goalKey === cellKey(r.target) ? body.waypoint || r.target : r.target);
     const status = navigate(bot, r, body, r.target, opts, now);
     if (status !== "blocked") { r.simMove = { status }; if (status !== "airborne") body.blockedSince = null; }
