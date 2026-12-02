@@ -1,0 +1,128 @@
+// cave_explore.js — CAVE-EXPLORE-01: 掘っている途中で洞窟に出たら、まず洞窟を探索する (純粋 JS)。
+//
+// 段階: 見つける (detectCave) → 入るか決める (decideEnter) → 探索 (nextGoal) → 戻る (呼び出し側が記録した道を逆にたどる)。
+// 見えているセルだけを使う (cellAt が null = 見えていない・読めない)。
+//
+// 決めごと (2026-12-02 主人と合意):
+//   範囲: 入口から水平 64・上下 32 / 時間: 基本 6 分、鉱石が見つかり続ける間は延長して最大 12 分、2 分見つからなければ打ち切り
+//   自発作業でも探索する / たいまつは 64 本を目安に作ってから入る。16 本未満なら浅い所だけ (水平 16・上下 8)
+//   たいまつは入口と、通った道 8 ブロックごとに置く
+
+export const CAVE = {
+  MIN_AIR: 40,          // 洞窟とみなす空気のつながり (セル数)
+  MIN_SPAN: 5,          // 2 軸以上でこの幅を超える
+  SCAN_MAX: 1500,       // 1 回の走査で数える空気セルの上限
+  SCAN_R: 24,           // 1 回の走査の半径
+  RADIUS: 64, DY: 32,
+  SHALLOW_RADIUS: 16, SHALLOW_DY: 8,
+  BASE_MS: 360000, MAX_MS: 720000, DRY_MS: 120000,
+  TORCH_GOAL: 64, TORCH_MIN: 16, TORCH_EVERY: 8,
+  RESCAN_MS: 2000,      // 掘っている間の洞窟の見張りの間隔
+  VISIT_R: 3,           // 行った場所の周りこの距離を「見た」ことにする
+};
+
+const AIR = new Set(["minecraft:air", "minecraft:cave_air"]);
+const isAir = (id) => !!id && AIR.has(id);
+const isLiquid = (id) => !!id && /(^|:)(flowing_)?(water|lava)$/.test(id);
+export const isOreId = (id) => !!id && (/_ore$/.test(id) || id === "minecraft:ancient_debris");
+const N6 = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+const key = (x, y, z) => `${x},${y},${z}`;
+
+// 今いる場所から空気のつながりをたどり、洞窟かどうかを判定する。
+//   ignore: 自分で掘った坑道・螺旋のセル (Set "x,y,z")。これらは洞窟の空気に数えない (たどる道としては通る)。
+//   戻り値: { cave, air, span, ores:[{x,y,z,typeId}], lava, water, sky, frontier:[{x,y,z}], why }
+export function detectCave(cellAt, origin, { ignore = null, scanMax = CAVE.SCAN_MAX, scanR = CAVE.SCAN_R } = {}) {
+  const o = { x: Math.floor(origin.x), y: Math.floor(origin.y), z: Math.floor(origin.z) };
+  const seen = new Set([key(o.x, o.y, o.z)]); const q = [o];
+  let air = 0, lava = 0, water = 0, sky = 0;
+  const ores = new Map(); const frontier = [];
+  let minX = o.x, maxX = o.x, minY = o.y, maxY = o.y, minZ = o.z, maxZ = o.z;
+  while (q.length && seen.size < scanMax) {
+    const c = q.shift();
+    const own = ignore && ignore.has(key(c.x, c.y, c.z));
+    if (!own) { air++; minX = Math.min(minX, c.x); maxX = Math.max(maxX, c.x); minY = Math.min(minY, c.y); maxY = Math.max(maxY, c.y); minZ = Math.min(minZ, c.z); maxZ = Math.max(maxZ, c.z); }
+    let edge = false;
+    for (const [dx, dy, dz] of N6) {
+      const n = { x: c.x + dx, y: c.y + dy, z: c.z + dz }; const k = key(n.x, n.y, n.z);
+      if (seen.has(k)) continue;
+      if (Math.abs(n.x - o.x) > scanR || Math.abs(n.y - o.y) > scanR || Math.abs(n.z - o.z) > scanR) { edge = true; continue; }
+      const id = cellAt(n.x, n.y, n.z);
+      if (id == null) { edge = true; continue; }
+      if (isAir(id)) { seen.add(k); q.push(n); continue; }
+      if (/lava/.test(id)) lava++; else if (/water/.test(id)) water++;
+      if (isOreId(id) && !ores.has(k)) ores.set(k, { ...n, typeId: id });
+    }
+    if (edge && !own) frontier.push(c);
+    if (c.y > o.y + 6) { let open = true; for (let y = c.y + 1; y <= c.y + 12; y++) { const id = cellAt(c.x, y, c.z); if (id == null || !isAir(id)) { open = false; break; } } if (open) sky++; }
+  }
+  const spans = [maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1];
+  const wide = spans.filter((s) => s >= CAVE.MIN_SPAN).length;
+  let why = "ok", cave = true;
+  if (air < CAVE.MIN_AIR) { cave = false; why = `small air=${air}`; }
+  else if (wide < 2) { cave = false; why = `narrow span=${spans.join("x")}`; }
+  else if (sky > 8) { cave = false; why = `open_to_sky sky=${sky}`; }
+  return { cave, why, air, span: spans, ores: [...ores.values()], lava, water, sky, frontier };
+}
+
+// 入るか決める。wantOre(typeId) は今の工程で役立つ鉱石か (石炭はたいまつ用に常に役立つ)。
+//   ctx: { hostiles, lavaNear, hpPct, toolFrac, freeSlots, torches, enabled }
+export function decideEnter(found, ctx, wantOre) {
+  if (!ctx.enabled) return { enter: false, why: "disabled" };
+  if (!found || !found.cave) return { enter: false, why: found ? found.why : "none" };
+  if ((ctx.hostiles || 0) > 0) return { enter: false, why: "hostile_visible" };
+  if (ctx.lavaNear) return { enter: false, why: "lava_near" };
+  if (Number.isFinite(ctx.hpPct) && ctx.hpPct < 0.5) return { enter: false, why: `hp=${Math.round(ctx.hpPct * 100)}%` };
+  if (Number.isFinite(ctx.toolFrac) && ctx.toolFrac < 0.15) return { enter: false, why: "tool_worn" };
+  if (Number.isFinite(ctx.freeSlots) && ctx.freeSlots < 2) return { enter: false, why: "inventory_full" };
+  const useful = found.ores.filter((o) => wantOre(o.typeId));
+  return { enter: true, why: `air=${found.air} ores=${found.ores.length} useful=${useful.length}`, shallow: (ctx.torches || 0) < CAVE.TORCH_MIN };
+}
+
+// 探索の上限 (範囲・時間)。延長は「直近に役立つ鉱石を取った」間だけ。
+export function caveLimits(state, now) {
+  const shallow = !!state.shallow;
+  const R = shallow ? CAVE.SHALLOW_RADIUS : CAVE.RADIUS, DY = shallow ? CAVE.SHALLOW_DY : CAVE.DY;
+  const age = now - state.startedAt;
+  const sinceFind = now - (state.lastFindAt || state.startedAt);
+  if (sinceFind >= CAVE.DRY_MS) return { stop: true, why: `dry ${Math.round(sinceFind / 1000)}s`, R, DY };
+  const limit = state.lastFindAt && now - state.lastFindAt < CAVE.DRY_MS ? CAVE.MAX_MS : CAVE.BASE_MS;
+  if (age >= Math.min(limit, CAVE.MAX_MS)) return { stop: true, why: `time ${Math.round(age / 1000)}s`, R, DY };
+  return { stop: false, R, DY };
+}
+export function inRange(state, p) {
+  const { R, DY } = caveLimits(state, state.startedAt);
+  return Math.hypot(p.x - state.entry.x, p.z - state.entry.z) <= R && Math.abs(p.y - state.entry.y) <= DY;
+}
+
+// 次の行き先: 役立つ鉱石 (近い順、外したものは除く) → まだ見ていない洞窟の端 (近い順)。どちらも範囲内だけ。
+export function nextGoal(state, found, pos, wantOre) {
+  const skip = state.skip || {};
+  const ores = found.ores.filter((o) => wantOre(o.typeId) && !skip[key(o.x, o.y, o.z)] && inRange(state, o))
+    .map((o) => ({ ...o, d: Math.hypot(o.x + 0.5 - pos.x, o.y + 0.5 - pos.y, o.z + 0.5 - pos.z) })).sort((a, b) => a.d - b.d);
+  if (ores.length) return { kind: "ore", cell: { x: ores[0].x, y: ores[0].y, z: ores[0].z }, typeId: ores[0].typeId, d: ores[0].d };
+  const visited = state.visited || new Set();
+  const seenNear = (c) => { for (const v of visited) { const [x, y, z] = v.split(",").map(Number); if (Math.abs(x - c.x) <= CAVE.VISIT_R && Math.abs(y - c.y) <= CAVE.VISIT_R && Math.abs(z - c.z) <= CAVE.VISIT_R) return true; } return false; };
+  const fr = found.frontier.filter((c) => inRange(state, c) && !skip[key(c.x, c.y, c.z)] && !seenNear(c))
+    .map((c) => ({ ...c, d: Math.hypot(c.x + 0.5 - pos.x, c.y - pos.y, c.z + 0.5 - pos.z) })).sort((a, b) => a.d - b.d);
+  if (fr.length) return { kind: "frontier", cell: { x: fr[0].x, y: fr[0].y, z: fr[0].z }, d: fr[0].d };
+  return { kind: "none" };
+}
+
+// 帰り道: 探索で通った点の列 (入口が先頭)。2 ブロック以上動いたら 1 点足す。
+export function notePath(path, pos) {
+  const last = path[path.length - 1];
+  if (!last || Math.hypot(pos.x - last.x, pos.y - last.y, pos.z - last.z) >= 2) path.push({ x: pos.x, y: pos.y, z: pos.z });
+  return path;
+}
+// たいまつを作る量: 64 本まで。石炭 (無ければ木炭) 1 + 棒 1 で 4 本。棒は板材 2 で 4 本。
+export function torchCraftPlan(inv, goal = CAVE.TORCH_GOAL) {
+  const have = inv.torch || 0; if (have >= goal) return { batches: 0, sticksBatches: 0, why: "enough" };
+  const want = Math.ceil((goal - have) / 4);
+  const coal = (inv.coal || 0) + (inv.charcoal || 0);
+  let sticks = inv.stick || 0; const planks = inv.planks || 0;
+  const maxByCoal = Math.min(want, coal);
+  let sticksBatches = 0;
+  while (sticks < maxByCoal && (planks - (sticksBatches + 1) * 2) >= 0) { sticksBatches++; sticks += 4; }
+  const batches = Math.min(maxByCoal, sticks);
+  return { batches, sticksBatches, why: batches > 0 ? `torches+${batches * 4}` : (coal === 0 ? "no_coal" : "no_sticks") };
+}

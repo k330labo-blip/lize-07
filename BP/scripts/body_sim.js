@@ -329,6 +329,7 @@ export function createBodyManager(gt, mc, hooks) {
       if (Number.isFinite(yaw)) { r.moveYaw = yaw; r.moveAt = Date.now(); }
     }
     body.sync = { ...bot.location };
+    if (r.bodyBreak || body.custody) { try { const y = sim.getRotation().y; if (Number.isFinite(y)) { try { sim.setBodyRotation?.(y); } catch {} r.moveYaw = y; r.moveAt = Date.now(); r.holdFacing = { yaw: y, at: Date.now() }; } } catch {} } // v0.5.335: 身体の胴体を顔の向きへ揃え (手の道具は胴体に付く)、リゼはその向きへぴったり合わせる (r.holdFacing) // EQUIP-BONES-01: 道具を身体へ貸している間 (掘る・殴る) は、見えているリゼの向きを身体に揃える。身体の手の道具がリゼの右手に重なって見える (透明な身体の持ち物はエンジンが描くため消せない)
     if (r.bodyBreak) { const sv = superviseBreak(bot, r, { now, container: opts.container, typeIdAt: opts.typeIdAt }); if (sv && sv.status === "pending") { r.simMove = { status: "working" }; return "arrived"; } } // B1/v0.5.322: 壊している間は歩かせない。完了・時間切れ・置き去りは毎 tick ここでも判定し、止まり続けない
     opts.doors(bot, r, pos, body.goalKey === cellKey(r.target) ? body.waypoint || r.target : r.target);
     const status = navigate(bot, r, body, r.target, opts, now);
@@ -500,12 +501,12 @@ export function createBodyManager(gt, mc, hooks) {
       const climb = dest.y > sp.y + 0.5 && dest.y <= sp.y + 1.6 && Math.hypot(sp.x - dest.x, sp.z - dest.z) <= 1.6; // v0.5.329 §1 形3: 1 段上り
       try { if ((dest.y <= sp.y + 0.5 || climb) && body.actions.straight) { sim.moveToLocation(dest); issued = true; } } catch {} // 坑内の 1 段上りは経路探索 (1 マス幅で失敗しやすく、進まず時間切れ → テレポートで代用していた) ではなく直進 + 跳ぶ
       if (!issued) { try { sim.navigateToLocation(dest, 1); issued = true; } catch (err) { hooks.noteFail(bot, "body:walk_api_error", err); } }
-      body.walk = { key, at: now, best: Infinity, bestAt: now };
+      body.walk = { key, at: now, best: Infinity, bestAt: now, climb, jumped: false }; if (climb) { try { hooks.noteFail(bot, "body:climb_step", new Error(`rise=${(dest.y - sp.y).toFixed(2)} flat=${Math.hypot(sp.x - dest.x, sp.z - dest.z).toFixed(2)} straight=${!!body.actions.straight} jump=${typeof sim.jump === "function"}`)); } catch {} } // v0.5.339 §1: 判断点の記録 (分岐に入ったか)
       if (!issued) { stats.walkFailed++; body.walk = null; return { status: "failed", reason: "api_error" }; }
     }
     const d = distance(sim.location, dest);
     if (d < body.walk.best - 0.1) { body.walk.best = d; body.walk.bestAt = now; }
-    if (dest.y > sim.location.y + 0.5 && dest.y <= sim.location.y + 1.6 && sim.isOnGround !== false && typeof sim.jump === "function" && now - body.walk.at >= 2) { try { sim.jump(); stats.climbJump = (stats.climbJump || 0) + 1; } catch {} } // v0.5.329 §1 形3: 段の手前で跳んで上る
+    if (dest.y > sim.location.y + 0.5 && dest.y <= sim.location.y + 1.6 && sim.isOnGround !== false && typeof sim.jump === "function" && now - body.walk.at >= 2) { try { sim.jump(); stats.climbJump = (stats.climbJump || 0) + 1; if (!body.walk.jumped) { body.walk.jumped = true; hooks.noteFail(bot, "body:climb_jump", new Error(`y=${sim.location.y.toFixed(2)} dest_y=${dest.y.toFixed(2)} n=${stats.climbJump}`)); } } catch {} } // v0.5.329 §1 形3: 段の手前で跳んで上る
     follow();
     if (now - body.walk.bestAt > BODY.WALK_NO_PROGRESS_TICKS) { try { sim.stopMoving(); } catch {} body.walk = null; stats.walkFailed++; traceSim(r, now, { ev: "walk_failed", dest: round(dest), pos: round(sim.location) }); return { status: "failed", reason: "no_progress" }; }
     return { status: "walking" };

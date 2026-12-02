@@ -8,6 +8,23 @@
       "spawn_egg": {
         "base_color": "#20242c",
         "overlay_color": "#bfe8f5"
+      },
+      "properties": {
+        "companion_bot:anim": {
+          "type": "enum",
+          "values": [
+            "idle",
+            "walk",
+            "work"
+          ],
+          "default": "idle",
+          "client_sync": true
+        },
+        "companion_bot:lent": {
+          "type": "bool",
+          "default": false,
+          "client_sync": true
+        }
       }
     },
     "components": {

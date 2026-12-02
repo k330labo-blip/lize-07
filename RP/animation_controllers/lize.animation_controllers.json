@@ -1,0 +1,52 @@
+{
+  "format_version": "1.10.0",
+  "animation_controllers": {
+    "controller.animation.lize.move": {
+      "initial_state": "idle",
+      "states": {
+        "idle": {
+          "animations": [
+            "hover"
+          ],
+          "transitions": [
+            {
+              "walk": "query.property('companion_bot:anim') == 'walk'"
+            },
+            {
+              "work": "query.property('companion_bot:anim') == 'work'"
+            }
+          ],
+          "blend_transition": 0.2
+        },
+        "walk": {
+          "animations": [
+            "walk"
+          ],
+          "transitions": [
+            {
+              "idle": "query.property('companion_bot:anim') == 'idle'"
+            },
+            {
+              "work": "query.property('companion_bot:anim') == 'work'"
+            }
+          ],
+          "blend_transition": 0.2
+        },
+        "work": {
+          "animations": [
+            "swing"
+          ],
+          "transitions": [
+            {
+              "idle": "query.property('companion_bot:anim') == 'idle'"
+            },
+            {
+              "walk": "query.property('companion_bot:anim') == 'walk'"
+            }
+          ],
+          "blend_transition": 0.1
+        }
+      }
+    }
+  }
+}
