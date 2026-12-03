@@ -528,8 +528,9 @@ export function createBodyManager(gt, mc, hooks) {
     const stats = r.bodyActionStats ??= { breakStarted: 0, breakDone: 0, breakTimeout: 0, breakUnavailable: {}, attack: 0, attackUnavailable: {}, walk: 0, walkFailed: 0 };
     if (!body || !body.actions.walk) return { status: "unavailable", reason: !body ? "no_body" : "api_missing:navigateToLocation" };
     const sim = body.sim, sp = sim.location;
+    const ascending = body.walk?.climb || body.walk?.lastJumpAt != null;
     const follow = () => { const p = sim.location; if (distance(bot.location, p) > 0.015) { try { bot.teleport(p); } catch {} } body.sync = { ...bot.location }; };
-    if (Math.hypot(sp.x - dest.x, sp.z - dest.z) <= BODY.WALK_ARRIVE_H && Math.abs(sp.y - dest.y) <= (body.walk?.climb ? 0.35 : BODY.WALK_ARRIVE_V)) {
+    if (Math.hypot(sp.x - dest.x, sp.z - dest.z) <= BODY.WALK_ARRIVE_H && Math.abs(sp.y - dest.y) <= (ascending ? 0.25 : BODY.WALK_ARRIVE_V) && (!ascending || sim.isOnGround === true)) {
       try { sim.stopMoving(); } catch {} follow(); if (r.climbLimit && sim.isOnGround === true && (sp.y >= r.climbLimit.origin.y + 1.8 || Math.hypot(sp.x-r.climbLimit.origin.x, sp.z-r.climbLimit.origin.z) > 3)) r.climbLimit = null; body.walk = null; stats.walk++;
       return { status: "arrived" };
     }
@@ -552,10 +553,19 @@ export function createBodyManager(gt, mc, hooks) {
     if (limit && (limit.jumps >= 5 || now - limit.at >= 60)) return failClimb(bot, body, stats, key, limit);
     const d = distance(sim.location, dest);
     if (d < body.walk.best - 0.1) { body.walk.best = d; body.walk.bestAt = now; }
-    if (rising && sim.isOnGround !== false && typeof sim.jump === "function" && now - (body.walk.lastJumpAt ?? body.walk.at - 4) >= 6) { try { sim.jump(); body.walk.lastJumpAt = now; limit.jumps++; stats.climbJump = (stats.climbJump || 0) + 1; hooks.noteFail(bot, "body:climb_jump", new Error(`y=${sim.location.y.toFixed(2)} dest_y=${dest.y.toFixed(2)} n=${stats.climbJump} attempt=${limit.jumps}`)); } catch {} } // v0.5.329 §1 形3: 段の手前で跳んで上る
+    if (limit && body.actions.straight && body.walk.reaim && sp.y >= dest.y - 0.15) { try { sim.moveToLocation(dest); } catch {} body.walk.reaim = false; }
+    if (rising && sim.isOnGround !== false && typeof sim.jump === "function" && now - (body.walk.lastJumpAt ?? body.walk.at - 4) >= 6) { try { sim.jump(); if (body.actions.straight) { sim.moveToLocation(dest); body.walk.reaim = true; } body.walk.lastJumpAt = now; limit.jumps++; stats.climbJump = (stats.climbJump || 0) + 1; hooks.noteFail(bot, "body:climb_jump", new Error(`y=${sim.location.y.toFixed(2)} dest_y=${dest.y.toFixed(2)} n=${stats.climbJump} attempt=${limit.jumps}`)); } catch {} } // v0.5.329 §1 形3: 段の手前で跳んで上る
     follow();
     if (now - body.walk.bestAt > BODY.WALK_NO_PROGRESS_TICKS) { try { sim.stopMoving(); } catch {} body.walk = null; stats.walkFailed++; traceSim(r, now, { ev: "walk_failed", dest: round(dest), pos: round(sim.location) }); return { status: "failed", reason: "no_progress" }; }
     return { status: "walking" };
+  }
+  // Synchronize the visible model only. The simulated player moves physically.
+  function syncRecoveryPose(bot, r) {
+    const body = bodyFor(bot,r);
+    if (!body) return;
+    const pos = body.sim.location;
+    if (distance(bot.location,pos) > .015) bot.teleport(pos);
+    body.sync = { ...bot.location };
   }
   function climbAttempt(r, dim, pos, now) {
     const attempt = r.climbLimit;
@@ -570,7 +580,7 @@ export function createBodyManager(gt, mc, hooks) {
     stats.walkFailed++;
     if (!limit.noted) {
       limit.noted = true;
-      hooks.noteFail(bot, "body:climb_budget", new Error(`dest=${key} jumps=${limit.jumps} why=${limit.jumps >= 5 ? "jumps" : "time"}`));
+      hooks.noteFail(bot, "body:climb_budget", new Error(`dest=${key} jumps=${limit.jumps} why=${limit.jumps >= 5 ? "jumps" : "time"} pos=${cellKey(body.sim.location)} grounded=${body.sim.isOnGround}`));
     }
     return { status: "failed", reason: "climb_budget" };
   }
@@ -582,6 +592,6 @@ export function createBodyManager(gt, mc, hooks) {
   }
 
   return {
-    available, tick, followExcavation, cleanup, isBody, release, measureRange, breakAt, attackAt, walkTo, drainLoot, superviseBreak, lentOf, relocate,
+    available, tick, followExcavation, cleanup, isBody, release, measureRange, breakAt, attackAt, walkTo, syncRecoveryPose, drainLoot, superviseBreak, lentOf, relocate,
   };
 }
