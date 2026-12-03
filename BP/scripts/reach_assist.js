@@ -44,10 +44,10 @@ export function standable(cellAt, x, y, z) {
 
 // 状況を見分けて次の一手を返す。
 //   feet: 今の足元の位置 (小数可) / target: 目標のセル / inv: { blocks: 積めるブロックの数 } / tries: 同じ目標での nudge 回数 / visited: 最近行った場所の Set("x,z")
-export function diagnoseReach({ cellAt, feet, target, inv = {}, tries = 0, visited = null }) {
+export function diagnoseReach({ cellAt, feet, target, inv = {}, tries = 0, visited = null, needsAccess = false }) {
   const f = cell(feet);
   const d = eyeDist(feet, target);
-  if (d <= REACH.REACH) return { kind: "reached", why: `eye_dist=${d.toFixed(1)}` };
+  if (d <= REACH.REACH && !needsAccess) return { kind: "reached", why: `eye_dist=${d.toFixed(1)}` };
   const below = cellAt(f.x, f.y - 1, f.z);
   const high = target.y + 0.5 > feet.y + REACH.EYE + 1.0; // 目の高さより 1 以上上
   const flat = Math.hypot(target.x + 0.5 - feet.x, target.z + 0.5 - feet.z);
