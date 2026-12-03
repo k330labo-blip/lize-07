@@ -1379,7 +1379,7 @@ function noteWorkHold(bot, r, w, why) {
     wh.lastWhy = why || wh.lastWhy || "";
     if (w.left < wh.left) wh.totalMs = 0;
     wh.left = w.left;
-    if (wh.lastAt && now > wh.lastAt) wh.totalMs += Math.min(now - wh.lastAt, 2000);
+    if (wh.lastAt && now > wh.lastAt) wh.totalMs += Math.min(now - wh.lastAt, 2000); if (typeof stalledWoodApproach === "function" && stalledWoodApproach(bot, r, w, wh, now)) return false;
     wh.lastAt = now;
     if (!wh.noted) { wh.noted = true; noteFail(bot, "work:hold", new Error(key)); }
     if (wh.totalMs > 30000) { noteFail(bot, "work:hold_exhausted", new Error(key)); if (typeof abandonWoodWork === "function" && abandonWoodWork(bot, r, w, "hold_exhausted")) return false; try { if (!r.workBan) r.workBan = createWorkBanState(); const bt = w.main || w; recordWorkBan(r.workBan, bt.loc || bt, bt.typeId, now); pruneWorkBans(r.workBan, now); } catch {} return false; } // cycle0832 F5: 枯渇時に主対象 (遮蔽セルでなく w.main) を60秒 ban
@@ -3353,7 +3353,7 @@ function exitTunnelIfNeeded(bot, r) {
     }
     let step = null;
     for (let i = 0; i < 4 && r.tunnelPath.length; i++) {
-      const cand = r.tunnelPath.pop();
+      const cand = r.tunnelPath.pop(); if (typeof rejectedClimbEdge === "function" && rejectedClimbEdge(bot, r, cand)) { r.tunnelExiting = false; r.tunnelExitHold = null; startDigUp(bot, r, "exit_hold"); return; }
       const g = tunnelGateDest(bot, r, cand); // queue3 step3: 帰路も tunnel ゲート経由 (再充填セルへ無検査で入らない)
       if (!g.dest && g.action === "digging") { r.tunnelPath.push(cand); r.target = { x: p.x, y: p.y, z: p.z }; break; } /* v0.5.326 §1: 掘削中は exit_hold の時計を進めない */ if (!g.dest) { // hold: step not consumed (returned to path). cycle0033 F4: cumulative hold clock (branchmine holdHeld shape); over 30s discard path and delegate to normal movement
         r.tunnelPath.push(cand);
@@ -3988,7 +3988,7 @@ function tickBranchMine(bot, owner, r, ctx) {
       if (dec.apply && dec.dir && (dec.dir.x !== before.x || dec.dir.z !== before.z)) { r.mineDir = dec.dir; r.resteerGuard = recordResteerApplied(r.resteerGuard, lk, dec.dir, before); }
     } catch {}
   };
-  const pos = bot.location, dim = bot.dimension;
+  const pos = bot.location, dim = bot.dimension; if (typeof holdBranchForClimbDetour === "function" && holdBranchForClimbDetour(bot, r)) return;
   if (r.branchFace) r.branchFace.sampling = false; const targetY = (r.mineNavigation?.depthLeg === leg ? r.mineNavigation.depth : null) ?? (typeof cobbleBranchDepth === "function" ? cobbleBranchDepth(r, leg) : null) ?? (Number.isFinite(leg.depth) ? leg.depth + ((r.mineDepthShift && r.mineDepthShift.key === `${leg.item || ""}`) ? r.mineDepthShift.dy : 0) : leg.depth); // MINE-RELOCATE-01 (v0.5.316): 場所替えで深さも少しずらす
   // LIQUID-STAND-ESCAPE-01: 液体の上/中から潜り始めない。乾いた立ち位置へ移ってから起点を作る
   try { if (standOnLiquid(dim, pos) && typeof fillLiquidNear === "function" && fillLiquidNear(bot, r, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }, "stand")) { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = (typeof findDryDiveStart === "function" ? findDryDiveStart(dim, pos) : null) || findDryStand(dim, pos, 10); if (typeof noteDiveBlock === "function") noteDiveBlock(bot, r, "stand_liquid", pos, !!ds); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {} { const ng = (typeof mineLegNoGain === "function") ? mineLegNoGain(bot, r, leg) : false; if (ng === "relocate") { try { relocateMineLeg(bot, owner, r, leg); } catch {} return; } if (ng === true) { try { say(owner, bot, `${({ "group:cobble": "丸石", "group:logs": "原木", "group:planks": "板材" })[leg.item] || nameOfItem(leg.item) || "目当ての鉱石"}を探して45分、場所も変えながら掘り続けましたが、見つかりませんでした。作業を中止します`, true); } catch {} r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; try { if (r.longtask) abortLongTask(bot, null, r); else cancelMission(bot, owner, r, true); } catch {} return; } } if (r.mineRelocTo) { const rl = r.mineRelocTo; if (Math.hypot(pos.x - rl.x, pos.z - rl.z) > 1.5 && Math.abs(pos.y - rl.y) < 6 && Date.now() - (r.mineRelocAt || (r.mineRelocAt = Date.now())) < 20000) { r.target = rl; return; } r.mineRelocTo = null; r.mineRelocAt = 0; } // KEEP-AT-IT-01 (v0.5.308): 掘り直しの場所へ移ってから再開 (20秒で着かなければその場で再開)
@@ -4294,7 +4294,7 @@ function shrinkLegToRemain(leg, have) {
   return { ...leg, need: crafts * outPer, crafts, needs };
 }
 function tickLongTask(bot, owner, r, ctx) {
-  const lt = r.longtask; if (!lt) return false;
+  const lt = r.longtask; if (!lt) return false; if (typeof tickOreLegBudget === "function" && tickOreLegBudget(bot, owner, r, lt)) return true;
   if (lt.waitForStock && Date.now() - (lt.waitForStock.at || 0) > STOCK_WAIT_MAX_MS) { try { noteFail(bot, "longtask:stock_wait_timeout", new Error(String(lt.waitForStock.item))); } catch {} say(owner, bot, `${nameOfItem(lt.waitForStock.item)}が届かなかったので、長期タスクを中断します`, true); lt.waitForStock = null; return abortLongTask(bot, owner, r); } if (lt.userHold || lt.waitForStock) { if (lt.waitForStock && countOfGroup(countInv(bot), lt.waitForStock.item) >= lt.waitForStock.amount) { lt.waitForStock = null; lt.toolPrepFails = 0; r.toolPrepFailTotal = 0; saveLongTask(bot, r); say(owner, bot, "不足していた物を確認できたので、残りの作業を続けます。", true); } if (lt.userHold || lt.waitForStock) { r.target = { ...bot.location }; return !safetyDanger(ctx); } } if (lt.supplyRun && tickSupplyRecovery(bot, owner, r, lt, ctx)) return true; // R-C4-1 (cyc2375): leg が切り替わるたびに指定道具の装備を再適用する読み手 (工程中の持ち替えで外れた場合の復帰)
   try { if (lt.tool && r.toolAppliedLegIdx !== lt.legIdx) { r.toolAppliedLegIdx = lt.legIdx; applyRequestedTool(bot, owner, r, lt.tool); if (r.toolUseNote) r.toolUseNote = null; } } catch {}
   let fbIds = Array.isArray(lt.forbiddenTargets) ? [...lt.forbiddenTargets] : []; try { if (!Array.isArray(lt.baseForbiddenTargets)) lt.baseForbiddenTargets = deriveBaseForbiddenIds(lt.forbiddenTargets, r.sessionForbids, "gather"); fbIds = recomputeForbiddenIds(lt.baseForbiddenTargets, r.sessionForbids, "gather"); lt.forbiddenTargets = fbIds; } catch {} // v0.5.79: 和集合の単調増加を置換へ (解除が実行中タスクへ反映される) // cycle0117 G6-b: lt スナップショットと現行セッション禁止の和集合 (開始後の禁止も拾う)。断片ハーネス等で純粋核が無い環境ではスナップショットへ fail-safe
@@ -5426,7 +5426,7 @@ function tickMission(bot, owner, ctx, scan) {
       else if (!r.mineLeg && r.plainDigMission === m.id) r.plainDigFoldedFor = m.id; // 潜行が畳まれた (塞がれ・道具不足等) → 以後は従来の探索→保留
     }
   } catch {}
-  const wCand = buildWithdrawCandidate(bot, r, m, step);
+  const wCand = buildWithdrawCandidate(bot, r, m, step); if (r.oreBranchOnly && r.mineLeg && !ft.found) searchExhausted = true;
   const obs = {
     canDigDown, digEager, mineLegReady: !!(r.mineLeg && searchExhausted && !r.mineLeg.plain), // DIG-NO-SUSPEND-01 (v0.5.308): 長期タスクの潜行 leg は探し尽くしたら保留でなく dig 指示へ
     regionSearch, searchExhausted,
@@ -6091,7 +6091,7 @@ const GOAL_TAG = {
   mine_ore: "採掘に向かっています", gather_wood: "伐採に向かっています", gather_stone: "採石に向かっています",
   follow_owner: "追従中", explore_nearby: "周囲を確認中", idle_near_owner: "そばにいます",
 };
-function statusTagOf(bot, r, effAct) {
+function statusTagOf(bot, r, effAct) { if (r.recoveryStatus && !r.mission && !r.longtask && Date.now() < r.recoveryStatus.until) return r.recoveryStatus.text;
   if (r.structureRun) { const { label, phase } = r.structureRun; if (r.structureBoat) return "ボートで探索中"; if (phase === "interior") return "構造物の中を調べています"; if (phase === "portal") return "ポータルを探しています"; if (phase === "gateway") return "エンドゲートウェイを探しています"; return phase === "return" ? "探索から帰還中" : phase === "guide" ? `${label}へ案内中` : `${label}を探索中`; } if (r.longtask) {
     const lt = r.longtask;
     if (lt.phase === "deliver") return `${lt.name}をお届け中`;
@@ -6142,7 +6142,7 @@ system.runInterval(() => {
     const bot = findBotEntity(p.id); if (!bot) continue;
     if ((tick + idx++ * 3) % 2 !== 0) continue;
     const r = rt(bot);
-    r.excavationMove = null; r.caveReturnMove = false; r.woodReachMove = false;
+    r.excavationMove = null; r.caveReturnMove = false; r.woodReachMove = false; r.oreBranchOnly = false;
     const { ctx, scan } = buildContext(bot, p);
     r.lastCtx = ctx;
     // TAKEBAN-RELEASE-MISSIONGATED-01 (cyc2391 A13 確定, cyc2406 統合): 早期解除は従来 tickMission の active ゲート内にしか無く、ミッション外で付いた ban は在庫が空いても最大60秒残った。本体ループの常時経路 (buildContext 直後・在庫は同一 ctx) へ移設し、ミッション有無に無関係に評価する。条件 (inv 読めて満杯でない) は従来どおり。
@@ -6177,7 +6177,7 @@ system.runInterval(() => {
     if (!consumed && !r.longtask && r.toolNeed && tickToolPrepPromote(bot, p, r)) consumed = true;
     tickConditionWindow(bot, p, r, ctx); // R-C2-4 (cyc2380): window 終了監視は mission 稼働中にも評価する (保留側ガードの外)
     if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; if (!consumed && r.whAfterCraft && typeof tickWarehouseAfterCraft === "function" && tickWarehouseAfterCraft(bot, p, r)) consumed = true; if (r.capStall && typeof tickCapStall === "function") { try { if (tickCapStall(bot, p, r)) consumed = true; } catch {} } /* v0.5.325 §3 */ // WH-AUTO-01: チェストを作り終えたら置いて整理し直す // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
-    let liqEsc = false; try { if (!r.structureBoat && !r.structureRun?.landing) liqEsc = tickLiquidEscape(bot, p, r); if (!liqEsc && typeof redirectFailedReturn === "function") liqEsc = redirectFailedReturn(bot, p, r); if (r.waterExit || r.returnDetourMoving) consumed = liqEsc || consumed; } catch {} // LIQUID-STAND-ESCAPE-01
+    let liqEsc = false; try { if (!r.structureBoat && !r.structureRun?.landing) liqEsc = tickLiquidEscape(bot, p, r); if (!liqEsc && typeof redirectFailedReturn === "function") liqEsc = redirectFailedReturn(bot, p, r); if (typeof consumeRecoveryTerminal === "function") consumeRecoveryTerminal(bot, p, r); if (r.waterExit || r.returnDetourMoving) consumed = liqEsc || consumed; } catch {} // LIQUID-STAND-ESCAPE-01
     if (!liqEsc && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
     if (!liqEsc && !consumed && tickSustainDescent(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-b: 持続採掘の降下駆動 (mission/longtask 稼働中は decide 側で譲るため、ここでは consumed のみを見る)
     if (!liqEsc && !consumed && r.sustain?.phase === "at_depth" && tickSustainBranch(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-c2b: ブランチ幾何の駆動接続 (形B)。降下が手を離した at_depth でのみ幾何駆動へ渡す
@@ -8313,7 +8313,7 @@ function bodyAttack(bot, r, e) {
   noteBodyFallback(bot, r, "attack", res.reason); return "legacy";
 }
 // 掘削の前進・坑道の帰り道は身体が歩く。歩けない時だけ旧方式 (モデル teleport) に倒し、理由を記録する。
-function excavationMoveTo(bot, r, dest, reason) {
+function excavationMoveTo(bot, r, dest, reason) { if (typeof rejectedClimbEdge === "function" && rejectedClimbEdge(bot, r, dest) && beginClimbDetour(bot, r, { dest, reason })) return true;
   if (bodies.available && r.body) { r.excWalk = { dest: { x: dest.x, y: dest.y, z: dest.z }, reason, at: system.currentTick }; return true; }
   noteBodyFallback(bot, r, "excavation_move", bodies.available ? "no_body" : "api_unavailable");
   try { bot.teleport(dest); noteTunnelTp(r, reason); try { bodies.followExcavation(bot, r, reason); } catch {} } catch {}
@@ -9124,7 +9124,7 @@ function reachAssist(bot, owner, r, target, tag, needsAccess = false) {
 // mineFoundGate の手前の判断。null = 従来の判断へ渡す / ft = これを使う (MINE-FOUND-GATE を迂回)
 function caveGate(bot, owner, r, step, ft) {
   if (step && step.type === "gather_block" && !r.mineLeg && !r.work && ft && ft.found && ft.kind === "block" && /_log$|_stem$|_wood$/.test(String(ft.typeId || ""))) { const ra = reachAssist(bot, owner, r, ft.loc, "wood"); return ra === "working" ? ft : null; } // v0.5.343 §5: 原木にも届かない時の手当て (葉の上から降りる) をつなぐ
-  if (!step || step.type !== "gather_block" || !r.mineLeg || r.work) return null; if (typeof caveSurveySpent === "function" && caveSurveySpent(bot, r)) return null;
+  if (!step || step.type !== "gather_block" || !r.mineLeg || r.work) return null; if (r.oreBranchOnly && !r.cave || (typeof caveSurveySpent === "function" && caveSurveySpent(bot, r))) return null;
   const now = Date.now(), dim = bot.dimension, cellAt = caveCellAt(dim), want = caveWantOre(step);
   const pos = bot.location;
   // 探索していない時: 見えている鉱石に届かなければ手当てを先に試す (外すのは手当てが尽きてから = 従来の MINE-FOUND-GATE)
@@ -9344,7 +9344,7 @@ function digUpStep(bot, r) {
   if (cellLiquidAt(dim, f.x, f.y, f.z) === true || cellLiquidAt(dim, f.x, f.y - 1, f.z) === true) return pillarUpStep(bot, r, d.why);
   const tw = d.toward; const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([dx, dz]) => ({ dx, dz, s: (d.dir && d.dir.dx === dx && d.dir.dz === dz ? 10 : 0) + (tw ? (dx * (tw.x - p.x) + dz * (tw.z - p.z)) / (Math.hypot(tw.x - p.x, tw.z - p.z) || 1) : 0) })).sort((a, b) => b.s - a.s);
   for (const { dx, dz } of dirs) {
-    if (d.badDirs && d.badDirs[`${f.x},${f.y},${f.z},${dx},${dz}`]) continue;
+    if (d.badDirs && d.badDirs[`${f.x},${f.y},${f.z},${dx},${dz}`] || (typeof rejectedClimbEdge === "function" && rejectedClimbEdge(bot, r, { x:f.x+dx, y:f.y+1, z:f.z+dz }))) continue;
     const cells = [{ x: f.x, y: f.y + 2, z: f.z }, { x: f.x + dx, y: f.y + 2, z: f.z + dz }, { x: f.x + dx, y: f.y + 1, z: f.z + dz }];
     if (cells.some((c) => lavaNear(dim, c))) continue;
     let wet = false; for (const c of cells) if (cellLiquidAt(dim, c.x, c.y, c.z) === true) wet = true;
@@ -10964,7 +10964,7 @@ function finishFailedLiquidEscape(bot, owner, r, recovery) {
 function prepareUndergroundMining(bot, r, step, found, directive) {
   if (!r.mineLeg || step?.type !== "gather_block" || found.found || r.tunnelExiting) return false;
   if (directive.action !== "dig" && !(directive.action === "move" && directive.target?.type === "search")) return false;
-  if (!undergroundPrefersBranch(bot, r) && !r.miningRedirect) return false;
+  if (!undergroundPrefersBranch(bot, r) && !r.miningRedirect && !r.oreBranchOnly) return false;
   r.target = { ...(r.excWalk?.dest || bot.location) };
   r.moveAct = "follow";
   return true;
@@ -11053,25 +11053,25 @@ function tickWaterExit(bot, owner, r, now) {
     return false;
   }
   const c = cellOfLiquidEscape(pos);
-  if (dryStandOk(dim, c.x, c.y, c.z)) {
+  if (typeof recoveryFooting === "function" ? recoveryFooting(dim, c) && (!r.body?.sim || r.body.sim.isOnGround === true) : dryStandOk(dim, c.x, c.y, c.z)) {
     r.waterExit = null;
     r.liquidEscape = null;
     r.waterExitOutcome = { at: now, dim: dim.id, task: r.longtask || r.mission };
-    noteFail(bot, "liquid:recovery_resume", new Error(`attempts=${state.attempts}`));
+    noteFail(bot, "liquid:recovery_resume", new Error(`attempts=${state.attempts}`)); if (typeof queueRecoveryTerminal === "function") queueRecoveryTerminal(r, "resume");
     return false;
   }
   const active = r.liquidEscape;
   if (active) {
     const end = liquidEscapeEnd(bot, r, active, pos, true, now);
     if (!end) return true;
-    state.rejected.add(liquidEscapeKey(active.dest));
+    state.rejected.add(liquidEscapeKey(active.dest)); if (typeof queueRecoveryTerminal === "function") noteFail(bot, "liquid:recovery_result", new Error(`${end} dest=${liquidEscapeKey(active.dest)} at=${liquidEscapeKey(pos)}`));
     r.liquidEscape = null;
   }
   if (now - state.at < 16000 && state.attempts < 4) {
-    const dest = waterExitNeighbor(dim, pos, state.rejected);
+    const dest = (typeof recoverySwimGoal === "function" && recoverySwimGoal(bot, pos, state.rejected)) || waterExitNeighbor(dim, pos, state.rejected);
     if (dest) {
       state.attempts++;
-      r.liquidEscape = { dest, swim: true, until: now + 3400 };
+      r.liquidEscape = { dest, swim: true, until: Math.min(now + (dest.y - pos.y >= 2 ? 6500 : 3400), state.at + 16000) };
       r.simMove = null;
       noteFail(bot, "liquid:recovery_move", new Error(`attempt=${state.attempts} dest=${liquidEscapeKey(dest)}`));
       return true;
@@ -11080,7 +11080,7 @@ function tickWaterExit(bot, owner, r, now) {
   noteFail(bot, "liquid:recovery_stop", new Error(`attempts=${state.attempts} reason=no_safe_exit`));
   r.waterExit = null;
   r.waterExitOutcome = { at: now, dim: dim.id, task: null };
-  say(owner, bot, "水から出られる道を確認できませんでした。ここで作業を中断します", true);
+  if (typeof queueRecoveryTerminal === "function") { queueRecoveryTerminal(r, "no_safe_exit"); return false; } say(owner, bot, "水から出られる道を確認できませんでした。ここで作業を中断します", true);
   if (r.longtask) abortLongTask(bot, owner, r);
   else if (r.mission) cancelMission(bot, owner, r, true);
   r.mineLeg = null;
@@ -11127,7 +11127,7 @@ function redirectFailedReturn(bot, owner, r) {
     if (arrived && reachedOwner) { r.waterExitOutcome = null; return false; }
     if (arrived || Date.now() >= outcome.until || moveFailedFor(r, outcome.detour)) {
       noteFail(bot, "liquid:return_unreachable", new Error(arrived ? "alternate_reached" : "alternate_failed"));
-      say(owner, bot, "元の帰還点へ行けません。今いる場所まで迎えに来てください", true);
+      if (typeof queueRecoveryTerminal === "function") { queueRecoveryTerminal(r, "return_unreachable"); r.waterExitOutcome = null; return false; } say(owner, bot, "元の帰還点へ行けません。今いる場所まで迎えに来てください", true);
       if (r.longtask) abortLongTask(bot, owner, r);
       else if (r.mission) cancelMission(bot, owner, r, true);
       r.returnLatch = null;
@@ -11232,9 +11232,9 @@ function sampleMiningFace(bot, owner, r, leg, depth) {
   if (r.branchFace?.leg !== leg) r.branchFace = { leg, have, broken: 0, relocations: 0 };
   const face = r.branchFace;
   face.sampling = true;
-  if (face.broken < 48) return false;
+  const minBreaks = typeof miningFaceWindow === "function" ? miningFaceWindow(face, have) : 48; if (face.broken < minBreaks) return false;
   const gained = Math.max(0, have - face.have);
-  const lowYield = gained * 48 < face.broken * 2;
+  const lowYield = typeof miningFaceWindow === "function" ? gained === 0 : gained * 48 < face.broken * 2;
   noteFail(bot, "branchmine:face_yield", new Error(`item=${leg.item} broken=${face.broken} gained=${gained} relocate=${lowYield && face.relocations < 4}`));
   face.broken = 0;
   face.have = have;
@@ -11293,7 +11293,7 @@ function resolveWoodHold(bot, owner, r, work) {
 }
 
 function redirectClimb(bot, r, walk) {
-  if (r.work && abandonWoodWork(bot, r, r.work, "climb_budget")) return true;
+  if (r.work && abandonWoodWork(bot, r, r.work, "climb_budget")) return true; if (typeof beginClimbDetour === "function" && beginClimbDetour(bot, r, walk)) return true;
   if (walk.reason === "tunnel_return") {
     r.tunnelExiting = false;
     r.tunnelExitHold = null;
@@ -11320,4 +11320,173 @@ function rejectCaveOre(bot, r, cave, goal, now) {
     cave.wpAt = now;
     caveLog(bot, "cave:return", `start why=ore_route_cap found=${cave.found} path=${cave.path.length}`);
   }
+}
+
+// 退避層の結果は通常の判断ループで一度だけ確定する。
+function queueRecoveryTerminal(r, reason) {
+  r.recoveryTerminal = { reason, mission: r.mission, task: r.longtask };
+}
+
+function consumeRecoveryTerminal(bot, owner, r) {
+  const result = r.recoveryTerminal;
+  if (!result) return false;
+  r.recoveryTerminal = null;
+  if (result.mission !== r.mission || result.task !== r.longtask) return false;
+  r.excWalk = null;
+  r.tunnelExiting = false;
+  r.moveAct = null;
+  if (result.reason === "resume") {
+    r.liquidSince = null;
+    r.headWetSince = 0;
+  } else {
+    if (r.longtask) abortLongTask(bot, owner, r);
+    if (r.mission) cancelMission(bot, owner, r, true);
+    r.returnLatch = null;
+    r.mineLeg = null;
+    r.work = null;
+    r.digUp = null;
+    r.target = null;
+    const text = result.reason === "return_unreachable" ? "帰還できず中断しました" : result.reason === "climb_unreachable" ? "坑道を上がれず中断しました" : "水から上がれず中断しました";
+    r.recoveryStatus = { text, until: Date.now() + 30000 };
+    say(owner, bot, text, true);
+  }
+  noteFail(bot, "mission:recovery_terminal", new Error(`reason=${result.reason} task=${!!result.task} mission=${!!result.mission}`));
+  return true;
+}
+
+// 体・頭・支持面の実測で復帰を判断する。隣接水は足場の成立に影響しない。
+function recoveryFooting(dim, c) {
+  const floor = { ...c, y: c.y - 1 };
+  const below = idAt(dim, floor);
+  return !!below && solidOfTypeId(below) && cellLiquidAt(dim, floor.x, floor.y, floor.z) === false &&
+    passableId(idAt(dim, c)) && passableId(idAt(dim, { ...c, y: c.y + 1 }));
+}
+
+function recoverySwimGoal(bot, pos, rejected) {
+  const dim = bot.dimension;
+  const c = cellOfLiquidEscape(pos);
+  for (const y of [c.y + 1, c.y]) {
+    for (const [dx, dz] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const p = { x:c.x+dx, y, z:c.z+dz };
+      const dest = { x:p.x+0.5, y, z:p.z+0.5 };
+      if (rejected.has(liquidEscapeKey(dest)) || !recoveryFooting(dim, p)) continue;
+      const above = idAt(dim, { ...c, y:c.y+2 });
+      if (y === c.y || passableId(above) || /water/.test(above || "")) return dest;
+    }
+  }
+  let highest = null;
+  for (let dy = 1; dy <= 8; dy++) {
+    const p = { x:c.x, y:c.y+dy, z:c.z };
+    const foot = idAt(dim, p), head = idAt(dim, { ...p, y:p.y+1 });
+    if ((!passableId(foot) && !/water/.test(foot || "")) || (!passableId(head) && !/water/.test(head || ""))) break;
+    if (Math.abs(p.y - pos.y) < 1) continue;
+    const dest = { x:p.x+0.5, y:p.y, z:p.z+0.5 };
+    if (!rejected.has(liquidEscapeKey(dest))) highest = dest;
+    if (passableId(foot) && passableId(head)) break;
+  }
+  return highest;
+}
+
+function tickOreLegBudget(bot, owner, r, task) {
+  if (task.userHold || task.waitForStock || task.supplyRun || !r.mission) return false;
+  const leg = task.legs[task.legIdx];
+  if (leg?.type !== "gather" || !Number.isFinite(leg.depth) || requiredLevelFor(leg.item) < 2) return false;
+  if (r.oreBudgetTask !== task) {
+    r.oreBudgetTask = task;
+    r.oreBudgets = new WeakMap();
+  }
+  let budget = r.oreBudgets.get(leg);
+  const tick = system.currentTick;
+  const have = countOfGroup(countInv(bot), leg.item);
+  if (!budget || have > budget.have) {
+    budget = { have, tick, stage: 0 };
+    r.oreBudgets.set(leg, budget);
+  }
+  const elapsed = tick - budget.tick;
+  r.oreBranchOnly = budget.stage > 0;
+  if (elapsed >= 20000) {
+    noteFail(bot, "branchmine:leg_no_yield_stop", new Error(`item=${leg.item} have=${have} ticks=${elapsed}`));
+    abortLongTask(bot, owner, r);
+    if (r.mission) cancelMission(bot, owner, r, true);
+    r.cave = null;
+    r.work = null;
+    r.excWalk = null;
+    r.digUp = null;
+    r.tunnelExiting = false;
+    r.target = null;
+    say(owner, bot, "採掘場所を変えても必要な鉱石が増えなかったため、中断します", true);
+    return true;
+  }
+  const switchAt = budget.stage === 0 ? 9000 : 15000;
+  if (budget.stage >= 2 || elapsed < switchAt) return false;
+  budget.stage++;
+  r.oreBranchOnly = true;
+  r.cave = null;
+  r.tunnelExiting = false;
+  r.tunnelExitHold = null;
+  r.tunnel = null;
+  r.work = null;
+  r.mTargetLoc = null;
+  r.mTargetKey = "";
+  r.mLock = null;
+  if (!r.mineLeg) cancelMission(bot, owner, r, true);
+  if (budget.stage === 2) {
+    const dir = r.mineDir;
+    if (dir) r.mineDir = { x:dir.z, z:-dir.x };
+    r.branchFace = null;
+  }
+  noteFail(bot, "branchmine:leg_no_yield_switch", new Error(`item=${leg.item} have=${have} ticks=${elapsed} stage=${budget.stage}`));
+  return false;
+}
+
+function miningFaceWindow(face, have) {
+  // 346: 収量が観測された区間は48個の観測窓を維持し、空振りだけ早く見切る。
+  return have > face.have ? 48 : 24;
+}
+
+function beginClimbDetour(bot, r, walk) {
+  if (!["tunnel_return", "dig_up", "branch_advance", "surface_exit"].includes(walk.reason)) return false;
+  const c = cellOfLiquidEscape(bot.location);
+  const previous = r.climbDetour;
+  const sameArea = previous?.dim === bot.dimension.id && dist(previous.origin, c) < 5;
+  const detour = sameArea ? previous : { dim: bot.dimension.id, origin: c, edges: new Set() };
+  r.climbDetour = detour;
+  const edge = liquidEscapeKey(walk.dest);
+  const repeated = detour.edges.has(edge);
+  detour.edges.add(edge);
+  r.tunnelExiting = false;
+  r.tunnelExitHold = null;
+  r.spiral = null;
+  if (repeated || detour.edges.size >= 4 || !startDigUp(bot, r, "exit_hold")) {
+    r.digUp = null;
+    if (r.longtask || r.mission) queueRecoveryTerminal(r, "climb_unreachable");
+    r.target = null;
+  }
+  noteFail(bot, "move:climb_detour", new Error(`reason=${walk.reason} rejected=${detour.edges.size}`));
+  return true;
+}
+
+function holdBranchForClimbDetour(bot, r) {
+  if (r.recoveryTerminal?.reason === "climb_unreachable") return true;
+  if (r.digUp && r.climbDetour?.dim === bot.dimension.id && dist(r.climbDetour.origin, bot.location) < 5) return true;
+  return false;
+}
+
+function rejectedClimbEdge(bot, r, dest) {
+  return r.climbDetour?.dim === bot.dimension.id && dist(r.climbDetour.origin, bot.location) < 5 &&
+    r.climbDetour.edges.has(liquidEscapeKey(dest));
+}
+
+function stalledWoodApproach(bot, r, w, wh, now) {
+  const current = w.main || w;
+  if (!isTrunkType(current.typeId) || !["approach", "out_of_reach", "dig_first_unbreakable"].includes(wh.lastWhy)) return false;
+  const pos = bot.location;
+  const distance = r.target ? dist(pos, r.target) : Infinity;
+  const goal = r.target ? liquidEscapeKey(r.target) : null;
+  if (!wh.woodProgress || wh.woodProgress.goal !== goal || distance + 0.35 < wh.woodProgress.best) {
+    wh.woodProgress = { goal, best: distance, at: now };
+    return false;
+  }
+  if (now - wh.woodProgress.at < 8000) return false;
+  return abandonWoodWork(bot, r, w, "approach_no_progress");
 }

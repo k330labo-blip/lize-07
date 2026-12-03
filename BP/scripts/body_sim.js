@@ -530,7 +530,7 @@ export function createBodyManager(gt, mc, hooks) {
     const sim = body.sim, sp = sim.location;
     const follow = () => { const p = sim.location; if (distance(bot.location, p) > 0.015) { try { bot.teleport(p); } catch {} } body.sync = { ...bot.location }; };
     if (Math.hypot(sp.x - dest.x, sp.z - dest.z) <= BODY.WALK_ARRIVE_H && Math.abs(sp.y - dest.y) <= (body.walk?.climb ? 0.35 : BODY.WALK_ARRIVE_V)) {
-      try { sim.stopMoving(); } catch {} follow(); if (body.walk?.climb || body.climbLimit && sp.y >= body.climbLimit.dest.y - 0.25) body.climbLimit = null; body.walk = null; stats.walk++;
+      try { sim.stopMoving(); } catch {} follow(); if (r.climbLimit && sim.isOnGround === true && (sp.y >= r.climbLimit.origin.y + 1.8 || Math.hypot(sp.x-r.climbLimit.origin.x, sp.z-r.climbLimit.origin.z) > 3)) r.climbLimit = null; body.walk = null; stats.walk++;
       return { status: "arrived" };
     }
     const key = cellKey(dest);
@@ -539,34 +539,38 @@ export function createBodyManager(gt, mc, hooks) {
       let issued = false;
       const climb = dest.y > sp.y + 0.5 && dest.y <= sp.y + 1.6 && Math.hypot(sp.x - dest.x, sp.z - dest.z) <= 1.6; // v0.5.329 §1 形3: 1 段上り
       if (climb) {
-        const limit = body.climbLimit;
-        const sameRise = limit && Math.abs(limit.dest.y - dest.y) <= 1 && distance(limit.origin, sp) <= 2;
-        if (!sameRise) body.climbLimit = { dest: { ...dest }, origin: { ...sp }, jumps: 0, at: now };
-        if (body.climbLimit.jumps >= 5 || now - body.climbLimit.at >= 60) {
-          return failClimb(bot, body, stats, key);
-        }
+        const limit = climbAttempt(r, bot.dimension.id, sp, now);
+        if (limit.jumps >= 5 || now - limit.at >= 60) return failClimb(bot, body, stats, key, limit);
       }
       try { if ((dest.y <= sp.y + 0.5 || climb) && body.actions.straight) { sim.moveToLocation(dest); issued = true; } } catch {} // 坑内の 1 段上りは経路探索 (1 マス幅で失敗しやすく、進まず時間切れ → テレポートで代用していた) ではなく直進 + 跳ぶ
       if (!issued) { try { sim.navigateToLocation(dest, 1); issued = true; } catch (err) { hooks.noteFail(bot, "body:walk_api_error", err); } }
-      body.walk = { key, at: now, best: Infinity, bestAt: now, climb, jumped: false }; if (climb) { try { hooks.noteFail(bot, "body:climb_step", new Error(`rise=${(dest.y - sp.y).toFixed(2)} flat=${Math.hypot(sp.x - dest.x, sp.z - dest.z).toFixed(2)} straight=${!!body.actions.straight} jump=${typeof sim.jump === "function"}`)); } catch {} } // v0.5.339 §1: 判断点の記録 (分岐に入ったか)
+      body.walk = { key, at: now, best: Infinity, bestAt: now, climb }; if (climb) { try { hooks.noteFail(bot, "body:climb_step", new Error(`rise=${(dest.y - sp.y).toFixed(2)} flat=${Math.hypot(sp.x - dest.x, sp.z - dest.z).toFixed(2)} straight=${!!body.actions.straight} jump=${typeof sim.jump === "function"}`)); } catch {} } // v0.5.339 §1: 判断点の記録 (分岐に入ったか)
       if (!issued) { stats.walkFailed++; body.walk = null; return { status: "failed", reason: "api_error" }; }
     }
-    const limit = body.walk.climb ? body.climbLimit : null;
-    if (limit && (limit.jumps >= 5 || now - limit.at >= 60)) return failClimb(bot, body, stats, key);
+    const rising = dest.y > sp.y + 0.5 && dest.y <= sp.y + 1.6 && Math.hypot(dest.x-sp.x,dest.z-sp.z) <= 2;
+    const limit = body.walk.climb || rising ? climbAttempt(r, bot.dimension.id, sp, now) : null;
+    if (limit && (limit.jumps >= 5 || now - limit.at >= 60)) return failClimb(bot, body, stats, key, limit);
     const d = distance(sim.location, dest);
     if (d < body.walk.best - 0.1) { body.walk.best = d; body.walk.bestAt = now; }
-    if (dest.y > sim.location.y + 0.5 && dest.y <= sim.location.y + 1.6 && sim.isOnGround !== false && typeof sim.jump === "function" && now - (body.walk.lastJumpAt ?? body.walk.at - 4) >= 6) { try { sim.jump(); body.walk.lastJumpAt = now; if (limit) limit.jumps++; stats.climbJump = (stats.climbJump || 0) + 1; if (!body.walk.jumped) { body.walk.jumped = true; hooks.noteFail(bot, "body:climb_jump", new Error(`y=${sim.location.y.toFixed(2)} dest_y=${dest.y.toFixed(2)} n=${stats.climbJump}`)); } } catch {} } // v0.5.329 §1 形3: 段の手前で跳んで上る
+    if (rising && sim.isOnGround !== false && typeof sim.jump === "function" && now - (body.walk.lastJumpAt ?? body.walk.at - 4) >= 6) { try { sim.jump(); body.walk.lastJumpAt = now; limit.jumps++; stats.climbJump = (stats.climbJump || 0) + 1; hooks.noteFail(bot, "body:climb_jump", new Error(`y=${sim.location.y.toFixed(2)} dest_y=${dest.y.toFixed(2)} n=${stats.climbJump} attempt=${limit.jumps}`)); } catch {} } // v0.5.329 §1 形3: 段の手前で跳んで上る
     follow();
     if (now - body.walk.bestAt > BODY.WALK_NO_PROGRESS_TICKS) { try { sim.stopMoving(); } catch {} body.walk = null; stats.walkFailed++; traceSim(r, now, { ev: "walk_failed", dest: round(dest), pos: round(sim.location) }); return { status: "failed", reason: "no_progress" }; }
     return { status: "walking" };
   }
-  function failClimb(bot, body, stats, key) {
+  function climbAttempt(r, dim, pos, now) {
+    const attempt = r.climbLimit;
+    if (attempt?.dim === dim && pos.y >= attempt.origin.y - 2 && pos.y < attempt.origin.y + 1.8 &&
+        Math.hypot(pos.x-attempt.origin.x, pos.z-attempt.origin.z) <= 3) return attempt;
+    return r.climbLimit = { dim, origin: { ...pos }, jumps: 0, at: now };
+  }
+
+  function failClimb(bot, body, stats, key, limit) {
     try { body.sim.stopMoving(); } catch {}
     body.walk = null;
     stats.walkFailed++;
-    if (!body.climbLimit.noted) {
-      body.climbLimit.noted = true;
-      hooks.noteFail(bot, "body:climb_budget", new Error(`dest=${key} jumps=${body.climbLimit.jumps}`));
+    if (!limit.noted) {
+      limit.noted = true;
+      hooks.noteFail(bot, "body:climb_budget", new Error(`dest=${key} jumps=${limit.jumps} why=${limit.jumps >= 5 ? "jumps" : "time"}`));
     }
     return { status: "failed", reason: "climb_budget" };
   }
