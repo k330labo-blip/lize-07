@@ -141,7 +141,7 @@ import { materialOfTypeId } from "./sfx.js"; // cycle1543: ICEBALANCE の足元�
 import { pickaxeItemForLevel, requiredLevelFor, GROUPS } from "./bootstrap.js"; // cycle0942: toolNeed 消費点の等級→ツルハシ決定
 import { createResidueState, residueTick, emitResidueParticle } from "./env_residue.js"; // POLISH-FX-ENVRESIDUE-01 (cycle0942): 環境残留表現の状態機械 (パーティクルID未照合の間は記録のみ)
 import { createSfxState, sfxDigHit, sfxDigBreak, sfxStep, sfxPlace, sfxPickup, sfxSplash, sfxEat, sfxAttack, sfxLand, sfxHurt } from "./sfx.js"; // POLISH-SND-LAND-01/HURT-01 (cycle0942): 着地音・被弾音も配線 // POLISH-SND-SWIM-01 (cycle0731): 入水/出水音も配線 // POLISH-SND-PICKUP-01 (cycle0710): 回収音も配線 // 要望バッチF (v0.4.88): 素材別サウンド
-import { findSources, planFor, entitySourceIds } from "./sourcing.js";
+import { findSources, planFor, entitySourceIds, SOURCING } from "./sourcing.js";
 import { huntKillCounts, nearestEntityOfType, huntCredit, noteHuntHit, huntLedgerHitAt } from "./hunt_math.js"; // HUNT-ANIMAL-PROGRESS-01 / HUNT-NEAREST-01 (cyc2385) / HUNT-CREDIT-01 (cyc2453): 帰属の純粋核
 import { createMission, advance, missionSummary, withdrawKeyOf, STEP_TYPES } from "./mission.js";
 import { selectWithdrawCandidate, candKeyForFirstStep } from "./withdraw_candidate.js"; // Phase3 candKey B1 (v0.4.26): 候補選定・射影の純粋関数
@@ -4300,7 +4300,7 @@ function tickLongTask(bot, owner, r, ctx) {
   let fbIds = Array.isArray(lt.forbiddenTargets) ? [...lt.forbiddenTargets] : []; try { if (!Array.isArray(lt.baseForbiddenTargets)) lt.baseForbiddenTargets = deriveBaseForbiddenIds(lt.forbiddenTargets, r.sessionForbids, "gather"); fbIds = recomputeForbiddenIds(lt.baseForbiddenTargets, r.sessionForbids, "gather"); lt.forbiddenTargets = fbIds; } catch {} // v0.5.79: 和集合の単調増加を置換へ (解除が実行中タスクへ反映される) // cycle0117 G6-b: lt スナップショットと現行セッション禁止の和集合 (開始後の禁止も拾う)。断片ハーネス等で純粋核が無い環境ではスナップショットへ fail-safe
   if (lt.phase === "deliver") {
     if (lt.sustainToolRemake) { r.longtask = null; r.ltLegActive = false; r.mineLeg = null; r.spiral = null; saveLongTask(bot, r); if (r.sustainTool) r.sustainTool.stage = "done"; return true; } // 単位2-e (SUSTAIN-TOOL-REMAKE-01): 再作成したツルハシは納品しない。所持確認と鉱場復帰は tickSustainTool が担う
-    // LT-DELIVER-NOEXIT (cycle1322, a01): deliver 相の終了保証。従来は上限が無く、入庫常時失敗/未到達で
+    if (r.work || r.workChain || r.workHoldLeg) { r.work = null; r.workChain = null; r.workHoldLeg = null; } // LT-DELIVER-NOEXIT (cycle1322, a01): deliver 相の終了保証。従来は上限が無く、入庫常時失敗/未到達で
     // 毎tick占有し続け cb_longtask 永続化で再起動でも解消しなかった。計数は lt 自体に保持し再起動を跨ぐ。
     // 旧セーブ復元時は遅延初期化する (未初期化の NaN 比較で出口が閉じる同型事故の予防)。
     if (lt.deliverSince == null) { lt.deliverSince = Date.now(); lt.deliverFails = lt.deliverFails || 0; }
@@ -4347,7 +4347,7 @@ const meeting = typeof cooperativeStand === "function" ? cooperativeStand(bot, o
     const toolCapReached = (lt.toolRepairs || 0) >= 3 || lt.legs.length > 60;
     let ins = null;
     if (!toolCapReached) { try { const sub = planLongTask({ target: pickId, amount: 1, constraints: { forbiddenTargets: (typeof fbIds !== "undefined" ? fbIds : []) } }, (typeof legReservedInv === "function" ? legReservedInv(bot, lt) : countInv(bot)), invDurabilityOf(bot)); if (sub && sub.feasible && sub.legs && sub.legs.length) ins = sub.legs; } catch {} }
-    r.toolNeed = null; // 成否どちらでも消費する (同じ不足で毎tick差し込み続けない)
+    const preparingLevel = r.toolNeed.reqLv; r.toolNeed = null; // 成否どちらでも消費する (同じ不足で毎tick差し込み続けない)
     if (!ins && toolCapReached) {
       if (typeof ltInvestFallback === "function" && ltInvestFallback(bot, owner, r)) return true; say(owner, bot, `長期タスクを中断しました。ツルハシを用意できませんでした`, true); return abortLongTask(bot, owner, r); // TOOLPREP-CAP-ORPHAN-01 (cyc2431) は TOOLCHAIN-LT-RESIDUE-01 (cyc2444) の共通畳みへ集約
     }
@@ -4356,8 +4356,8 @@ const meeting = typeof cooperativeStand === "function" ? cooperativeStand(bot, o
       lt.toolRepairs = (lt.toolRepairs || 0) + 1;
       r.toolPrepTotal = Math.max(r.toolPrepTotal || 0, lt.toolRepairs); // キュー0副次 R1 (cycle1421): 昇格を跨いでも通算上限が効くよう鏡写しする (追加のみ)
       try { if (typeof noteLegPeak === "function") noteLegPeak(bot, lt); } catch {} if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); }
-      r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
-      lt.legs.splice(lt.legIdx, 0, ...ins);
+      r.ltLegActive = false; r.mineLeg = null; r.spiral = null; r.work = null; r.workChain = null; r.workHoldLeg = null; r.excWalk = null; r.tunnelExiting = false; if (r.digUp?.why === "exit_hold") r.digUp = null;
+      lt.legs.splice(lt.legIdx, 0, ...ins); lt.toolPrepWatch ??= { item:pickId, level:preparingLevel, at:Date.now() };
       saveLongTask(bot, r);
       say(owner, bot, `ツルハシが足りません。${nameOfItem(pickId)}を用意してから続けます`, true);
       return false;
@@ -4531,7 +4531,7 @@ function cancelMission(bot, owner, r, silent = false) {
 const SUSPEND_JP = { target_not_found: "対象が見つかりませんでした", no_progress: "進捗が止まってしまいました", cannot_reach_area: "指定の場所へ辿り着けませんでした", cannot_return: "帰還できませんでした", cannot_recover: "体力が回復しませんでした", unknown_step: "手順が読み取れませんでした", inv_unreadable: "持ち物が読み取れませんでした", hostile_stuck: "敵に阻まれて進めなくなりました" }; // cannot_recover は cycle0731 / hostile_stuck は cycle0606 で追加 (欠落していた表示漏れ)
 function handleMissionSay(bot, owner, r, d) {
   const m = r.mission; if (!m) return;
-  if (d.reason === "step_complete") { if (!m.order.legsOnly) say(owner, bot, `${nameOfItem(m.order.target)}、必要数は揃いました。……悪くない進みです`); return; }
+  if (d.reason === "step_complete") { if (d.step === "hunt_entity" && m.huntLoot) m.huntLoot.sites = []; if (!m.order.legsOnly) say(owner, bot, `${nameOfItem(m.order.target)}、必要数は揃いました。……悪くない進みです`); return; }
   if (d.reason === "mission_complete") {
     if (!m.order.legsOnly) {
       if (m.order.kind === "goto") { const a = m.order.area || (m.steps || []).find((st) => st?.type === "goto_area")?.target || null; say(owner, bot, a ? `座標（${a.x}, ${a.y}, ${a.z}）に着きました` : "指定の場所に着きました", true); }
@@ -4577,7 +4577,7 @@ function deliverAmountToOwner(bot, owner, target, amount) {
   return giveUsedBreakdown(bc, oc, used); // GROUP-ALIAS-01: 実ID内訳のまま渡す
 }
 function doDeliver(bot, owner, r, m) {
-  if (m.order.returnTo === "home") { execArrive(bot, owner, { act: "deposit" }, r.lastCtx || {}, null); if (r.justDeposited) { r.deliveredFlag = true; r.deliverFail = false; } return; }
+  if (m.order.returnTo === "home") { if (m.huntLoot && typeof depositHuntLoot === "function") return depositHuntLoot(bot, owner, r, m); execArrive(bot, owner, { act: "deposit" }, r.lastCtx || {}, null); if (r.justDeposited) { r.deliveredFlag = true; r.deliverFail = false; } return; }
   // O5-KURE-GIVE-01 (cyc2517): give の納品は要求個数だけに限定する (余剰・副産物はリゼに残る)
   if (m.order.give && m.order.target) {
     const movedGive = deliverAmountToOwner(bot, owner, m.order.target, m.order.amount ?? 1);
@@ -4588,7 +4588,7 @@ function doDeliver(bot, owner, r, m) {
   }
   try { if (owner.dimension.id !== bot.dimension.id) { r.deliverFail = true; noteFail(bot, "deliver:dim_mismatch", new Error("owner in another dimension")); return; } } catch { r.deliverFail = true; return; } // cycle0659 F2 dim gate
   const oc = invOf(owner); if (!oc) { r.deliverFail = true; noteFail(bot, "deliver:no_owner_inv", new Error("owner inventory unavailable")); return; }
-  const res = transferFiltered(bot, oc, null); recordStore(r, "doDeliver", res);
+  const res = transferFiltered(bot, oc, m.huntLoot ? id => m.huntLoot.ids.includes(id) : null); recordStore(r, "doDeliver", res); if (m.huntLoot) { m.huntLoot.delivered = (m.huntLoot.delivered || 0) + res.moved; if (res.moved > 0 && m.huntLoot.delivered < m.order.amount) { persistMission(bot, r, true); return; } }
   // 検証: 1個も渡せなかったら「成功したつもり」にせず失敗として記録する
   r.deliverFail = res.moved === 0;
   if (res.moved === 0) noteFail(bot, "deliver:nothing_moved", new Error("transfer moved 0")); if (res.moved === 0 && typeof deliverNothingExit === "function") { if (deliverNothingExit(bot, owner, r, m)) return; } else r.deliverNothingN = 0;
@@ -4958,7 +4958,7 @@ function applyDirective(bot, owner, r, ctx, scan, d) {
       else if (t && t.type === "search") { if (t.wp) { tgt = { x: t.wp.x, y: bot.location.y, z: t.wp.z }; } else { const c = t.center || bot.location; const ang = ((r.mission?.obsCount || 0) % 8) * (Math.PI / 4); const rad = Math.min(t.radius || 8, 24); tgt = { x: c.x + Math.cos(ang) * rad, y: c.y, z: c.z + Math.sin(ang) * rad }; } } // v0.4.64: 巡回点 wp があればそこへ直行する (旧来の毎秒45°回転は円運動の原因だったため wp 無しの後方互換としてのみ残す)
       else if (t && typeof t === "object" && typeof t.x === "number") tgt = { x: t.x, y: t.y, z: t.z }; // v0.5.328 §A: 岸で待つ処理は狩りが実際に通る work の経路へ移した (ここは狩りでは通らない)
       else tgt = behindOf(owner, 2);
-      if (t && t.type === "search") { try { const sx = surfaceExitTarget(bot, owner, r); if (sx) { tgt = sx; r.excavationMove = "surface_exit"; } } catch {} } r.target = tgt; r.moveAct = "follow"; // S304-014 (v0.5.306): 地下 (縦坑の底・洞窟) で地表の素材を探す時は、まず地上へ出る
+      if (t && t.type === "search") { try { const sx = surfaceExitTarget(bot, owner, r); if (sx) { tgt = sx; r.excavationMove = "surface_exit"; } } catch {} } r.target = ["return","return_for_deliver"].includes(d.reason) ? (typeof currentHuntReturnGoal === "function" && currentHuntReturnGoal(bot, owner, r.mission)) || tgt : tgt; r.moveAct = "follow"; // S304-014 (v0.5.306): 地下 (縦坑の底・洞窟) で地表の素材を探す時は、まず地上へ出る
       break;
     }
     case "work": {
@@ -4983,7 +4983,7 @@ if (t.dim && t.dim !== bot.dimension.id) { handleWithdrawResult(bot, r, m, t, { 
       break;
     }
     case "zap": { const e = scan?.nearestVisibleHostile; if (e) { r.target = { ...e.location }; if (dist(bot.location, e.location) < 3.2) zapEntity(bot, r, e); } r.moveAct = "zap"; break; } // 0-P S5: 指令 zap も見えている敵だけ
-case "deliver": { const rp = returnPoint(bot, owner, m); const meeting = m.order.returnTo === "home" || typeof cooperativeStand !== "function" ? null : cooperativeStand(bot, owner, r, true); r.target = meeting || rp; if (r.mAtReturn && (!meeting || dist(bot.location, meeting) <= 1.4 || (typeof meetWaitOver === "function" && meetWaitOver(r)))) doDeliver(bot, owner, r, m); r.moveAct = "follow"; break; }
+case "deliver": { const rp = returnPoint(bot, owner, m); const meeting = m.order.returnTo === "home" || typeof cooperativeStand !== "function" ? null : cooperativeStand(bot, owner, r, true); const alternate = typeof currentHuntReturnGoal === "function" && currentHuntReturnGoal(bot, owner, m); r.target = alternate || meeting || rp; if (r.mAtReturn && (alternate || !meeting || dist(bot.location, meeting) <= 1.4 || (typeof meetWaitOver === "function" && meetWaitOver(r)))) doDeliver(bot, owner, r, m); r.moveAct = "follow"; break; }
     case "say": handleMissionSay(bot, owner, r, d); r.target = { ...bot.location }; break;
     default: r.target = { ...bot.location }; break;
   }
@@ -5430,7 +5430,7 @@ function tickMission(bot, owner, ctx, scan) {
   const obs = {
     canDigDown, digEager, mineLegReady: !!(r.mineLeg && searchExhausted && !r.mineLeg.plain), // DIG-NO-SUSPEND-01 (v0.5.308): 長期タスクの潜行 leg は探し尽くしたら保留でなく dig 指示へ
     regionSearch, searchExhausted,
-    invCounts, kills: r.missionKills || 0, nearestDist, gotoHoriz, gotoDy,
+    invCounts, kills: m.huntLoot?.kills ?? r.missionKills ?? 0, huntRecovered: typeof huntRecovered === "function" ? huntRecovered(m, step, invCounts) : null, nearestDist, gotoHoriz, gotoDy,
     dangerDist: ctx.danger.safetyNearestDist, pos: posSnap, dim: dimSnap,
     foundTarget: !!ft.found, foundSide: r.sideTask ? r.sideTask.itemType : null, sideContinuation: r.sideContinuation === true,
     selfHpPct: ctx.self.hpPct, invFull: ctx.inv.full, atReturn: r.mAtReturn, delivered: !!r.deliveredFlag, posKnown, // Step 3c-2: 位置が測れていない間は true にならない
@@ -5476,7 +5476,7 @@ function tickMission(bot, owner, ctx, scan) {
   // BIOME-ESCAPE-01 (v0.5.300): 原木を探しているのに木の生えないバイオーム (砂漠・荒野・海・山頂など) にいて見つからないときは、
   // 輪の探索で粘らず、近くの「木が生えうるバイオーム」の方角へまっすぐ移動する。バイオームが変わったら通常探索をその場から始め直す。
   try { if (tickBiomeEscape(bot, owner, r, m, step, ft)) { persistMission(bot, r); return true; } } catch {}
-  try { d = advance(m, obs); } catch {}
+  if (typeof tickHuntPickup === "function" && tickHuntPickup(bot, owner, r, m, step, obs, scan, ctx)) return true; try { d = advance(m, obs); } catch {}
   // Phase3 READ-1 (v0.4.54): G-1 第1層 採用会計 (転記のみ・再分類なし) + 消費記録。applyDirective より前に確定させる
   try {
     if (GOAP_ADOPT_S1B) {
@@ -6168,7 +6168,7 @@ system.runInterval(() => {
     }
     // cycle0606 PLAIN-SUSPEND-NOEXIT: 単発 suspended 6理由の期限型出口 (別担い手 tickPlainSuspendExpiry、10分で終了掃除)
     if (!consumed && !r.longtask && r.mission && r.mission.status === "suspended") {
-      const pres = tickPlainRetry(bot, r) || tickPlainSuspendExpiry(bot, r); // PERSIST-01: やり直しが先、期限出口は従来どおり
+      const pres = (typeof retryHuntReturn === "function" && retryHuntReturn(bot, p, r)) || tickPlainRetry(bot, r) || tickPlainSuspendExpiry(bot, r); // PERSIST-01: やり直しが先、期限出口は従来どおり
       // waiting は消費しない (保留中も通常行動を妨げない。従来の suspended 単発の振る舞いを維持)
       if (pres === "resumed") { try { say(p, bot, `もう一度、場所を変えて探してみます (${r.mission.plainRetries}/${PLAIN_RETRY_MAX})`, true); } catch {} }
       if (pres === "expired") { const rsn = r.mission.suspendReason; say(p, bot, `保留が長引いたため、指示を中断しました。${SUSPEND_JP[rsn] || "進めなくなりました"}`, true); noteFail(bot, "mission:plain_suspend_expired", new Error(rsn || "")); r.mission = null; clearPlanRecords(r); clearPendingTool(bot, r); clearPendingGearSet(bot, r); persistMission(bot, r, true); consumed = true; }
@@ -6178,7 +6178,7 @@ system.runInterval(() => {
     tickConditionWindow(bot, p, r, ctx); // R-C2-4 (cyc2380): window 終了監視は mission 稼働中にも評価する (保留側ガードの外)
     if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; if (!consumed && r.whAfterCraft && typeof tickWarehouseAfterCraft === "function" && tickWarehouseAfterCraft(bot, p, r)) consumed = true; if (r.capStall && typeof tickCapStall === "function") { try { if (tickCapStall(bot, p, r)) consumed = true; } catch {} } /* v0.5.325 §3 */ // WH-AUTO-01: チェストを作り終えたら置いて整理し直す // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
     let liqEsc = false; try { if (!r.structureBoat && !r.structureRun?.landing) liqEsc = tickLiquidEscape(bot, p, r); if (!liqEsc && typeof redirectFailedReturn === "function") liqEsc = redirectFailedReturn(bot, p, r); if (typeof consumeRecoveryTerminal === "function" && consumeRecoveryTerminal(bot, p, r)) consumed = true; if (r.waterExit || r.returnDetourMoving) consumed = liqEsc || consumed; } catch {} // LIQUID-STAND-ESCAPE-01
-    if (!liqEsc && !r.tunnelExiting && r.digUp?.why !== "exit_hold" && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
+    if (!liqEsc && (r.tunnelExiting || r.digUp?.why === "exit_hold") && r.longtask && typeof tickOreLegBudget === "function" && tickOreLegBudget(bot, p, r, r.longtask, true)) consumed = true; if (!liqEsc && r.longtask && typeof tickToolPreparationDeadline === "function" && tickToolPreparationDeadline(bot, p, r, r.longtask)) consumed = true; if (!liqEsc && !r.tunnelExiting && r.digUp?.why !== "exit_hold" && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true;
     if (!liqEsc && !consumed && tickSustainDescent(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-b: 持続採掘の降下駆動 (mission/longtask 稼働中は decide 側で譲るため、ここでは consumed のみを見る)
     if (!liqEsc && !consumed && r.sustain?.phase === "at_depth" && tickSustainBranch(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-c2b: ブランチ幾何の駆動接続 (形B)。降下が手を離した at_depth でのみ幾何駆動へ渡す
     if (!liqEsc && !consumed && r.sustain?.kind === "pit" && tickSustainPit(bot, p, r, ctx)) consumed = true; // SUSTAIN-PIT-01 (v0.5.303): 露天掘りの駆動
@@ -6739,7 +6739,7 @@ world.afterEvents.entityDie.subscribe((ev) => {
         if (cr.via === "damageSource") { winner = rr; winnerVia = cr.via; break; }
         if ((ledgerAt ?? -1) > winnerAt) { winner = rr; winnerVia = cr.via; winnerAt = ledgerAt ?? -1; }
       } catch {} }
-    if (winner) { try { winner.missionKills = (winner.missionKills || 0) + 1; } catch {} }
+    if (winner) { try { winner.missionKills = (winner.missionKills || 0) + 1; if (typeof noteHuntLootDeath === "function") noteHuntLootDeath(winner, dead); } catch {} }
   }
   if (dead.typeId === BOT_ID) {
     const oid = dp(dead, "cb_owner", "");
@@ -7705,8 +7705,8 @@ function retryMineLeg(bot, r, leg, why) {
     const d0 = r.mineDir || { x: 1, z: 0 }; const turns = [{ x: -d0.z, z: d0.x }, { x: -d0.x, z: -d0.z }, { x: d0.z, z: -d0.x }];
     const nd = turns[(mr.n - 1) % turns.length]; r.mineDir = nd; r.spiral = null; r.resteerGuard = null;
     const p = bot.location; let ds = null;
-    try { ds = findDryStand(bot.dimension, { x: p.x + nd.x * 6, y: p.y, z: p.z + nd.z * 6 }, 6); } catch {}
-    r.mineRelocTo = ds || null; if (ds) r.target = ds;
+    try { const near = { x:p.x + nd.x * 6, y:p.y, z:p.z + nd.z * 6 }; ds = why === "dive_no_dry_start" && typeof findDryDiveStart === "function" ? findDryDiveStart(bot.dimension, near) : findDryStand(bot.dimension, near, 6); } catch {}
+    r.mineRelocTo = ds || null; r.mineRelocAt = ds ? Date.now() : 0; if (ds) r.target = ds;
     noteFail(bot, "branchmine:retry", new Error(`${key} ${why} #${mr.n}`));
     return true;
   } catch { return false; }
@@ -8947,12 +8947,12 @@ function diveStartGate(bot, owner, r, leg, pos) {
     if (!diveFootWet(dim, x, y, z)) { r.diveShifts = 0; return false; } if (typeof diveStartWetProceed === "function" && diveStartWetProceed(bot, r, x, y, z)) return false; if (typeof fillLiquidNear === "function" && fillLiquidNear(bot, r, { x, y, z }, "dive_start")) { r.target = { x: pos.x, y: pos.y, z: pos.z }; return true; }
     r.diveShifts = (r.diveShifts || 0) + 1;
     const ds = r.diveShifts <= 3 ? findDryDiveStart(dim, pos) : null;
-    if (ds) { if (typeof noteDiveBlock === "function") noteDiveBlock(bot, r, "start_wet_shift", pos, true); r.target = ds; return true; }
+    if (ds) { if (typeof noteDiveBlock === "function") noteDiveBlock(bot, r, "start_wet_shift", pos, true); r.mineRelocTo = ds; r.mineRelocAt = Date.now(); r.target = ds; return true; }
     try { noteFail(bot, "branchmine:dive_no_dry_start", new Error(`at=${x},${y},${z} shifts=${r.diveShifts}`)); } catch {}
     if (!r.diveNoStartSaid || Date.now() - r.diveNoStartSaid > 60000) { r.diveNoStartSaid = Date.now(); try { say(owner, bot, "この辺りは水が近くて掘り始められないので、場所を変えて掘ります", true); } catch {} }
     r.diveShifts = 0;
     if (!(typeof retryMineLeg === "function" && retryMineLeg(bot, r, leg, "dive_no_dry_start"))) r.mineLeg = null;
-    r.target = { x: pos.x, y: pos.y, z: pos.z };
+    r.target = r.mineRelocTo || { x: pos.x, y: pos.y, z: pos.z };
     return true;
   } catch { return false; }
 }
@@ -10936,7 +10936,7 @@ function chooseLiquidEscape(bot, owner, r, pos, now, huntChase) {
   const float = submerged
     ? swimUpDest(bot, dim, pos, (p) => !r.liquidRecovery.rejected.has(liquidEscapeKey(p)), true)
     : null;
-  if (float) return { point: float, float: true }; const local = findLocal(); if (local) return { point: local };
+  if (float) return { point: float, float: true }; if (submerged && typeof adjacentBreathingGoal === "function") { const side = adjacentBreathingGoal(dim, pos, r.liquidRecovery.rejected); if (side) return { point: side, float: true }; } const local = findLocal(); if (local) return { point: local };
   const surface = zoneBaseY(dim, pos);
   const shore = findDryStand(dim, { ...pos, y: surface }, 16, accept);
   if (shore) return { point: shore };
@@ -11068,7 +11068,7 @@ function tickWaterExit(bot, owner, r, now) {
     r.liquidEscape = null;
   }
   if (now - state.at < 16000 && state.attempts < 4) {
-    const dest = (typeof recoveryTransitGoal === "function" && recoveryTransitGoal(bot,r,pos,state)) || (typeof recoverySwimGoal === "function" && recoverySwimGoal(bot, pos, state.rejected)) || waterExitNeighbor(dim, pos, state.rejected);
+    const dest = (state.cause === "drown" && typeof adjacentBreathingGoal === "function" && adjacentBreathingGoal(dim, pos, state.rejected)) || (typeof recoveryTransitGoal === "function" && recoveryTransitGoal(bot,r,pos,state)) || (typeof recoverySwimGoal === "function" && recoverySwimGoal(bot, pos, state.rejected)) || (state.cause === "drown" && typeof waterBendGoal === "function" && waterBendGoal(dim, pos, state.rejected)) || waterExitNeighbor(dim, pos, state.rejected);
     if (dest) {
       state.attempts++;
       r.liquidEscape = { dest, swim: true, until: Math.min(now + (dest.y - pos.y >= 2 ? 6500 : 3400), state.at + 16000) };
@@ -11387,8 +11387,8 @@ function recoverySwimGoal(bot, pos, rejected) {
   return highest;
 }
 
-function tickOreLegBudget(bot, owner, r, task) {
-  if (task.userHold || task.waitForStock || task.supplyRun || !r.mission) return false;
+function tickOreLegBudget(bot, owner, r, task, terminalOnly = false) {
+  if (task.userHold || task.waitForStock || task.supplyRun || task.phase === "deliver") return false;
   const leg = task.legs[task.legIdx];
   if (leg?.type !== "gather" || !Number.isFinite(leg.depth) || requiredLevelFor(leg.item) < 2) return false;
   if (r.oreBudgetTask !== task) {
@@ -11418,7 +11418,7 @@ function tickOreLegBudget(bot, owner, r, task) {
     return true;
   }
   const switchAt = budget.stage === 0 ? 9000 : 15000;
-  if (budget.stage >= 2 || elapsed < switchAt) return false;
+  if (terminalOnly || budget.stage >= 2 || elapsed < switchAt) return false;
   budget.stage++;
   r.oreBranchOnly = true;
   r.cave = null;
@@ -11638,4 +11638,218 @@ function recoveryTransitGoal(bot, r, pos, state) {
     best = goal;
   }
   return best;
+}
+
+function huntItemIds(entity) {
+  const ids = new Set();
+  for (const entry of Object.values(SOURCING)) {
+    for (const source of entry.sources || []) {
+      if (source.kind === "entity" && source.id === entity && source.dropItem &&
+          source.dropItem !== "minecraft:egg") ids.add(source.dropItem);
+    }
+  }
+  return [...ids];
+}
+
+function huntRecovered(m, step, counts) {
+  if (step?.type !== "hunt_entity" || m.order.legsOnly) return null;
+  const loot = m.huntLoot ??= { baseline: { ...counts }, ids: huntItemIds(step.target), kills: 0, sites: [] };
+  return loot.ids.reduce((n, id) => n + Math.max(0, (counts[id] || 0) - (loot.baseline[id] || 0)), 0);
+}
+
+function noteHuntLootDeath(r, dead) {
+  const loot = r.mission?.huntLoot;
+  if (!loot) return;
+  loot.kills++;
+  loot.ids = [...new Set([...loot.ids, ...huntItemIds(dead.typeId)])];
+  try { loot.sites.push({ pos: { ...dead.location }, dim: dead.dimension.id }); } catch {}
+  if (loot.sites.length > 8) loot.sites.shift();
+  loot.deadline = Date.now() + 20000;
+  loot.sawDrop = false;
+}
+
+function tickHuntPickup(bot, owner, r, m, step, obs, scan, ctx) {
+  const loot = m.huntLoot;
+  if (step?.type !== "hunt_entity" || !loot?.deadline || obs.huntRecovered >= step.need) return false;
+  const sites = loot.sites.filter(s => s.dim === bot.dimension.id);
+  const site = sites[sites.length - 1];
+  const pos = bot.location;
+  const item = sites.length && nearestMissionItem(scan?.items, e => {
+    const type = itemTypeOf(e);
+    return (!loot.ids.length || loot.ids.includes(type)) &&
+      !m.order.constraints.forbiddenTargets.includes(type) &&
+      sites.some(s => dist(e.location, s.pos) <= 6) && entityVisible(bot, e) &&
+      !(r.takeBan && isTakeBanned(r.takeBan, e.id, type, Date.now()));
+  }, r, pos);
+  if (item) {
+    const type = itemTypeOf(item);
+    if (!loot.ids.length && type) loot.ids.push(type);
+    loot.sawDrop = true;
+    if (dist(pos, item.location) < 1.9) {
+      pickupItemEntity(bot, owner, item, ctx);
+      if (invOf(bot) && huntRecovered(m, step, countInv(bot)) >= step.need) return true;
+      r.target = { ...pos };
+    } else {
+      r.target = huntPickupApproach(bot, r, m, item.location, 1.8);
+    }
+  } else if (site) {
+    r.target = dist(pos, site.pos) > 1.4 ? huntPickupApproach(bot, r, m, site.pos, 2.5) : { ...pos };
+  }
+  if (Date.now() >= loot.deadline) {
+    if (loot.kills >= step.need) {
+      const reason = loot.sawDrop ? "observed_not_recovered" : "drop_not_observed";
+      noteFail(bot, "hunt:recovery_stop", new Error(`reason=${reason} have=${obs.huntRecovered} need=${step.need}`));
+      say(owner, bot, loot.sawDrop ? "獲物は倒しましたが、落とし物を必要な数まで回収できず中断しました" :
+        "獲物は倒しましたが、落とし物を見つけられず中断しました", true);
+      cancelMission(bot, owner, r, true);
+      r.target = null;
+      return true;
+    }
+    loot.deadline = 0;
+    return false;
+  }
+  r.moveAct = "follow";
+  if (r.huntPickupLogged !== loot.deadline) {
+    r.huntPickupLogged = loot.deadline;
+    persistMission(bot, r, true);
+    noteFail(bot, "hunt:recovery_start", new Error(`kills=${loot.kills} have=${obs.huntRecovered} visible=${!!item} site_dist=${site ? dist(pos,site.pos).toFixed(1) : "-"}`));
+  }
+  persistMission(bot, r);
+  return true;
+}
+
+function retryHuntReturn(bot, owner, r) {
+  const m = r.mission;
+  if (m?.order?.kind !== "hunt" || m.suspendReason !== "cannot_return") return null;
+  const step = m.steps[m.currentStep];
+  if (!["return", "deliver"].includes(step?.type)) return null;
+  const rp = huntReturnPoint(bot, owner, m);
+  const dim = bot.dimension;
+  const count = m.huntReturnRetries || 0;
+  if (rp && count < 2) {
+    const used = m.huntReturnTried ??= [];
+    const point = findDryStand(dim, rp, 4, p => dist(p, rp) <= 3.2 &&
+      dist(p, bot.location) > 1 && !used.includes(liquidEscapeKey(p)) &&
+      (!r.target || liquidEscapeKey(p) !== liquidEscapeKey(r.target)));
+    if (point) {
+      used.push(liquidEscapeKey(point));
+      m.huntReturnRetries = count + 1;
+      m.huntReturnGoal = { ...point, dim: dim.id };
+      step.stallObs = 0;
+      step.routeFrozenObs = 0;
+      m.status = "active";
+      m.suspendReason = null;
+      m.suspendWaitSince = null;
+      r.suspendNotified = false;
+      r.simMove = null;
+      noteFail(bot, "hunt:return_retry", new Error(`attempt=${m.huntReturnRetries} dest=${liquidEscapeKey(point)}`));
+      persistMission(bot, r, true);
+      return "hunt_retry";
+    }
+  }
+  noteFail(bot, "hunt:return_stop", new Error(`attempts=${count}`));
+  say(owner, bot, "獲物は回収しましたが、届け先へ戻れなかったため中断しました", true);
+  cancelMission(bot, owner, r, true);
+  r.target = null;
+  return "hunt_stopped";
+}
+
+function adjacentBreathingGoal(dim, pos, rejected) {
+  const c = cellOfLiquidEscape(pos);
+  for (const dy of [1,0]) {
+    for (const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const p = { x:c.x+dx, y:c.y+dy, z:c.z+dz };
+      const head = { ...p, y:p.y+1 };
+      const currentExit = idAt(dim, { ...c, y:p.y+1 });
+      const foot = idAt(dim,p);
+      if (rejected.has(liquidEscapeKey(p)) || lavaNear(dim,p) ||
+          !(passableId(currentExit) || /water/.test(currentExit || "")) ||
+          !(passableId(foot) || /water/.test(foot || "")) ||
+          !passableId(idAt(dim,head)) || cellLiquidAt(dim,head.x,head.y,head.z) !== false) continue;
+      return { x:p.x+.5, y:p.y, z:p.z+.5 };
+    }
+  }
+  return null;
+}
+
+function tickToolPreparationDeadline(bot, owner, r, task) {
+  const prep = task.toolPrepWatch;
+  if (!prep) return false;
+  if (bestPickLevel(bot) >= prep.level) { delete task.toolPrepWatch; saveLongTask(bot,r); return false; }
+  if (task.userHold || task.waitForStock || Date.now() - prep.at < 180000) return false;
+  noteFail(bot, "longtask:tool_prep_timeout", new Error(`item=${prep.item} leg=${task.legIdx}`));
+  say(owner, bot, `${nameOfItem(prep.item)}を用意できなかったため、作業を中断しました`, true);
+  return abortLongTask(bot, owner, r);
+}
+
+function depositHuntLoot(bot, owner, r, m) {
+  const before = countInv(bot);
+  r.justDeposited = false;
+  execArrive(bot, owner, { act:"deposit" }, r.lastCtx || {}, null);
+  if (!r.justDeposited) return;
+  const after = countInv(bot);
+  const loot = m.huntLoot;
+  loot.delivered = (loot.delivered || 0) + loot.ids.reduce((n,id) => n + Math.max(0,(before[id] || 0)-(after[id] || 0)),0);
+  if (loot.delivered >= m.order.amount) { r.deliveredFlag = true; r.deliverFail = false; }
+  persistMission(bot, r, true);
+}
+
+function huntPickupApproach(bot, r, m, goal, range) {
+  const dim = bot.dimension;
+  const key = liquidEscapeKey(goal);
+  if (r.huntPickupRoute?.mission !== m || r.huntPickupRoute?.key !== key ||
+      r.huntPickupRoute?.dim !== dim.id) {
+    r.huntPickupRoute = { mission:m, key, dim:dim.id, alternate:null, rejected:new Set() };
+  }
+  const route = r.huntPickupRoute;
+  const current = route.alternate || goal;
+  if (route.exhausted || !moveFailedFor(r,current)) return { ...current };
+  route.rejected.add(liquidEscapeKey(current));
+  if (route.rejected.size <= 2) {
+    const next = findDryStand(dim, goal, 3, p => dist(p,goal) <= range &&
+      dist(p,bot.location) > .5 && !route.rejected.has(liquidEscapeKey(p)));
+    if (next) {
+      route.alternate = next;
+      noteFail(bot,"hunt:pickup_approach",new Error(`from=${key} dest=${liquidEscapeKey(route.alternate)}`));
+      return route.alternate;
+    }
+  }
+  // Preserve the normal failure state until the existing recovery deadline.
+  route.exhausted = true;
+  return { ...current };
+}
+
+function huntReturnPoint(bot, owner, m) {
+  if (m.order.returnTo === "home") {
+    const home = homeOf(bot);
+    if (home?.dim === bot.dimension.id) return returnPoint(bot,owner,m);
+  }
+  if (owner?.dimension?.id === bot.dimension.id) return returnPoint(bot,owner,m);
+  return null;
+}
+
+function currentHuntReturnGoal(bot, owner, m) {
+  const goal = m?.huntReturnGoal;
+  if (!goal) return null;
+  const rp = huntReturnPoint(bot,owner,m);
+  if (rp && (!goal.dim || goal.dim === bot.dimension.id) && dist(goal,rp) <= 3.2) return goal;
+  m.huntReturnGoal = null;
+  return null;
+}
+
+// Try a one-cell swim around a corner only after the nearby direct exits fail.
+function waterBendGoal(dim, pos, rejected) {
+  const here = cellOfLiquidEscape(pos);
+  const wetOrAir = id => typeof id === "string" && (passableId(id) || /water/.test(id));
+  for (const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+    const cell = { x:here.x+dx, y:here.y, z:here.z+dz };
+    if (rejected.has(liquidEscapeKey(cell)) || lavaNear(dim,cell) ||
+        !/water/.test(idAt(dim,cell) || "") ||
+        !wetOrAir(idAt(dim,{ ...cell,y:cell.y+1 }))) continue;
+    const exit = adjacentBreathingGoal(dim,cell,rejected);
+    if (exit && liquidEscapeKey(exit) !== liquidEscapeKey(here)) {
+      return { x:cell.x+.5,y:cell.y,z:cell.z+.5 };
+    }
+  }
+  return null;
 }

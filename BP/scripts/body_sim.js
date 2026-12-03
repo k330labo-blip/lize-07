@@ -362,7 +362,7 @@ export function createBodyManager(gt, mc, hooks) {
         stop(body);
         body.goalKey = goal;
         body.floatEscape = escape;
-        if (escape.swim) { try { sim.moveToLocation?.(escape.dest); } catch {} }
+        if (escape.swim || Math.hypot(pos.x - escape.dest.x, pos.z - escape.dest.z) > 0.4) { try { sim.moveToLocation?.(escape.dest); } catch {} }
         hooks.noteFail(bot, "liquid:float_drive", new Error(goal));
       }
       try { sim.jump(); } catch {}
@@ -550,11 +550,17 @@ export function createBodyManager(gt, mc, hooks) {
     }
     const rising = dest.y > sp.y + 0.5 && dest.y <= sp.y + 1.6 && Math.hypot(dest.x-sp.x,dest.z-sp.z) <= 2;
     const limit = body.walk.climb || rising ? climbAttempt(r, bot.dimension.id, sp, now) : null;
-    if (limit && (limit.jumps >= 5 || now - limit.at >= 60)) return failClimb(bot, body, stats, key, limit);
+    if (limit?.pending && sim.isOnGround === false) limit.pending.airborne = true;
+    if (limit?.pending && sim.isOnGround === true && limit.pending.airborne) {
+      if (sp.y < limit.pending.y + 0.5) return failClimb(bot, body, stats, key, limit, "landed_low");
+      limit.pending = null;
+    }
+    if (limit?.pending && now - limit.pending.at >= 20) return failClimb(bot, body, stats, key, limit, "no_landing");
+    if (limit && ((!limit.pending && limit.jumps >= 5) || now - limit.at >= 60)) return failClimb(bot, body, stats, key, limit);
     const d = distance(sim.location, dest);
     if (d < body.walk.best - 0.1) { body.walk.best = d; body.walk.bestAt = now; }
     if (limit && body.actions.straight && body.walk.reaim && sp.y >= dest.y - 0.15) { try { sim.moveToLocation(dest); } catch {} body.walk.reaim = false; }
-    if (rising && sim.isOnGround !== false && typeof sim.jump === "function" && now - (body.walk.lastJumpAt ?? body.walk.at - 4) >= 6) { try { sim.jump(); if (body.actions.straight) { sim.moveToLocation(dest); body.walk.reaim = true; } body.walk.lastJumpAt = now; limit.jumps++; stats.climbJump = (stats.climbJump || 0) + 1; hooks.noteFail(bot, "body:climb_jump", new Error(`y=${sim.location.y.toFixed(2)} dest_y=${dest.y.toFixed(2)} n=${stats.climbJump} attempt=${limit.jumps}`)); } catch {} } // v0.5.329 §1 形3: 段の手前で跳んで上る
+    if (rising && !limit.pending && sim.isOnGround === true && typeof sim.jump === "function" && now - (body.walk.lastJumpAt ?? body.walk.at - 4) >= 6) { try { if (sim.jump() === false) return failClimb(bot, body, stats, key, limit, "jump_refused"); limit.pending = { at: now, y: sp.y, airborne: false }; body.walk.lastJumpAt = now; limit.jumps++; if (body.actions.straight) { sim.moveToLocation(dest); body.walk.reaim = true; } stats.climbJump = (stats.climbJump || 0) + 1; hooks.noteFail(bot, "body:climb_jump", new Error(`y=${sim.location.y.toFixed(2)} dest_y=${dest.y.toFixed(2)} n=${stats.climbJump} attempt=${limit.jumps} grounded=true`)); } catch {} } // v0.5.329 §1 形3: 段の手前で跳んで上る
     follow();
     if (now - body.walk.bestAt > BODY.WALK_NO_PROGRESS_TICKS) { try { sim.stopMoving(); } catch {} body.walk = null; stats.walkFailed++; traceSim(r, now, { ev: "walk_failed", dest: round(dest), pos: round(sim.location) }); return { status: "failed", reason: "no_progress" }; }
     return { status: "walking" };
@@ -574,13 +580,13 @@ export function createBodyManager(gt, mc, hooks) {
     return r.climbLimit = { dim, origin: { ...pos }, jumps: 0, at: now };
   }
 
-  function failClimb(bot, body, stats, key, limit) {
+  function failClimb(bot, body, stats, key, limit, why = limit.jumps >= 5 ? "jumps" : "time") {
     try { body.sim.stopMoving(); } catch {}
     body.walk = null;
     stats.walkFailed++;
     if (!limit.noted) {
       limit.noted = true;
-      hooks.noteFail(bot, "body:climb_budget", new Error(`dest=${key} jumps=${limit.jumps} why=${limit.jumps >= 5 ? "jumps" : "time"} pos=${cellKey(body.sim.location)} grounded=${body.sim.isOnGround}`));
+      hooks.noteFail(bot, "body:climb_budget", new Error(`dest=${key} jumps=${limit.jumps} why=${why} pos=${cellKey(body.sim.location)} grounded=${body.sim.isOnGround}`));
     }
     return { status: "failed", reason: "climb_budget" };
   }

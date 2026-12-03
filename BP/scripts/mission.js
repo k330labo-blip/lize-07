@@ -211,8 +211,9 @@ function suspend(m, reason) {
 
 // ステップの進捗を実測値から更新する。hunt は kills、それ以外は invCounts[target]。
 function measure(s, obs) {
-  if (s.type !== "hunt_entity" && obs?.invKnown === false) return s.have || 0; // 所持が測れていない tick は base を汚染しない
-  const raw = s.type === "hunt_entity" ? num(obs.kills, 0) : num(obs.invCounts?.[s.target], 0);
+  if ((s.type !== "hunt_entity" || obs.huntRecovered != null) && obs?.invKnown === false) return s.have || 0; // 所持が測れていない tick は base を汚染しない
+  const raw = s.type === "hunt_entity" ? num(obs.huntRecovered ?? obs.kills, 0) : num(obs.invCounts?.[s.target], 0);
+  if (s.type === "hunt_entity" && obs.huntRecovered != null) { s.have = Math.min(raw, num(obs.kills, 0)); return s.have; }
   if (s.absoluteInventory && s.type === "gather_block") return s.have = Math.max(0, raw);
   if (s.base === null) { s.base = raw; s.lastHave = s.banked || 0; }
   s.have = (s.banked || 0) + Math.max(0, raw - s.base);

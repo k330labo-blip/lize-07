@@ -4,7 +4,7 @@
     "description": {
       "identifier": "companion_bot:lize",
       "materials": {
-        "default": "entity"
+        "default": "entity_alphatest"
       },
       "textures": {
         "default": "textures/entity/lize"
