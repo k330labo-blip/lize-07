@@ -356,16 +356,17 @@ export function createBodyManager(gt, mc, hooks) {
     }
     const escape = r.liquidEscape;
     const float = (escape?.float || escape?.swim) && cellKey(escape.dest) === cellKey(r.target);
-    if (float && sim.isInWater && typeof sim.jump === "function" && (escape.float || typeof sim.moveToLocation === "function")) {
-      const goal = cellKey(r.target);
+    if (float && (sim.isInWater || body.floatRise?.escape === escape) && typeof sim.jump === "function" && (escape.float || typeof sim.moveToLocation === "function")) {
+      try { floatAssist(bot, r, body, sim, opts, now, escape); } catch {}
+      const rise = body.floatRise; const drive = rise?.escape === escape ? rise.stage === "bank" ? rise.bank : rise.surface : escape.dest; const goal = cellKey(drive) + ":" + (rise?.stage || "surface");
       if (body.goalKey !== goal || body.floatEscape !== r.liquidEscape) {
         stop(body);
         body.goalKey = goal;
         body.floatEscape = escape;
-        if (escape.swim || Math.hypot(pos.x - escape.dest.x, pos.z - escape.dest.z) > 0.4) { try { sim.moveToLocation?.(escape.dest); } catch {} }
+        if (drive) { try { sim.moveToLocation?.(drive); } catch {} }
         hooks.noteFail(bot, "liquid:float_drive", new Error(goal));
       }
-      try { sim.jump(); } catch {} try { floatAssist(bot, r, body, sim, opts, now, escape); } catch {}
+      try { sim.jump(); } catch {}
       r.simMove = { status: "moving" };
       return "moving";
     }
@@ -379,20 +380,36 @@ export function createBodyManager(gt, mc, hooks) {
 
   // v0.5.351 §1: 深い水の中で浮上の入力 (jump) を出しても高さが増えない (350c c02: y=56→57 のまま 20 秒、surface=63)。
   //   20 tick 続けて 0.3 以上上がっていなければ、真上 (足+2) が固いブロックでない間、身体を 1 回 0.25 ずつ持ち上げる (泳いで上がる速さ相当)。
-  //   水面 (頭が水の外) に出たら止める。記録 liquid:float_assist (開始と終了)。
+  //   v0.5.352: 検証済みの足位置まで補助し、頭の乾燥では止めない。水面→隣接岸を別段階として駆動。
   function floatAssist(bot, r, body, sim, opts, now, escape) {
     const pos = sim.location;
-    const st = body.floatRise && body.floatRise.escape === escape ? body.floatRise : (body.floatRise = { escape, bestY: pos.y, at: now, lifted: 0, noted: false });
+    const st = body.floatRise && body.floatRise.escape === escape ? body.floatRise : (body.floatRise = { escape, surface: escape.surface || escape.dest?.surface || (escape.float ? escape.dest : null), stage:"surface", bestY:pos.y, at:now, lifted:0, noted:false });
+    const adjacent = (p) => Math.abs(Math.floor(p.x) - Math.floor(pos.x)) + Math.abs(Math.floor(p.z) - Math.floor(pos.z)) === 1;
+    const end = (why, goal) => { if (st.noted) { hooks.noteFail(bot, "liquid:float_assist", new Error(`end why=${why} y=${pos.y.toFixed(2)} target=${goal?.y} lifted=${st.lifted.toFixed(2)}`)); st.noted = false; } };
+    if (!st.surface || !Number.isFinite(st.surface.y)) { end("blocked", st.surface); return; }
+    if (st.stage === "surface" && pos.y >= st.surface.y) {
+      end("surface", st.surface);
+      const bank = typeof opts.footing === "function" && opts.footing(escape.dest) && adjacent(escape.dest) ? escape.dest : typeof opts.bank === "function" ? opts.bank(pos) : null;
+      if (bank && adjacent(bank) && opts.footing?.(bank)) {
+        st.stage = "bank"; st.bank = bank; escape.dest = bank; r.target = bank;
+        hooks.noteFail(bot, "liquid:float_bank", new Error(`surface=${st.surface.y} bank=${bank.y} y=${pos.y.toFixed(2)}`));
+      } else return;
+    }
+    const goal = st.stage === "bank" ? st.bank : st.surface;
+    if (st.stage === "bank" && opts.footing?.(pos) && sim.isOnGround === true) { end("bank", goal); return; }
+    if (pos.y >= goal.y) { if (st.stage === "surface") end("surface", goal); return; }
     if (pos.y > st.bestY + 0.3) { st.bestY = pos.y; st.at = now; return; }
     if (now - st.at < 20) return;
-    const head = { x: Math.floor(pos.x), y: Math.floor(pos.y + 1.6), z: Math.floor(pos.z) };
-    const headWet = typeof opts.liquid === "function" ? opts.liquid(head.x, head.y, head.z) : !!sim.isInWater;
-    if (!headWet) { if (st.noted) { hooks.noteFail(bot, "liquid:float_assist", new Error(`end lifted=${st.lifted.toFixed(2)} y=${pos.y.toFixed(1)}`)); st.noted = false; } return; }
-    if (typeof opts.solid === "function" && opts.solid(head.x, head.y + 1, head.z)) return;
-    const to = { x: pos.x, y: pos.y + 0.25, z: pos.z };
-    try { sim.teleport(to, { dimension: sim.dimension }); bot.teleport(to); body.sync = { ...to }; } catch { return; }
-    const stalled = now - st.at; st.lifted += 0.25; st.bestY = to.y; st.at = now - 18; // 次も 2 tick 後に続ける (止まっている限り)
+    const to = { x:pos.x, y:Math.min(pos.y + 0.25, goal.y), z:pos.z };
+    // Every swept foot/head cell must be observed air or water, never solid/lava/unread.
+    for (let y = Math.floor(pos.y); y <= Math.floor(to.y + 1.8); y++) {
+      const x = Math.floor(pos.x), z = Math.floor(pos.z);
+      if (typeof opts.space !== "function" || opts.space(x, y, z) !== true) { end("blocked", goal); return; }
+    }
+    try { sim.teleport(to, { dimension:sim.dimension }); bot.teleport(to); body.sync = { ...to }; } catch { return; }
+    const stalled = now - st.at; st.lifted += to.y - pos.y; st.bestY = to.y; st.at = now - 18;
     if (!st.noted) { st.noted = true; hooks.noteFail(bot, "liquid:float_assist", new Error(`start y=${pos.y.toFixed(1)} stalled=${stalled}`)); }
+    if (st.stage === "surface" && to.y >= st.surface.y) floatAssist(bot, r, body, sim, opts, now, escape);
   }
 
   function followExcavation(bot, r, reason) {
