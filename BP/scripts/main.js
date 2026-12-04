@@ -3301,23 +3301,23 @@ function findDryStand(dim, near, radius = 8, accept = () => true) {
 // 戻り値 true の間は退避移動中 (呼び出し側が r.target を退避先へ固定する)。
 function tickLiquidEscape(bot, owner, r) {
   try {
-    const now = Date.now(), pos = bot.location, dim = bot.dimension;
+    const now = Date.now(), pos = bot.location, dim = bot.dimension; if (typeof tickRecoveryHandoff === "function" && tickRecoveryHandoff(bot, owner, r, now)) return true; if (typeof noteWaterRoute === "function") noteWaterRoute(bot, r);
     const busy = (r.mission && r.mission.status === "active") || r.longtask || r.waterExit; if (r.waterExit && typeof tickWaterExit === "function") return tickWaterExit(bot, owner, r, now);
     if (r.liquidEscape) {
       const e = r.liquidEscape; if (("task" in e) && (e.task !== r.longtask || e.mission !== r.mission)) { r.liquidEscape = null; r.liquidRecovery = null; return false; }
       const why = liquidEscapeEnd(bot, r, e, pos, busy, now);
       if (!why) return true; if (why === "arrived" && r.body?.floatRise?.escape === e && now < e.until && !(recoveryFooting(dim, cellOfLiquidEscape(pos)) && r.body?.sim?.isOnGround === true)) return true; if (e.zone) noteFail(bot, "liquid:zone_arrive", new Error(`why=${why} left=${Math.round(dist(pos, e.dest))} took=${Math.round((now - e.startedAt) / 1000)}s`)); if (busy && why !== "arrived") rejectLiquidDestination(bot, r, e.dest, why); r.liquidEscape = null;
     }
-    const wet = standOnLiquid(dim, pos) || !!r.liquidRecovery && !(recoveryFooting(dim,cellOfLiquidEscape(pos)) && r.body?.sim?.isOnGround === true); if (busy && !wet && r.liquidRecovery && typeof recoveryFooting === "function" && recoveryFooting(dim,cellOfLiquidEscape(pos))) { if (typeof queueRecoveryTerminal === "function") queueRecoveryTerminal(r,"resume"); noteFail(bot,"liquid:recovery_resume",new Error("kind=transit_or_recovered via=initial_escape")); } if (!busy || !wet) { r.liquidRecovery = null; r.liquidSince = null; r.headWetSince = 0; return false; } if (r.digUp?.why === "liquid_no_dest") return true; if (typeof liquidEscapeNeeded === "function" && !liquidEscapeNeeded(bot, r, pos, now) && !r.liquidRecovery) { r.liquidSince = null; return false; }
+    if (r.digUp?.why === "liquid_no_dest" && typeof tickLiquidDig === "function") return tickLiquidDig(bot, owner, r, now); const wet = standOnLiquid(dim, pos) || !!r.liquidRecovery && !(recoveryFooting(dim,cellOfLiquidEscape(pos)) && r.body?.sim?.isOnGround === true); if (busy && !wet && r.liquidRecovery && typeof recoveryFooting === "function" && recoveryFooting(dim,cellOfLiquidEscape(pos))) { if (typeof queueRecoveryTerminal === "function") queueRecoveryTerminal(r,"resume"); noteFail(bot,"liquid:recovery_resume",new Error("kind=transit_or_recovered via=initial_escape")); } if (!busy || !wet) { r.liquidRecovery = null; r.liquidSince = null; r.headWetSince = 0; return false; } if (typeof liquidEscapeNeeded === "function" && !liquidEscapeNeeded(bot, r, pos, now) && !r.liquidRecovery) { r.liquidSince = null; return false; }
     if (r.liquidWhy !== "drown" && !r.liquidRecovery && (!r.liquidSince || Math.hypot(pos.x - r.liquidSince.x, pos.z - r.liquidSince.z) > 3)) { r.liquidSince = { at: now, x: pos.x, z: pos.z }; return false; }
     if (r.liquidWhy !== "drown" && !r.liquidRecovery && now - r.liquidSince.at < 4000) return false;
-    r.liquidSince = null; const recovery = r.liquidRecovery ??= { at: now, rejected: new Set(), tries: 0, dug: false, origin: { ...pos }, cause: r.liquidWhy, toward: r.target && { ...r.target } }; if (recovery.tries >= 6 || now - recovery.at >= 60000) return finishFailedLiquidEscape(bot, owner, r, recovery); if (r.liquidWhy === "footing" && !recovery.filled && fillLiquidNear(bot, r, cellOfLiquidEscape(pos), "escape_footing")) { recovery.filled = true; r.target = { ...pos }; return true; }
+    r.liquidSince = null; const recovery = r.liquidRecovery ??= { at: now, rejected: new Set(), tries: 0, dug: false, origin: { ...pos }, cause: r.liquidWhy, toward: r.target && { ...r.target }, task:r.longtask, mission:r.mission }; if (recovery.tries >= 6 || now - recovery.at >= 60000) return finishFailedLiquidEscape(bot, owner, r, recovery); if (r.liquidWhy === "footing" && !recovery.filled && fillLiquidNear(bot, r, cellOfLiquidEscape(pos), "escape_footing")) { recovery.filled = true; r.target = { ...pos }; return true; }
     // 今の対象・掘進状態を畳む (同じ場所へ戻らないよう対象は短期 ban)
     try { if (typeof noteLiquidEscape === "function") noteLiquidEscape(bot, r, pos, now); } catch {} const huntChase = typeof isHuntChase === "function" && isHuntChase(r); try { if (huntChase) { /* v0.5.328 §A: 狩りの追跡中は対象を消さない (326 の形)。327 は個体を 45 秒外して対象を消し、撃破まで届かなくなった */ } else if (r.mTargetLoc) { try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, r.mTargetLoc, r.mTargetType, now, 600000); } catch {} /* A6 §2 (v0.5.320): 単一枠の 120 秒 ban に加え、複数保持の workBan に 10 分 */ r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = now + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = now; } } catch {}
     r.work = null; r.tunnel = null; r.d2Anchor = null; r.spiral = null; r.mineDir = null;
     const dest = chooseLiquidEscape(bot, owner, r, pos, now, huntChase);
     noteFail(bot, "liquid:stand_escape", new Error(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} dest=${dest ? "ok" : "none"}${r.wetZone ? ` zone_d=${Math.round(Math.hypot(pos.x - r.wetZone.x, pos.z - r.wetZone.z))} zone_live=${now < r.wetZone.until ? 1 : 0} moves=${r.zoneMoves || 0}` : ""}${r.huntWaterWait ? " hunt" : ""}`)); // v0.5.328 §D: 区域移動の後の退避が、元の区域から何ブロックの所で起きたか
-    if (!dest) { if (!recovery.dug && startDigUp(bot, r, "liquid_no_dest")) { recovery.dug = true; r.mineLeg = null; r.tunnelExiting = false; return true; } return finishFailedLiquidEscape(bot, owner, r, recovery); }
+    if (!dest) { if (!recovery.dug && startDigUp(bot, r, "liquid_no_dest")) { recovery.dug = true; r.mineLeg = null; r.tunnelExiting = false; r.simMove = null; r.target = { ...pos }; r.excavationMove = "dig_up"; r.excWalk=null; if (r.body) { r.body.goalKey = null; r.body.floatRise=null; r.body.floatEscape=null; } try {r.body?.sim?.stopMoving();}catch{} noteFail(bot,"liquid:dig_handoff",new Error("state=started why=liquid_no_dest")); return true; } return finishFailedLiquidEscape(bot, owner, r, recovery); }
     recovery.tries++; r.liquidEscape = { task:r.longtask, mission:r.mission, dest: dest.point, startedAt: now, until: Math.min(now + (dest.zone ? 45000 : 12000), recovery.at + 60000), zone: dest.zone, float: dest.float, surface: dest.point?.surface || (dest.float ? swimUpDest(bot, bot.dimension, pos, () => true, true)?.surface : null) }; r.simMove = null;
     if (!r.liquidWarnAt || now - r.liquidWarnAt > 60000) { r.liquidWarnAt = now; try { say(owner, bot, r.liquidWhy === "drown" ? "息が続かないので、いったん水から上がります" : "足元が水や溶岩で掘れません。乾いた場所へ移ってやり直します", true); } catch {} }
     return true;
@@ -4958,7 +4958,7 @@ function applyDirective(bot, owner, r, ctx, scan, d) {
       else if (t && t.type === "search") { if (t.wp) { tgt = { x: t.wp.x, y: bot.location.y, z: t.wp.z }; } else { const c = t.center || bot.location; const ang = ((r.mission?.obsCount || 0) % 8) * (Math.PI / 4); const rad = Math.min(t.radius || 8, 24); tgt = { x: c.x + Math.cos(ang) * rad, y: c.y, z: c.z + Math.sin(ang) * rad }; } } // v0.4.64: 巡回点 wp があればそこへ直行する (旧来の毎秒45°回転は円運動の原因だったため wp 無しの後方互換としてのみ残す)
       else if (t && typeof t === "object" && typeof t.x === "number") tgt = { x: t.x, y: t.y, z: t.z }; // v0.5.328 §A: 岸で待つ処理は狩りが実際に通る work の経路へ移した (ここは狩りでは通らない)
       else tgt = behindOf(owner, 2);
-      if (t && t.type === "search") { try { const sx = surfaceExitTarget(bot, owner, r); if (sx) { tgt = sx; r.excavationMove = "surface_exit"; } } catch {} } if (t?.type === "search" && typeof noteWoodSearchMove === "function") noteWoodSearchMove(bot, r, tgt); r.target = ["return","return_for_deliver"].includes(d.reason) ? (typeof currentHuntReturnGoal === "function" && currentHuntReturnGoal(bot, owner, r.mission)) || tgt : tgt; r.moveAct = "follow"; // S304-014 (v0.5.306): 地下 (縦坑の底・洞窟) で地表の素材を探す時は、まず地上へ出る
+      if (t && t.type === "search") { try { const sx = surfaceExitTarget(bot, owner, r); if (sx) { tgt = sx; r.excavationMove = "surface_exit"; } } catch {} } if (t?.type === "search" && typeof noteWoodSearchMove === "function") noteWoodSearchMove(bot, r, tgt); if(t?.type === "search" && typeof noteLiquidIngressMove === "function") noteLiquidIngressMove(bot,r,tgt); r.target = ["return","return_for_deliver"].includes(d.reason) ? (typeof currentHuntReturnGoal === "function" && currentHuntReturnGoal(bot, owner, r.mission)) || tgt : tgt; r.moveAct = "follow"; // S304-014 (v0.5.306): 地下 (縦坑の底・洞窟) で地表の素材を探す時は、まず地上へ出る
       break;
     }
     case "work": {
@@ -6177,7 +6177,7 @@ system.runInterval(() => {
     if (!consumed && !r.longtask && r.toolNeed && tickToolPrepPromote(bot, p, r)) consumed = true;
     tickConditionWindow(bot, p, r, ctx); // R-C2-4 (cyc2380): window 終了監視は mission 稼働中にも評価する (保留側ガードの外)
     if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; if (!consumed && r.whAfterCraft && typeof tickWarehouseAfterCraft === "function" && tickWarehouseAfterCraft(bot, p, r)) consumed = true; if (r.capStall && typeof tickCapStall === "function") { try { if (tickCapStall(bot, p, r)) consumed = true; } catch {} } /* v0.5.325 §3 */ // WH-AUTO-01: チェストを作り終えたら置いて整理し直す // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
-    let liqEsc = false; try { if (!r.structureBoat && !r.structureRun?.landing) liqEsc = tickLiquidEscape(bot, p, r); if (!liqEsc && typeof redirectFailedReturn === "function") liqEsc = redirectFailedReturn(bot, p, r); if (typeof consumeRecoveryTerminal === "function" && consumeRecoveryTerminal(bot, p, r)) consumed = true; if (r.waterExit || r.returnDetourMoving) consumed = liqEsc || consumed; } catch {} // LIQUID-STAND-ESCAPE-01
+    let liqEsc = false; try { if (!r.structureBoat && !r.structureRun?.landing) liqEsc = tickLiquidEscape(bot, p, r); if (!liqEsc && typeof redirectFailedReturn === "function") liqEsc = redirectFailedReturn(bot, p, r); if (typeof consumeRecoveryTerminal === "function" && consumeRecoveryTerminal(bot, p, r)) consumed = true; if (r.waterExit || r.returnDetourMoving || r.recoveryHandoff) consumed = liqEsc || consumed; } catch {} // LIQUID-STAND-ESCAPE-01
     if (!liqEsc && (r.tunnelExiting || r.digUp?.why === "exit_hold") && r.longtask && typeof tickOreLegBudget === "function" && tickOreLegBudget(bot, p, r, r.longtask, true)) consumed = true; if (!liqEsc && r.longtask && typeof tickToolPreparationDeadline === "function" && tickToolPreparationDeadline(bot, p, r, r.longtask)) consumed = true; if (!liqEsc && !r.tunnelExiting && r.digUp?.why !== "exit_hold" && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true; else if (!liqEsc && (r.tunnelExiting || r.digUp?.why === "exit_hold") && r.longtask && typeof ltRunDuringExit === "function" && ltRunDuringExit(bot, p, r, ctx)) consumed = true;
     if (!liqEsc && !consumed && tickSustainDescent(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-b: 持続採掘の降下駆動 (mission/longtask 稼働中は decide 側で譲るため、ここでは consumed のみを見る)
     if (!liqEsc && !consumed && r.sustain?.phase === "at_depth" && tickSustainBranch(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-c2b: ブランチ幾何の駆動接続 (形B)。降下が手を離した at_depth でのみ幾何駆動へ渡す
@@ -7453,7 +7453,7 @@ function pickExploreRegion(bot, owner, r, center) {
       try { if (!r.exploreSkipSayAt || now - r.exploreSkipSayAt > 60000) { r.exploreSkipSayAt = now; if (owner) say(owner, bot, "この先へは進めませんでした。別の方角を探します", true); } } catch {}
       return withDim(nextExploreRegion(dimId, center, pos, r.exploreSkip), dimId);
     }
-    return ex;
+    if (typeof rejectedLiquidIngress === "function" && rejectedLiquidIngress(bot,r,ex)) { const accept=p=>liquidEscapeKey(p)!==liquidEscapeKey(pos)&&!rejectedLiquidIngress(bot,r,p)&&observedRouteCell(bot,cellOfLiquidEscape(p)); const approach=findDryStand(bot.dimension,{...ex,y:pos.y},10,accept); const nr=approach?{...ex,x:approach.x,z:approach.z}:withDim(nextExploreRegion(dimId,center,pos,r.exploreSkip),dimId); if (nr && !rejectedLiquidIngress(bot,r,nr)) { noteFail(bot,"liquid:reentry_route",new Error("state=alternate source=move_failed")); return nr; } return null; } return ex;
   }
   return withDim(nextExploreRegion(dimId, center, pos, r.exploreSkip), dimId);
 }
@@ -9223,7 +9223,7 @@ function tunnelDryBack(bot, r, pos, accept = () => true) {
 //   ・地下で mining leg 中 (または帰り道がある間) は、立った新しいセルを足跡として積む。同じセルへ戻ったらそこから先を切る (行き戻りを消す)。
 //   ・帰る時に最後の点が 2.5 より遠ければ、足跡の中で一番近い点まで道を切り詰め、その点へは経路探索で歩く (直線の検査はしない)。
 function noteBreadcrumb(bot, r) {
-  if (r.tunnelExiting || r.digUp?.why === "exit_hold") return;
+  if (typeof noteWaterRoute === "function") noteWaterRoute(bot, r); if (r.tunnelExiting || r.digUp?.why === "exit_hold") return;
   const p = bot.location; const c = { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) };
   const path = r.tunnelPath || []; const last = path[path.length - 1];
   if (last && Math.floor(last.x) === c.x && Math.floor(last.y) === c.y && Math.floor(last.z) === c.z) return;
@@ -9380,11 +9380,11 @@ function tickDigUp(bot, r) {
   const under = typeof isUnderground === "function" && isUnderground(bot, c); const wet = cellLiquidAt(dim, c.x, c.y, c.z) === true;
   let headOpen = true; for (let k = 2; k <= 6; k++) { const id = idAt(dim, { x: c.x, y: c.y + k, z: c.z }); if (id == null || solidOfTypeId(id)) { headOpen = false; break; } } // 頭上 5 マスが空いている (地中判定は「固いのが 2 つ以上」なので 1 枚残りで止まらないように)
   let sideOpen = 0; for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const a = idAt(dim, { x: c.x + dx, y: c.y + 1, z: c.z + dz }), b2 = idAt(dim, { x: c.x + dx, y: c.y + 2, z: c.z + dz }); if (passableId(a) && passableId(b2)) sideOpen++; } // 階段の切り欠きの中 (横が 1 方向だけ開いている) ではまだ終わらない
-  const liquidDone = d.why === "liquid_no_dest" && !wet && dryStandOk(dim, c.x, c.y, c.z); // v0.5.343 §4: 水から上がる目的なら、乾いた足場に立てた時点で完了
-  const done = d.why === "surface_exit" && localSurfaceOpen(bot, r) || liquidDone || !under && headOpen && sideOpen >= 2 && !wet && (d.steps > 0 || c.y > d.y0) && dryStandOk(dim, c.x, c.y, c.z);
+  const liquidDone = d.why === "liquid_no_dest" && !wet && recoveryFooting(dim, c) && r.body?.sim?.isOnGround === true; // v0.5.343 §4: 水から上がる目的なら、乾いた足場に立てた時点で完了
+  const done = d.why === "surface_exit" && localSurfaceOpen(bot, r) || liquidDone || d.why !== "liquid_no_dest" && !under && headOpen && sideOpen >= 2 && !wet && (d.steps > 0 || c.y > d.y0) && dryStandOk(dim, c.x, c.y, c.z);
   if (done || (d.mid ?? null) !== (r.mission?.id ?? null) && d.why !== "exit_hold") { try { noteFail(bot, "move:dig_up_done", new Error(`${d.why} ${done ? "surface" : "mission_changed"} y=${d.y0}->${c.y} steps=${d.steps} ${Math.round((Date.now() - d.at) / 1000)}s`)); } catch {} r.digUp = null; return false; }
   if (Date.now() - d.at > (d.why === "liquid_no_dest" ? 30000 : 240000) || d.fails > 40) { try { noteFail(bot, "move:dig_up_give_up", new Error(`${d.why} y=${d.y0}->${c.y} steps=${d.steps} fails=${d.fails} stuck=${d.stuckN || 0} under=${under} wet=${wet} head_open=${headOpen} side_open=${sideOpen}`)); } catch {} r.digUp = null; if (d.why === "exit_hold" && typeof queueRecoveryTerminal === "function" && (r.longtask || r.mission)) queueRecoveryTerminal(r, "climb_unreachable"); return false; }
-  const res = digUpStep(bot, r); if (res === "fail") d.fails++; else if (res === "step") d.fails = 0;
+  const res = d.why === "liquid_no_dest" && r.excWalk ? "walking" : digUpStep(bot, r); if (res === "fail") d.fails++; else if (res === "step") d.fails = 0;
   r.target = { x: p.x, y: p.y, z: p.z };
   return true;
 }
@@ -10913,10 +10913,10 @@ function liquidEscapeKey(p) {
 function liquidEscapeEnd(bot, r, escape, pos, busy, now) {
   if (!busy) return "task_ended";
   if (dist(pos, escape.dest) < 1 && (!escape.swim || typeof cellOfLiquidEscape !== "function" || liquidEscapeKey(pos) === liquidEscapeKey(escape.dest))) {
-    const c = cellOfLiquidEscape(pos);
+    const c = cellOfLiquidEscape(pos); if (typeof noteLiquidArrival === "function") noteLiquidArrival(bot, r, escape, pos);
     if ((escape.float || escape.swim) ? recoveryFooting(bot.dimension, c) && r.body?.sim?.isOnGround === true : true) return "arrived";
   }
-  const reason = r.simMove?.reason;
+  if (typeof noteLiquidArrival === "function") noteLiquidArrival(bot, r, escape, pos); const reason = r.simMove?.reason;
   if ((r.body?.goalKey || "").split(":")[0] === liquidEscapeKey(escape.dest) && ["no_path", "no_progress", "unreachable"].includes(reason)) return reason;
   return now >= escape.until ? escape.routeReason || "timeout" : null;
 }
@@ -10928,9 +10928,9 @@ function rejectLiquidDestination(bot, r, dest, why) {
   noteFail(bot, "liquid:escape_switch", new Error(`why=${why} dest=${key} attempt=${recovery.tries}`));
 }
 function chooseLiquidEscape(bot, owner, r, pos, now, huntChase) {
-  const dim = bot.dimension, cell = cellOfLiquidEscape(pos);
+  const dim = bot.dimension, cell = cellOfLiquidEscape(pos); if (typeof rememberLiquidIngress === "function") rememberLiquidIngress(bot,r);
   const submerged = cellLiquidAt(dim, cell.x, cell.y + 1, cell.z) === true;
-  const accept = (p) => !r.liquidRecovery.rejected.has(liquidEscapeKey(p)) && (!submerged || typeof submergedEscapeGoal !== "function" || submergedEscapeGoal(pos, p));
+  const accept = (p) => !r.liquidRecovery.rejected.has(liquidEscapeKey(p)) && (typeof recoveryObservedCell !== "function" || recoveryObservedCell(bot,r,cellOfLiquidEscape(p))) && (!submerged || typeof submergedEscapeGoal !== "function" || submergedEscapeGoal(pos, p));
   const findLocal = () => findDryStand(dim, pos, 10, accept) || findDryStandUp(dim, pos, 10, accept);
   // 真上へ抜けられるときは、横への経路探しを水面まで待つ。
   const float = submerged
@@ -11037,7 +11037,7 @@ function submergedEscapeGoal(pos, dest) {
 }
 
 function startWaterExit(bot, owner, r, recovery) {
-  r.excWalk = null; if (r.digUp?.why !== "liquid_no_dest") r.digUp = null; try { r.body?.sim?.stopMoving(); if (r.body) r.body.walk = null; } catch {} r.waterExit = { task:r.longtask, mission:r.mission, at: Date.now(), dim: bot.dimension.id, rejected: recovery.rejected, attempts: 0, origin: recovery.origin || { ...bot.location }, cause: recovery.cause || r.liquidWhy, toward: recovery.toward || r.target };
+  r.excWalk = null; r.digUp = null; r.excavationMove = null; try { r.body?.sim?.stopMoving(); if (r.body) r.body.walk = null; } catch {} r.waterExit = { task:r.longtask, mission:r.mission, at: Date.now(), dim: bot.dimension.id, rejected: recovery.rejected, attempts: 0, origin: recovery.origin || { ...bot.location }, cause: recovery.cause || r.liquidWhy, toward: recovery.toward || r.target };
   r.liquidRecovery = null;
   if (r.capStall?.kind === "liquid") r.capStall = null;
   return tickWaterExit(bot, owner, r, Date.now());
@@ -11062,16 +11062,16 @@ function tickWaterExit(bot, owner, r, now) {
   }
   const active = r.liquidEscape;
   if (active) {
-    if (!r.body?.floatRise && liquidEscapeKey(pos) === liquidEscapeKey(active.dest) && !recoveryFooting(dim,c) && typeof recoveryTransitGoal === "function") { const next = recoveryTransitGoal(bot,r,pos,state); if (next && liquidEscapeKey(next) !== liquidEscapeKey(active.dest)) { active.dest = next; r.target = next; noteFail(bot,"liquid:bank_route",new Error(`state=arrived source=transit next=${liquidEscapeKey(next)}`)); } } const end = liquidEscapeEnd(bot, r, active, pos, true, now);
+    if (typeof advanceRecoveryTransit === "function") advanceRecoveryTransit(bot,r,pos,state,active); if (r.body?.floatRise?.escape !== active && dist(pos,active.dest)<1 && liquidEscapeKey(pos) === liquidEscapeKey(active.dest) && !recoveryFooting(dim,c) && typeof recoveryTransitGoal === "function") { const next = recoveryTransitGoal(bot,r,pos,state); if (next && liquidEscapeKey(next) !== liquidEscapeKey(active.dest)) { active.dest = next; r.simMove = null; r.target = next; noteFail(bot,"liquid:bank_route",new Error(`state=arrived source=transit next=${liquidEscapeKey(next)}`)); } } const end = liquidEscapeEnd(bot, r, active, pos, true, now);
     if (!end) return true; if (end === "arrived" && r.body?.floatRise?.escape === active && now < active.until) return true;
     state.rejected.add(liquidEscapeKey(active.dest)); if (typeof queueRecoveryTerminal === "function") noteFail(bot, "liquid:recovery_result", new Error(`${end} dest=${liquidEscapeKey(active.dest)} at=${liquidEscapeKey(pos)}`));
     r.liquidEscape = null;
   }
   if (now - state.at < 16000 && state.attempts < 4) {
-    let dest = (state.cause === "drown" && typeof adjacentBreathingGoal === "function" && adjacentBreathingGoal(dim, pos, state.rejected)) || (typeof recoveryTransitGoal === "function" && recoveryTransitGoal(bot,r,pos,state)) || (typeof recoverySwimGoal === "function" && recoverySwimGoal(bot, pos, state.rejected)) || (state.cause === "drown" && typeof waterBendGoal === "function" && waterBendGoal(dim, pos, state.rejected)) || waterExitNeighbor(dim, pos, state.rejected); if (dest && typeof liftRecoveryDest === "function") { const lifted = liftRecoveryDest(bot, dim, dest, state); if (lifted !== dest) { noteFail(bot, "liquid:recovery_dest_lifted", new Error(`from=${liquidEscapeKey(dest)} to=${lifted ? liquidEscapeKey(lifted) : "none"}`)); } if (!lifted) { state.rejected.add(liquidEscapeKey(dest)); } dest = lifted; }
+    let dest = typeof selectRecoveryDest === "function" ? selectRecoveryDest(bot, r, pos, state) : (state.cause === "drown" && typeof adjacentBreathingGoal === "function" && adjacentBreathingGoal(dim, pos, state.rejected)) || (typeof recoveryTransitGoal === "function" && recoveryTransitGoal(bot,r,pos,state)) || (typeof recoverySwimGoal === "function" && recoverySwimGoal(bot, pos, state.rejected)) || (state.cause === "drown" && typeof waterBendGoal === "function" && waterBendGoal(dim, pos, state.rejected)) || waterExitNeighbor(dim, pos, state.rejected);
     if (dest) {
       state.attempts++;
-      r.liquidEscape = { task:r.longtask, mission:r.mission, dest, surface: typeof swimUpDest === "function" ? swimUpDest(bot, dim, pos, () => true, true)?.surface : null, swim: true, until: Math.min(now + (dest.y - pos.y >= 2 ? 6500 : 3400), state.at + 16000) };
+      r.liquidEscape = { task:r.longtask, mission:r.mission, dest, surface: typeof swimUpDest === "function" ? swimUpDest(bot, dim, pos, () => true, true)?.surface : null, role:state.role, swim: true, until: Math.min(now + (dest.y - pos.y >= 2 ? 6500 : 3400), state.at + 16000) };
       r.simMove = null;
       noteFail(bot, "liquid:recovery_move", new Error(`attempt=${state.attempts} dest=${liquidEscapeKey(dest)}`));
       return true;
@@ -11079,7 +11079,7 @@ function tickWaterExit(bot, owner, r, now) {
   }
   noteFail(bot, "liquid:recovery_stop", new Error(`attempts=${state.attempts} kind=${state.origin && dist(pos,state.origin) >= 2 ? "moved_without_bank" : "immobile"} cause=${state.cause || "-"} reason=${active?.routeReason || "no_safe_exit"}`));
   r.waterExit = null;
-  r.waterExitOutcome = { at: now, dim: dim.id, task: null };
+  r.waterExitOutcome = { at: now, dim: dim.id, task: null, deadline:state.at+16000, rejected:state.rejected };
   if (typeof queueRecoveryTerminal === "function") { queueRecoveryTerminal(r, active?.routeReason || "no_safe_exit"); return false; } say(owner, bot, "水から出られる道を確認できませんでした。ここで作業を中断します", true);
   if (r.longtask) abortLongTask(bot, owner, r);
   else if (r.mission) cancelMission(bot, owner, r, true);
@@ -11324,13 +11324,13 @@ function rejectCaveOre(bot, r, cave, goal, now) {
 
 // 退避層の結果は通常の判断ループで一度だけ確定する。
 function queueRecoveryTerminal(r, reason) {
-  r.recoveryTerminal = { reason, mission: r.mission, task: r.longtask };
+  r.recoveryTerminal = { reason, mission: r.mission, task: r.longtask, route:r.waterRoute, deadline:r.waterExit ? r.waterExit.at+16000 : r.liquidRecovery ? r.liquidRecovery.at+60000 : r.waterExitOutcome?.deadline ?? Date.now() };
 }
 
 function consumeRecoveryTerminal(bot, owner, r) {
   const result = r.recoveryTerminal;
   if (!result) return false;
-  r.recoveryTerminal = null;
+  r.recoveryTerminal = null; if (!result.task && !result.mission && r.recoveryHandoff?.reason===result.reason) { noteFail(bot,"mission:recovery_notice",new Error(`reason=${result.reason} ownerResolved=${!!owner} suppressed`)); return false; }
   if (result.mission !== r.mission || result.task !== r.longtask) return false;
   r.excWalk = null;
   r.tunnelExiting = false;
@@ -11348,7 +11348,7 @@ function consumeRecoveryTerminal(bot, owner, r) {
     r.target = null;
     const text = result.reason === "return_unreachable" ? "帰還できず中断しました" : result.reason === "climb_unreachable" ? "坑道を上がれず中断しました" : "水から上がれず中断しました";
     r.recoveryStatus = { text, until: Date.now() + 30000 };
-    say(owner, bot, text, true);
+    if (typeof beginRecoveryHandoff === "function" && result.reason !== "climb_unreachable") beginRecoveryHandoff(bot, owner, r, result, text); else say(owner, bot, text, true);
   }
   noteFail(bot, "mission:recovery_terminal", new Error(`reason=${result.reason} task=${!!result.task} mission=${!!result.mission}`));
   return true;
@@ -11859,11 +11859,11 @@ function waterBendGoal(dim, pos, rejected) {
 //   350c c02: 復帰の目的地が 21,62 → 21,61 → 21,60 と水の中を下へ選び直し、どれも timeout で no_safe_exit。
 function liftRecoveryDest(bot, dim, dest, state) {
   const c = { x: Math.floor(dest.x), y: Math.floor(dest.y), z: Math.floor(dest.z) };
-  if (cellLiquidAt(dim, c.x, c.y, c.z) !== true) return dest;
-  const top = zoneBaseY(dim, dest);
+  if (state) state.liftWhy="unknown"; const foot=idAt(dim,c), head=idAt(dim,{...c,y:c.y+1}); if (!foot || !head) return null; if ((!passableId(foot) && !/water/.test(foot)) || (!passableId(head) && !/water/.test(head))) { if(state)state.liftWhy="ceiling"; return null; } if (cellLiquidAt(dim, c.x, c.y, c.z) !== true) return dest;
+  const top = zoneBaseY(dim, dest); if (state) state.liftWhy = "no_observed_surface"; for (let y=c.y; y<=top+1; y++) { const id=idAt(dim,{...c,y}); if (!id) { if (state) state.liftWhy="unknown"; return null; } if (!passableId(id) && !/water/.test(id)) { if (state) state.liftWhy="ceiling"; return null; } if(typeof scanObsProvider === "function" && typeof canObserveEntity === "function") { const read=scanObsProvider(bot), eye={...bot.location,y:bot.location.y+1.6}, opts={maxDist:16,yawDeg:bot.getRotation?.()?.y}, q={...c,y}; if(!(passableId(id)?canObserveEntity(read,eye,{x:q.x+.5,y:q.y+.5,z:q.z+.5},opts):canObserve(read,eye,q,opts))) {if(state)state.liftWhy="unknown";return null;} } }
   if (!(top > c.y)) return null;
   const up = { x: c.x + 0.5, y: top, z: c.z + 0.5 };
-  if (state?.rejected?.has?.(liquidEscapeKey(up))) return null;
+  if (state?.rejected?.has?.(liquidEscapeKey(up))) { state.liftWhy="rejected"; return null; }
   return up;
 }
 // §1-3: 帰還の迂回を 2 分に 3 回までにする。超えたら迂回をやめ、理由を記録して従来の終端 (中止・迎えの依頼) へ渡す。
@@ -12036,8 +12036,8 @@ function recoveryAdjacentBank(bot, pos, rejected) {
 }
 function liquidBankRoute(bot, r, pos, st, escape) {
   const rejected = r.waterExit?.rejected || r.liquidRecovery?.rejected || new Set(), dim = bot.dimension;
-  const accept = p => observedRouteCell(bot, cellOfLiquidEscape(p)) && !rejected.has(liquidEscapeKey(p)) && recoveryFooting(dim, cellOfLiquidEscape(p)) && !lavaNear(dim, cellOfLiquidEscape(p));
-  const bank = st.routeBank && accept(st.routeBank) ? st.routeBank : findDryStand(dim, pos, 10, accept) || findDryStandUp(dim, pos, 10, accept) || findDryStand(dim, {...pos,y:st.surface.y}, 16, accept) || (r.waterExit?.toward && accept(r.waterExit.toward) ? r.waterExit.toward : null) || tunnelDryBack(bot, r, pos, accept);
+  if (typeof holdLiquidTransit === "function") { const held=holdLiquidTransit(bot,r,pos,st,escape,rejected); if (held) return held; } const accept = p => (typeof recoveryObservedCell === "function" ? recoveryObservedCell(bot,r,cellOfLiquidEscape(p)) : observedRouteCell(bot, cellOfLiquidEscape(p))) && !rejected.has(liquidEscapeKey(p)) && recoveryFooting(dim, cellOfLiquidEscape(p)) && !lavaNear(dim, cellOfLiquidEscape(p));
+  if (typeof SCAN_TTL_MS !== "undefined" && st.routeState === "exhausted" && st.scanAt != null && Date.now()-st.scanAt < SCAN_TTL_MS && dist(pos,st.scanPos)<8 && st.scanRevision === r.waterRoute?.revision) return null; st.scanAt=Date.now(); st.scanPos={...pos}; st.scanRevision=r.waterRoute?.revision; const bank = st.routeBank && accept(st.routeBank) ? st.routeBank : findDryStand(dim, pos, 10, accept) || findDryStandUp(dim, pos, 10, accept) || findDryStand(dim, {...pos,y:st.surface.y}, 16, accept) || (r.waterExit?.toward && accept(r.waterExit.toward) ? r.waterExit.toward : null) || tunnelDryBack(bot, r, pos, accept);
   if (!bank) { if (st.routeState !== "exhausted") { st.routeState = "exhausted"; escape.routeReason = "no_observed_route"; noteFail(bot, "liquid:bank_route", new Error("state=exhausted why=no_observed_route")); } return null; }
   st.routeBank = bank;
   // A dry destination is evidence of a bank, not of the water cells leading to it.
@@ -12048,13 +12048,13 @@ function liquidBankRoute(bot, r, pos, st, escape) {
     const d = Math.hypot(toward.x-p.x,toward.z-p.z);
     if (d >= score || rejected.has(liquidEscapeKey(p)) || lavaNear(dim,q) || !simFloatSpace(dim,q.x,q.y,q.z) || !simFloatSpace(dim,q.x,q.y+1,q.z)) continue;
     // Observation gate is the same distance/FOV/LOS gate used by survey work.
-    if (!observedRouteCell(bot, q)) continue;
+    if (!(typeof recoveryObservedCell === "function" ? recoveryObservedCell(bot,r,q) : observedRouteCell(bot, q))) continue;
     score = d; best = p;
   }
   if (!best) { escape.routeReason = "no_observed_route"; return null; }
   const k = liquidEscapeKey(best);
-  if (st.routeKey !== k) { if (st.routeKey) noteFail(bot,"liquid:bank_route",new Error(`state=arrived at=${liquidEscapeKey(pos)} source=observed`)); st.routeKey = k; noteFail(bot,"liquid:bank_route",new Error(`state=selected next=${k} source=observed`)); }
-  st.routeState = "selected"; delete escape.routeReason; return { point:best };
+  if (st.routeKey !== k) { st.routeKey = k; noteFail(bot,"liquid:bank_route",new Error(`state=selected next=${k} source=observed`)); }
+  st.routeState = "selected"; escape.transit = {point:best,source:"observed"}; delete escape.routeReason; return { point:best };
 }
 function noteOreCandidate(bot, st, c) {
   noteFail(bot,"branchmine:candidate_state",new Error(`leg=${st.leg.item} candidate=${c.id} state=${c.state} source=${c.source} pending=${st.candidates.filter(c=>c.state === "pending").length} failed=${st.candidates.filter(c=>c.state === "failed").length}`));
@@ -12134,4 +12134,132 @@ function validateOreCandidates(bot,st) {
     c.state="failed"; st.failed.add(oreOriginKey(p));
     noteFail(bot,"branchmine:candidate_rejected",new Error(`why=${overlap ? "overlap" : "unsafe"} candidate=${c.id}`)); noteOreCandidate(bot,st,c);
   }
+}
+
+// v0.5.354: liquid recovery owns excavation, transit evidence and its terminal receiver.
+function tickLiquidDig(bot, owner, r, now) {
+  const d=r.digUp, rec=r.liquidRecovery;
+  if (!rec || ("task" in rec) && (rec.task!==r.longtask || rec.mission!==r.mission)) { r.digUp=null; r.liquidRecovery=null; r.excWalk=null; r.target=null; return false; }
+  const expired=now-rec.at>=60000;
+  if (!d.liquidWorking) { d.liquidWorking=true; noteFail(bot,"liquid:dig_handoff",new Error(`state=working age=${now-d.at} why=${d.why}`)); }
+  if (!expired && tickDigUp(bot,r)) { r.excavationMove="dig_up"; return true; }
+  const safe=recoveryFooting(bot.dimension,cellOfLiquidEscape(bot.location)) && r.body?.sim?.isOnGround===true;
+  r.digUp=null; r.excWalk=null; r.excavationMove=null; r.target=null;
+  noteFail(bot,"liquid:dig_handoff",new Error(`state=${safe?"resumed":expired?"expired":"failed"} age=${now-d.at} why=${d.why}`));
+  if (safe) { queueRecoveryTerminal(r,"resume"); r.liquidRecovery=null; return false; }
+  return finishFailedLiquidEscape(bot,owner,r,rec);
+}
+function noteLiquidArrival(bot,r,e,pos) {
+  const sameCell=liquidEscapeKey(pos)===liquidEscapeKey(e.dest), near=dist(pos,e.dest)<1;
+  const footing=recoveryFooting(bot.dimension,cellOfLiquidEscape(pos)), grounded=r.body?.sim?.isOnGround===true;
+  const outcome=footing&&grounded?"grounded":sameCell&&near?"transit":"unconfirmed", phase=r.body?.floatRise?.escape===e?r.body.floatRise.stage:"transit";
+  const key=`${phase}:${outcome}:${sameCell}:${near}:${footing}:${grounded}`;
+  if (e.arrivalState===key) return; e.arrivalState=key;
+  noteFail(bot,"liquid:arrival_state",new Error(`phase=${phase} sameCell=${sameCell} near=${near} footing=${footing} grounded=${grounded} outcome=${outcome}`));
+}
+function holdLiquidTransit(bot,r,pos,st,e,rejected) {
+  const route=e.transit; if (!route) return null;
+  const p=route.point,c=cellOfLiquidEscape(p), dim=bot.dimension;
+  const failed=r.body?.floatEscape===e && (r.body?.goalKey||"").split(":")[0]===liquidEscapeKey(p) && ["no_path","no_progress","unreachable"].includes(r.simMove?.reason);
+  const valid=!rejected.has(liquidEscapeKey(p)) && simFloatSpace(dim,c.x,c.y,c.z) && simFloatSpace(dim,c.x,c.y+1,c.z) && !lavaNear(dim,c);
+  if (valid&&!failed && !(liquidEscapeKey(pos)===liquidEscapeKey(p)&&dist(pos,p)<1)) return {point:p};
+  if (valid&&!failed) { noteFail(bot,"liquid:bank_route",new Error(`state=arrived at=${liquidEscapeKey(pos)} source=${route.source}`)); }
+  else { rejected.add(liquidEscapeKey(p)); noteFail(bot,"liquid:route_rejected",new Error(`phase=transit why=${failed?r.simMove.reason:"blocked"} source=${route.source}`)); }
+  e.transit=null; st.transit=null; st.routeKey=null; st.routeState=null; r.simMove=null; return null;
+}
+function recoveryRouteState(bot,r) {
+  const leg=r.longtask?.legs?.[r.longtask.legIdx] || r.mission;
+  if (!r.waterRoute || r.waterRoute.leg!==leg || r.waterRoute.dim!==bot.dimension.id) r.waterRoute={leg,dim:bot.dimension.id,path:[],observed:new Map(),revision:0};
+  return r.waterRoute;
+}
+function recoveryObservedCell(bot,r,c) {
+  const st=recoveryRouteState(bot,r), k=liquidEscapeKey(c), dim=bot.dimension;
+  // A remembered cell never bypasses current body-space or support checks at its caller.
+  if (st.observed.has(k)) return true;
+  const read=scanObsProvider(bot), eye={...bot.location,y:bot.location.y+1.6}, opts={maxDist:16,yawDeg:bot.getRotation?.()?.y};
+  for (const q of [c,{...c,y:c.y+1}]) { const id=read(q.x,q.y,q.z); if (!id) return false; if (passableId(id)) { if (!canObserveEntity(read,eye,{x:q.x+.5,y:q.y+.5,z:q.z+.5},opts)) return false; if (q===c && !canObserve(read,eye,{...c,y:c.y-1},opts)) return false; } else if (!canObserve(read,eye,q,opts)) return false; }
+  st.observed.set(k,{dim:st.dim,cell:{...c},at:Date.now(),source:"observed"}); if(st.observed.size>400) st.observed.delete(st.observed.keys().next().value); st.revision++; return true;
+}
+function noteWaterRoute(bot,r) {
+  if (r.recoveryHandoff) return;
+  const st=recoveryRouteState(bot,r), c=cellOfLiquidEscape(bot.location), dim=bot.dimension;
+  const wet=cellLiquidAt(dim,c.x,c.y,c.z)===true, safe=recoveryFooting(dim,c)&&r.body?.sim?.isOnGround===true;
+  if ((!wet&&!safe)||!simFloatSpace(dim,c.x,c.y,c.z)||!simFloatSpace(dim,c.x,c.y+1,c.z)||!recoveryObservedCell(bot,r,c)) return;
+  if(!wet && !r.liquidRecovery && !r.waterExit && !r.liquidEscape) { st.lastSafe={point:{x:c.x+.5,y:c.y,z:c.z+.5},head:{...c,y:c.y+1},at:Date.now(),dim:dim.id,source:"traversed_observed",kind:"grounded"}; return; }
+  if(wet && !st.path.length && st.lastSafe && dist(st.lastSafe.point,bot.location)<=2) st.path.push(st.lastSafe);
+  const k=liquidEscapeKey(c), i=st.path.findIndex(p=>liquidEscapeKey(p.point)===k);
+  if(i>=0) { if(i<st.path.length-1) st.path.length=i+1; return; }
+  const last=st.path[st.path.length-1]; if(last && (Math.abs(last.point.x-(c.x+.5))+Math.abs(last.point.z-(c.z+.5))>1 || Math.abs(last.point.y-c.y)>1)) st.path=[];
+  const breathing=passableId(idAt(dim,{...c,y:c.y+1}));
+  st.path.push({point:{x:c.x+.5,y:c.y,z:c.z+.5},head:{...c,y:c.y+1},at:Date.now(),dim:dim.id,source:"traversed_observed",kind:safe?"grounded":breathing?"breathing":"submerged"}); if(st.path.length>400) st.path.shift();
+  noteFail(bot,"liquid:route_memory",new Error(`state=recorded source=traversed_observed kind=${st.path[st.path.length-1].kind}`));
+}
+function waterRouteBack(bot,r,pos,state) {
+  const st=recoveryRouteState(bot,r), path=st.path;
+  let here=path.findIndex(p=>liquidEscapeKey(p.point)===liquidEscapeKey(pos));
+  if(here<1 || !path.slice(0,here).some(p=>p.kind!=="submerged")) return null;
+  const entry=path[here-1], p=entry.point,c=cellOfLiquidEscape(p);
+  if(state.rejected.has(liquidEscapeKey(p))||!simFloatSpace(bot.dimension,c.x,c.y,c.z)||!simFloatSpace(bot.dimension,c.x,c.y+1,c.z)||lavaNear(bot.dimension,c)) { noteFail(bot,"liquid:route_memory",new Error(`state=invalidated source=traversed_observed kind=${entry.kind}`)); state.rejected.add(liquidEscapeKey(p)); return null; }
+  noteFail(bot,"liquid:route_memory",new Error(`state=selected source=traversed_observed kind=${entry.kind}`)); return p;
+}
+function selectRecoveryDest(bot,r,pos,state) {
+  const dim=bot.dimension;
+  const candidates=[()=>state.cause==="drown"&&adjacentBreathingGoal(dim,pos,state.rejected),()=>waterRouteBack(bot,r,pos,state),()=>recoveryTransitGoal(bot,r,pos,state),()=>recoverySwimGoal(bot,pos,state.rejected),()=>state.cause==="drown"&&waterBendGoal(dim,pos,state.rejected),()=>waterExitNeighbor(dim,pos,state.rejected)];
+  for (let i=0;i<candidates.length;i++) {
+    const dest=candidates[i](); if(!dest||state.rejected.has(liquidEscapeKey(dest))) continue;
+    const c=cellOfLiquidEscape(dest), role=i===1?"transit":recoveryFooting(dim,c)?"grounded":i===0?"breathing":"surface";
+    if(!recoveryObservedCell(bot,r,c)) { noteFail(bot,"liquid:dest_rejected",new Error(`role=${role} why=unknown next=${i+1}`)); continue; }
+    const lifted=role==="transit"||role==="breathing"?dest:liftRecoveryDest(bot,dim,dest,state);
+    if(lifted!==dest) noteFail(bot,"liquid:recovery_dest_lifted",new Error(`from=${liquidEscapeKey(dest)} to=${lifted?liquidEscapeKey(lifted):"none"} why=${lifted?"surface":state.liftWhy}`));
+    if(lifted) { state.role=role; return lifted; }
+    state.rejected.add(liquidEscapeKey(dest)); noteFail(bot,"liquid:dest_rejected",new Error(`role=${role} why=${state.liftWhy} next=${i+1}`));
+  }
+  return null;
+}
+function beginRecoveryHandoff(bot,owner,r,result,text) {
+  const route=result.route, now=Date.now();
+  // The task is gone; keep only observed safety evidence and the original deadline.
+  const safe=route?.path?.slice().reverse().find(p=>p.kind!=="submerged" && !r.waterExitOutcome?.rejected?.has(liquidEscapeKey(p.point)));
+  r.recoveryHandoff={dim:bot.dimension.id,reason:result.reason,text,owner:owner||getPlayer(dp(bot,"cb_owner","")),sent:false,until:result.deadline,point:safe?.point,source:safe?.source||"none",to:safe&&now<result.deadline?"safety":"rescue_wait"};
+  r.waterRoute=null; r.waterExitOutcome=null; r.returnDetourMoving=false; r.simMove=null; if(r.body) { r.body.goalKey=null; r.body.floatRise=null; r.body.floatEscape=null; r.body.walk=null; } try {r.body?.sim?.stopMoving();}catch{}
+  noteFail(bot,"liquid:terminal_handoff",new Error(`to=${r.recoveryHandoff.to} reason=${result.reason} routeSource=${r.recoveryHandoff.source}`)); tickRecoveryHandoff(bot,owner,r,now);
+}
+function tickRecoveryHandoff(bot,owner,r,now) {
+  const h=r.recoveryHandoff; if(!h) return false;
+  if(r.longtask||r.mission||h.dim!==bot.dimension.id) {r.recoveryHandoff=null;return false;}
+  const resolved=owner||h.owner||getPlayer(dp(bot,"cb_owner",""));
+  if(!h.sent && typeof resolved?.sendMessage==="function") { try { resolved.sendMessage(`リゼ: ${h.text}。安全に抜ける道を確認できません。現在地 ${liquidEscapeKey(bot.location)} へ迎えをお願いします`); h.sent=true; } catch {} }
+  const notice=h.sent?"sent":"pending"; if(h.notice!==notice) { h.notice=notice; noteFail(bot,"mission:recovery_notice",new Error(`reason=${h.reason} ownerResolved=${!!resolved} ${notice}`)); }
+  const grounded=recoveryFooting(bot.dimension,cellOfLiquidEscape(bot.location))&&r.body?.sim?.isOnGround===true;
+  const c=h.point&&cellOfLiquidEscape(h.point);
+  if(h.to==="safety" && !grounded && now<h.until && c && dist(bot.location,h.point)<=2 && simFloatSpace(bot.dimension,c.x,c.y,c.z)&&simFloatSpace(bot.dimension,c.x,c.y+1,c.z)&&!moveFailedFor(r,h.point)) {r.target=h.point;return true;}
+  if(h.to!=="rescue_wait") {h.to="rescue_wait";noteFail(bot,"liquid:terminal_handoff",new Error(`to=rescue_wait reason=${h.reason} routeSource=${h.source}`));}
+  r.target=null; r.work=null; r.excWalk=null; r.digUp=null; r.moveAct="stay_anchor"; try{r.body?.sim?.stopMoving();}catch{} return true;
+}
+function rememberLiquidIngress(bot,r) {
+  const goal=r.liquidRecovery?.toward, leg=r.longtask?.legs?.[r.longtask.legIdx]||r.mission;
+  if(!goal||!moveFailedFor(r,goal)) return;
+  if(r.liquidIngress?.leg!==leg||r.liquidIngress?.dim!==bot.dimension.id) r.liquidIngress={leg,dim:bot.dimension.id,failed:new Set()};
+  const move=r.searchApproach; const from=move?.leg===leg && liquidEscapeKey(move.goal)===liquidEscapeKey(goal) ? move.from : r.liquidRecovery.origin || bot.location; const key=liquidEscapeKey(from)+">"+liquidEscapeKey(goal); if(r.liquidIngress.failed.has(key))return;
+  r.liquidIngress.failed.add(key); noteFail(bot,"liquid:reentry_route",new Error("state=rejected source=move_failed leg=current"));
+}
+function rejectedLiquidIngress(bot,r,p) {
+  const st=r.liquidIngress, leg=r.longtask?.legs?.[r.longtask.legIdx]||r.mission;
+  return st?.leg===leg&&st.dim===bot.dimension.id&&st.failed.has(liquidEscapeKey(bot.location)+">"+liquidEscapeKey({...p,y:bot.location.y}));
+}
+
+function advanceRecoveryTransit(bot,r,pos,state,e) {
+  if(!["transit","breathing"].includes(e.role) || liquidEscapeKey(pos)!==liquidEscapeKey(e.dest) || dist(pos,e.dest)>=1) return;
+  const key=liquidEscapeKey(e.dest); if(e.transitArrival===key)return; e.transitArrival=key;
+  state.rejected.add(key); noteLiquidArrival(bot,r,e,pos);
+  noteFail(bot,"liquid:route_memory",new Error(`state=arrived source=${e.role==="transit"?"traversed_observed":"observed"} kind=${e.role}`));
+  const next=selectRecoveryDest(bot,r,pos,state);
+  if(!next) { e.routeReason="no_observed_route"; return; }
+  e.dest=next; e.role=state.role; r.target=next; r.simMove=null; if(r.body)r.body.goalKey=null;
+}
+
+function noteLiquidIngressMove(bot,r,goal) {
+  if(!goal)return; const leg=r.longtask?.legs?.[r.longtask.legIdx]||r.mission, old=r.searchApproach;
+  if(old?.leg===leg && old.dim===bot.dimension.id && liquidEscapeKey(old.goal)===liquidEscapeKey(goal))return;
+  r.searchApproach={leg,dim:bot.dimension.id,from:{...bot.location},goal:{...goal}};
 }

@@ -386,19 +386,19 @@ export function createBodyManager(gt, mc, hooks) {
     const st = body.floatRise && body.floatRise.escape === escape ? body.floatRise : (body.floatRise = { escape, surface: escape.surface || escape.dest?.surface || (escape.float ? escape.dest : null), stage:"surface", bestY:pos.y, at:now, lifted:0, noted:false });
     const adjacent = (p) => Math.abs(Math.floor(p.x) - Math.floor(pos.x)) + Math.abs(Math.floor(p.z) - Math.floor(pos.z)) === 1;
     const end = (why, goal) => { if (st.noted) { hooks.noteFail(bot, "liquid:float_assist", new Error(`end why=${why} y=${pos.y.toFixed(2)} target=${goal?.y} lifted=${st.lifted.toFixed(2)}`)); st.noted = false; } };
-    if (!st.surface || !Number.isFinite(st.surface.y)) { end("blocked", st.surface); return; }
+    if (escape.swim && ["transit","breathing"].includes(escape.role)) { if (opts.footing?.(pos) && sim.isOnGround===true) { st.stage="grounded"; st.bank={...pos}; end("bank",st.bank); return; } st.stage="transit"; st.transit=escape.dest; end("transit",escape.dest); return; } if (!st.surface || !Number.isFinite(st.surface.y)) { end("blocked", st.surface); return; }
     if (!st.reached && pos.y >= st.surface.y) { st.reached = true; st.stage = "bank_search"; }
     if (st.stage === "bank" && !opts.footing?.(st.bank)) { st.stage = "bank_search"; st.bank = null; escape.routeReason = "bank_blocked"; hooks.noteFail(bot,"liquid:bank_route",new Error("state=rejected why=unsafe")); }
     if (st.reached && st.stage !== "grounded" && st.stage !== "bank") {
       end("surface", st.surface);
-      const bank = typeof opts.footing === "function" && opts.footing(escape.dest) && adjacent(escape.dest) ? escape.dest : typeof opts.bank === "function" ? opts.bank({ ...pos, y:Math.max(pos.y,st.surface.y) }) : null;
+      const transitPending = st.stage === "transit" && st.transit && (cellKey(pos) !== cellKey(st.transit) || distance(pos,st.transit) >= 1); const bank = !transitPending && typeof opts.footing === "function" && opts.footing(escape.dest) && adjacent(escape.dest) ? escape.dest : !transitPending && typeof opts.bank === "function" ? opts.bank({ ...pos, y:Math.max(pos.y,st.surface.y) }) : null;
       if (bank && adjacent(bank) && opts.footing?.(bank)) {
-        st.stage = "bank"; st.bank = bank; delete escape.routeReason; escape.dest = bank; r.target = bank;
+        if (escape.transit && !transitPending) { hooks.noteFail(bot,"liquid:bank_route",new Error(`state=arrived at=${cellKey(pos)} source=observed`)); escape.transit=null; st.transit=null; } st.stage = "bank"; st.bank = bank; delete escape.routeReason; escape.dest = bank; r.target = bank;
         hooks.noteFail(bot, "liquid:float_bank", new Error(`surface=${st.surface.y} bank=${bank.y} y=${pos.y.toFixed(2)}`));
       } else { const route = opts.route?.(pos, st, escape); if (route?.point) { st.transit = route.point; st.stage = "transit"; escape.dest = route.point; r.target = route.point; } else { st.transit = null; st.stage = "bank_search"; } }
       const handoff = st.stage + ":" + (st.transit ? cellKey(st.transit) : ""); if (st.handoff !== handoff) { st.handoff = handoff; hooks.noteFail(bot, "liquid:surface_handoff", new Error(`stage=${st.stage} surface=${st.surface.y} next=${st.stage === "bank" ? "bank" : st.transit ? "transit" : "none"} why=${st.stage === "bank" || st.transit ? "observed" : "no_observed_route"}`)); }
     }
-    const goal = (st.stage === "bank" || st.stage === "grounded") ? st.bank : st.surface;
+    const goal = (st.stage === "bank" || st.stage === "grounded") ? st.bank : st.transit || st.surface;
     if (st.reached && opts.footing?.(pos) && sim.isOnGround === true) { st.stage = "grounded"; end("bank", goal); return; }
     if (pos.y >= goal.y) { if (st.stage === "surface") end("surface", goal); return; }
     if (pos.y > st.bestY + 0.3) { st.bestY = pos.y; st.at = now; return; }
@@ -412,7 +412,7 @@ export function createBodyManager(gt, mc, hooks) {
     try { sim.teleport(to, { dimension:sim.dimension }); bot.teleport(to); body.sync = { ...to }; st.redrive = true; } catch { return; }
     const stalled = now - st.at; st.lifted += to.y - pos.y; st.bestY = to.y; st.at = now - 18;
     if (!st.noted) { st.noted = true; hooks.noteFail(bot, "liquid:float_assist", new Error(`start y=${pos.y.toFixed(1)} stalled=${stalled}`)); }
-    if (st.stage === "surface" && to.y >= st.surface.y) floatAssist(bot, r, body, sim, opts, now, escape);
+    if ((st.stage === "surface" || st.stage === "transit") && to.y >= goal.y) floatAssist(bot, r, body, sim, opts, now, escape);
   }
 
   function followExcavation(bot, r, reason) {
