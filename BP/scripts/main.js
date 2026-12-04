@@ -3428,10 +3428,14 @@ function tickTunnel(bot, owner, r, ctx, goal) {
   }
   }
   for (const c of cells) if (lavaNear(dim, c)) { abandonTunnel(bot, owner, r, "LAVA"); return; }
+  const oreApproach = r.oreRelocate && (r.oreRelocate.candidate?.approach || r.oreRelocate.candidate?.source === "region_estimate");
+  // Expose the lower face from eye level first; each actual cell still needs its own observation.
+  if (oreApproach) cells.sort((a,b)=>b.y-a.y);
   for (const c of cells) {
     let b = null; try { b = dim.getBlock(c); } catch {}
     if (!b) { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; }                                                         // 未読: その場で待つ
     if (b.typeId === "minecraft:air") continue;
+    if (oreApproach && !observedRouteCell(bot,c)) { r.target={...pos}; return; }
     if (b.isLiquid || b.typeId === "minecraft:bedrock") { abandonTunnel(bot, owner, r, b.isLiquid ? "LIQUID" : "BEDROCK"); return; }
     if (!startWork(bot, r, { x: c.x, y: c.y, z: c.z, typeId: b.typeId }, { skipAccess: true })) { abandonTunnel(bot, owner, r, "GUARDED"); return; } // v0.4.76 a06 M3: 坑道セル自体が対象なので遮蔽解決はしない
     const digWorkBefore = r.work, digLeftBefore = r.work ? r.work.left : null, digBreakBefore = r.lastBreak; // WATER-INFLOW-FREEZE-01: 実進捗の判定材料 (掘削ループ前の状態)
@@ -5981,7 +5985,7 @@ function applyGaze(bot, owner, ctx, scan) {
       suppressed: !!((ctx?.danger?.safetyCount ?? 0) > 0) || r0.selfFalling === true || !!bot.isInWater || !!r0.work,
       overlayActive: false });
     if (out?.fired) r0.lastEatGlance = { at: Date.now(), kind: out.kind, item: src?.item || null }; } catch {}
-  try { const r0 = rt(bot); if (!r0.lookSweepState) { r0.lookSweepState = createLookSweepState(); r0.lookSweepState.lastFoundAt = r0.mTargetSince || Date.now(); } const st = r0.lookSweepState; if (r0.mission && Number.isFinite(r0.mTargetSince)) st.lastFoundAt = Math.max(st.lastFoundAt || 0, r0.mTargetSince); const suppressed = ((ctx?.danger?.safetyCount ?? 0) > 0) || r0.selfFalling === true; if (!st.active && !suppressed && sweepDue(st, Date.now())) { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(st, Date.now(), by); } if (st.active && !suppressed) { const adv = advanceLookSweep(st, st.baseYawDeg, Date.now()); if (adv.dirs.length) r0.lookSweepNow = adv.dirs; } } catch {} // FOV第2単位 feeder (cyc2492): 発動は進捗監視 mTargetSince と共有 (専用タイマーなし)、前進は核の100msガードで一巡1.2秒
+  try { const r0 = rt(bot); if (!r0.lookSweepState) { r0.lookSweepState = createLookSweepState(); r0.lookSweepState.lastFoundAt = r0.mTargetSince || Date.now(); } const st = r0.lookSweepState; if (r0.mission && Number.isFinite(r0.mTargetSince)) st.lastFoundAt = Math.max(st.lastFoundAt || 0, r0.mTargetSince); const suppressed = ((ctx?.danger?.safetyCount ?? 0) > 0) || r0.selfFalling === true; if (!st.active && !suppressed && sweepDue(st, Date.now())) { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(st, Date.now(), by); } if (st.active && !suppressed) { const adv = advanceLookSweep(st, st.baseYawDeg, Date.now()); if (adv.dirs.length) { const yaw=r0.oreRelocate?.observeYaw; r0.lookSweepNow = Number.isFinite(yaw) ? [{yawDeg:yaw,pitchDeg:0},...adv.dirs.filter(d=>Math.abs(((d.yawDeg-yaw+540)%360)-180)>15)] : adv.dirs; } } } catch {} // FOV第2単位 feeder (cyc2492): 発動は進捗監視 mTargetSince と共有 (専用タイマーなし)、前進は核の100msガードで一巡1.2秒
   let gz = null; try { gz = decideGaze(ctx); } catch {} try { if (typeof affectGaze === "function") gz = affectGaze(bot, gz); } catch {} // AFFECT-01: 安全確認・警告の直後だけ主人を見る (危険注視は上書きしない)
   const r = rt(bot);
   if (!gz) { applyMoveFacing(bot, r); return; } // ROT-SINGLE-WRITER-01: 視線の意見が無い間も移動中は進行方向を向く
@@ -7704,7 +7708,8 @@ function retryMineLeg(bot, r, leg, why) {
     mr.n++;
     const d0 = r.mineDir || { x: 1, z: 0 }; const turns = [{ x: -d0.z, z: d0.x }, { x: -d0.x, z: -d0.z }, { x: d0.z, z: -d0.x }];
     const nd = turns[(mr.n - 1) % turns.length]; r.mineDir = nd; r.spiral = null; r.resteerGuard = null;
-    const p = bot.location; let ds = os?.selected?.dest || null; if (os && why !== "ore_search") { closeOreCandidate(bot, os, p); let cs=oreCandidates(bot,r,os); if (typeof refreshOreDomain === "function") cs=refreshOreDomain(bot,r,os,cs); const c=cs.find(c=>c.state === "pending" && (c.source === "region_estimate" || dryStandOk(bot.dimension,Math.floor(c.dest.x),Math.floor(c.dest.y),Math.floor(c.dest.z)))); if (!c) { stopOreSearch(bot,null,r,leg,"no_observed_alternate",os); return false; } c.state="selected"; os.selected=c; ds=c.dest; noteOreCandidate(bot,os,c); r.oreRelocate={old:oreOriginKey(p),dest:ds,leg:os.leg,stage:os.stage,candidate:c,at:Date.now()}; }
+    const p = bot.location; let ds = os?.selected?.dest || null; if (os && why !== "ore_search") { closeOreCandidate(bot, os, p); let cs=oreCandidates(bot,r,os); if (typeof refreshOreDomain === "function") cs=refreshOreDomain(bot,r,os,cs); const near = c => Math.hypot(c.dest.x-bot.location.x,c.dest.z-bot.location.z)>1.5;
+      const c = cs.find(c=>c.state === "pending" && c.source !== "region_estimate" && near(c) && dryStandOk(bot.dimension,Math.floor(c.dest.x),Math.floor(c.dest.y),Math.floor(c.dest.z))) || cs.filter(c=>c.state === "unverified" && near(c)).sort((a,b)=>Math.hypot(a.dest.x-bot.location.x,a.dest.z-bot.location.z)-Math.hypot(b.dest.x-bot.location.x,b.dest.z-bot.location.z))[0] || cs.find(c=>c.state === "pending" && c.source === "region_estimate" && near(c)); if (!c) { stopOreSearch(bot,null,r,leg,"no_observed_alternate",os); return false; } c.approach=c.state === "unverified"; c.state="selected"; os.selected=c; ds=c.dest; noteOreCandidate(bot,os,c); r.oreRelocate={old:oreOriginKey(p),dest:ds,leg:os.leg,stage:os.stage,candidate:c,at:Date.now()}; }
     try { if (!os) { const near = { x:p.x + nd.x * 6, y:p.y, z:p.z + nd.z * 6 }; ds = why === "dive_no_dry_start" && typeof findDryDiveStart === "function" ? findDryDiveStart(bot.dimension, near) : findDryStand(bot.dimension, near, 6); } } catch {}
     r.mineRelocTo = ds || null; r.mineRelocAt = ds ? Date.now() : 0; if (ds) r.target = ds;
     noteFail(bot, "branchmine:retry", new Error(`${key} ${why} #${mr.n}`));
@@ -11970,10 +11975,11 @@ function relocateOreSearch(bot, owner, r, leg, why, stage = 0) {
   const old = r.spiral || st.origin || bot.location; st.failed.add(oreOriginKey(old)); if (r.shaftReuseNoted) st.failed.add(r.shaftReuseNoted); closeOreCandidate(bot, st, old);
   let candidates = oreCandidates(bot, r, st); if (typeof refreshOreDomain === "function") candidates = refreshOreDomain(bot, r, st, candidates);
   // Candidates retain leg history; exhausted local domains reconnect to regional excavation.
-  const candidate = candidates.find((c) => c.state === "pending" && Math.hypot(c.dest.x-bot.location.x,c.dest.z-bot.location.z)>1.5 && (c.source === "region_estimate" || dryStandOk(bot.dimension, Math.floor(c.dest.x), Math.floor(c.dest.y), Math.floor(c.dest.z))));
+  const near = c => Math.hypot(c.dest.x-bot.location.x,c.dest.z-bot.location.z)>1.5;
+  const candidate = candidates.find(c=>c.state === "pending" && c.source !== "region_estimate" && near(c) && dryStandOk(bot.dimension,Math.floor(c.dest.x),Math.floor(c.dest.y),Math.floor(c.dest.z))) || candidates.filter(c=>c.state === "unverified" && near(c)).sort((a,b)=>Math.hypot(a.dest.x-bot.location.x,a.dest.z-bot.location.z)-Math.hypot(b.dest.x-bot.location.x,b.dest.z-bot.location.z))[0] || candidates.find(c=>c.state === "pending" && c.source === "region_estimate" && near(c));
   const dest = candidate?.dest;
   if (!dest) return stopOreSearch(bot, owner, r, leg, candidates.some(c=>c.state === "failed") ? "overlapping_work" : "no_observed_alternate", st);
-  candidate.state = "selected"; st.selected = candidate; noteOreCandidate(bot, st, candidate);
+  candidate.approach = candidate.state === "unverified"; candidate.state = "selected"; st.selected = candidate; noteOreCandidate(bot, st, candidate);
   if (!r.mineLeg) r.mineLeg = mineLegForLeg(leg, bot);
   if (!retryMineLeg(bot, r, r.mineLeg, "ore_search")) return stopOreSearch(bot, owner, r, leg, "relocate_failed", st);
   r.cave = null; r.tunnel = null; r.work = null; r.workChain = null; r.workHoldLeg = null; r.excWalk = null; r.spiral = null; r.d2Anchor = null; r.tunnelPath = [];
@@ -11985,17 +11991,28 @@ function relocateOreSearch(bot, owner, r, leg, why, stage = 0) {
 }
 function tickOreRelocation(bot, owner, r, leg, ctx) {
   const move = r.oreRelocate; if (!move) return false; if (move.dim && move.dim !== bot.dimension.id) return stopOreSearch(bot,owner,r,leg,"dimension_changed",oreSearchState(r,leg));
+  const staged = move.candidate?.approach || move.candidate?.source === "region_estimate";
+  if (move.candidate?.approach && dist(bot.location,move.dest)<=1.5) {
+    const st=oreSearchState(r,leg), c=move.candidate, p=cellOfLiquidEscape(c.dest);
+    if (!dryStandOk(bot.dimension,p.x,p.y,p.z) || !observedRouteCell(bot,p)) {
+      st.failed.add(oreOriginKey(c.dest)); closeOreCandidate(bot,st,c.dest);
+      noteFail(bot,"branchmine:approach_verified",new Error(`candidate=${c.id} state=failed source=unverified`));
+      return relocateOreSearch(bot,owner,r,move.leg,"approach_unverified",move.stage);
+    }
+    c.source="observed_dry"; c.approach=false;
+    noteFail(bot,"branchmine:approach_verified",new Error(`candidate=${c.id} state=verified source=observed_dry`));
+  }
   if (dist(bot.location, move.dest) <= 1.5 && dryStandOk(bot.dimension, Math.floor(bot.location.x), Math.floor(bot.location.y), Math.floor(bot.location.z))) {
     noteFail(bot, "branchmine:relocate_commit", new Error(`old=${move.old} new=${oreOriginKey(move.dest)} stage=${move.stage} state=arrived`));
-    if (move.candidate) { move.candidate.state = "arrived"; noteOreCandidate(bot, oreSearchState(r, leg), move.candidate); } if (move.candidate?.source === "region_estimate") { r.tunnel=null; r.d2Anchor=null; r.excavationMove=null; } r.oreRelocate = null; r.mineRelocTo = null; r.mineRelocAt = 0; r.branchFace = null;
+    if (move.candidate) { move.candidate.state = "arrived"; noteOreCandidate(bot, oreSearchState(r, leg), move.candidate); } if (staged) { r.tunnel=null; r.d2Anchor=null; r.excavationMove=null; } r.oreRelocate = null; r.mineRelocTo = null; r.mineRelocAt = 0; r.branchFace = null;
     return false;
   }
-  if (Date.now() - move.at >= 20000 || moveFailedFor(r, move.dest)) {
+  if (Date.now() - move.at >= 20000 || (!staged && moveFailedFor(r, move.dest)) || (staged && !Number.isFinite(move.observeYaw) && r.excWalk && moveFailedFor(r,r.excWalk.dest))) {
     const st = oreSearchState(r, leg); st.failed.add(oreOriginKey(move.dest)); closeOreCandidate(bot, st, move.dest);
     noteFail(bot, "branchmine:relocate_commit", new Error(`old=${move.old} new=${oreOriginKey(move.dest)} stage=${move.stage} state=failed`));
     return relocateOreSearch(bot, owner, r, move.leg, "relocate_failed", move.stage);
   }
-  if (move.candidate?.source === "region_estimate" && ctx && typeof advanceOreRegion === "function") return advanceOreRegion(bot, owner, r, move, ctx); r.target = move.dest; return true;
+  if (staged && ctx && typeof advanceOreRegion === "function") return advanceOreRegion(bot, owner, r, move, ctx); r.target = move.dest; return true;
 }
 
 function simFloatSpace(dim, x, y, z) {
@@ -12057,7 +12074,7 @@ function liquidBankRoute(bot, r, pos, st, escape) {
   st.routeState = "selected"; escape.transit = {point:best,source:"observed"}; delete escape.routeReason; return { point:best };
 }
 function noteOreCandidate(bot, st, c) {
-  noteFail(bot,"branchmine:candidate_state",new Error(`leg=${st.leg.item} candidate=${c.id} state=${c.state} source=${c.source} pending=${st.candidates.filter(c=>c.state === "pending").length} failed=${st.candidates.filter(c=>c.state === "failed").length}`));
+  noteFail(bot,"branchmine:candidate_state",new Error(`leg=${st.leg.item} candidate=${c.id} state=${c.state} source=${c.source} approach=${!!c.approach} pending=${st.candidates.filter(c=>c.state === "pending").length} failed=${st.candidates.filter(c=>c.state === "failed").length}`));
 }
 function oreCandidates(bot, r, st) {
   if (st.candidates) { validateOreCandidates(bot,st); return st.candidates; }
@@ -12067,12 +12084,13 @@ function oreCandidates(bot, r, st) {
   st.candidates = []; const seen = new Set();
   for (const [source, points] of [["known_shaft",shafts.map(s=>({x:s.x0+.5,y:s.y0,z:s.z0+.5}))],["observed_dry",dry]]) for (const dest of points) {
     const id = `${Math.floor(dest.x)},${Math.floor(dest.z)}`;
-    if (source === "observed_dry" && !observedRouteCell(bot, cellOfLiquidEscape(dest))) { noteFail(bot,"branchmine:candidate_rejected",new Error(`why=unobserved candidate=${id}`)); if (typeof noteOreRejection === "function") noteOreRejection(bot,st,"unobserved"); continue; }
     if (seen.has(id)) { noteFail(bot,"branchmine:candidate_rejected",new Error(`why=alias candidate=${id}`)); if (typeof noteOreRejection === "function") noteOreRejection(bot,st,"alias"); continue; }
     seen.add(id);
+    const unverified = source === "observed_dry" && !observedRouteCell(bot,cellOfLiquidEscape(dest));
+    if (unverified && !(st.unobservedColumns ||= new Set()).has(id)) { st.unobservedColumns.add(id); noteFail(bot,"branchmine:candidate_rejected",new Error(`why=unobserved candidate=${id}`)); if (typeof noteOreRejection === "function") noteOreRejection(bot,st,"unobserved"); }
     const overlap = st.closedColumns?.has(id) || st.failed.has(oreOriginKey(dest)) || Math.hypot(dest.x-st.anchor.x,dest.z-st.anchor.z)<=1.5;
-    const c = { id, source, dest, aliases:new Set([oreOriginKey(dest)]), state:overlap ? "failed" : "pending" };
-    st.candidates.push(c); if (overlap && typeof noteOreRejection === "function") noteOreRejection(bot,st,"overlapping_work"); if (overlap) noteFail(bot,"branchmine:candidate_rejected",new Error(`why=overlap candidate=${id}`)); noteOreCandidate(bot,st,c);
+    const c = { id, source, dest, aliases:new Set([oreOriginKey(dest)]), state:overlap ? "failed" : unverified ? "unverified" : "pending" };
+    st.candidates.push(c); if (overlap && !unverified && typeof noteOreRejection === "function") noteOreRejection(bot,st,"overlapping_work"); if (overlap && !unverified) noteFail(bot,"branchmine:candidate_rejected",new Error(`why=overlap candidate=${id}`)); noteOreCandidate(bot,st,c);
   }
   validateOreCandidates(bot,st); return st.candidates;
 }
@@ -12284,13 +12302,12 @@ function noteOreRejection(bot, st, why) {
   noteFail(bot,`branchmine:reject_${why}`,new Error(`total=${counts[why]} domain=${st.anchor ? oreOriginKey(st.anchor) : "unset"}`));
 }
 function refreshOreDomain(bot, r, st, candidates) {
-  if (candidates.some(c=>c.state === "pending")) return candidates;
+  if (candidates.some(c=>c.state === "pending" && c.source !== "region_estimate")) return candidates;
   // Re-sample around the current measured position, keeping aliases and failed columns across domains.
   const old=candidates, previous=st.anchor;
   st.candidates=null; const fresh=oreCandidates(bot,r,st);
-  for (const c of fresh) if (old.some(o=>o.id===c.id && o.state!=="pending")) c.state="failed";
   st.candidates=[...old,...fresh.filter(c=>!old.some(o=>o.id===c.id))];
-  if (!st.candidates.some(c=>c.state === "pending")) {
+  if (!st.candidates.some(c=>c.state === "pending" || c.state === "unverified")) {
     // These are abstract terrain search regions, never claims about ore or empty space.
     const p=bot.location, d=r.mineDir || {x:1,z:0};
     for (const dir of [d,{x:-d.z,z:d.x},{x:-d.x,z:-d.z},{x:d.z,z:-d.x}]) {
@@ -12307,6 +12324,13 @@ function advanceOreRegion(bot, owner, r, move, ctx) {
   const next={x:p.x+(Math.abs(dx)>=Math.abs(dz)?Math.sign(dx):0),y:p.y,z:p.z+(Math.abs(dx)<Math.abs(dz)?Math.sign(dz):0)};
   // Existing tunnel work handles only the adjacent terrain, safety gates, real break and walk.
   // UNKNOWN pauses this attempt; the existing relocation deadline and retry cap remain authoritative.
-  if (!observedRouteCell(bot,next)) { if (!r.lookSweepNow?.length) r.lookSweepNow=[{yawDeg:Math.atan2(-dx,dz)*180/Math.PI,pitchDeg:0}]; r.target={...bot.location}; return true; }
+  if (!observedRouteCell(bot,next) && !observedRouteCell(bot,{...next,y:next.y+1})) {
+    const yaw=Math.atan2(-dx,dz)*180/Math.PI; move.observeYaw=yaw;
+    const dirs=r.lookSweepNow ||= [], i=dirs.findIndex(d=>Math.abs(((d.yawDeg-yaw+540)%360)-180)<=15);
+    const direction=i>=0 ? dirs.splice(i,1)[0] : {yawDeg:yaw,pitchDeg:0}; dirs.unshift(direction);
+    noteFail(bot,"branchmine:region_observe_wait",new Error(`candidate=${move.candidate?.id} source=${move.candidate?.source} approach=${!!move.candidate?.approach} next=${oreOriginKey(next)} age=${Date.now()-move.at}`));
+    r.target={...bot.location}; return true;
+  }
+  delete move.observeYaw;
   tickTunnel(bot,owner,r,ctx,next); return true;
 }
