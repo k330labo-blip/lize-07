@@ -3991,7 +3991,7 @@ function tickBranchMine(bot, owner, r, ctx) {
   const pos = bot.location, dim = bot.dimension; if (typeof holdBranchForClimbDetour === "function" && holdBranchForClimbDetour(bot, r)) return;
   if (r.branchFace) r.branchFace.sampling = false; const targetY = (r.mineNavigation?.depthLeg === leg ? r.mineNavigation.depth : null) ?? (typeof cobbleBranchDepth === "function" ? cobbleBranchDepth(r, leg) : null) ?? (Number.isFinite(leg.depth) ? leg.depth + ((r.mineDepthShift && r.mineDepthShift.key === `${leg.item || ""}`) ? r.mineDepthShift.dy : 0) : leg.depth); // MINE-RELOCATE-01 (v0.5.316): 場所替えで深さも少しずらす
   // LIQUID-STAND-ESCAPE-01: 液体の上/中から潜り始めない。乾いた立ち位置へ移ってから起点を作る
-  try { if (standOnLiquid(dim, pos) && typeof fillLiquidNear === "function" && fillLiquidNear(bot, r, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }, "stand")) { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = (typeof findDryDiveStart === "function" ? findDryDiveStart(dim, pos) : null) || findDryStand(dim, pos, 10); if (typeof noteDiveBlock === "function") noteDiveBlock(bot, r, "stand_liquid", pos, !!ds); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {} { const ng = (typeof mineLegNoGain === "function") ? mineLegNoGain(bot, r, leg) : false; if (ng === "relocate") { try { relocateMineLeg(bot, owner, r, leg); } catch {} return; } if (ng === true) { try { say(owner, bot, `${({ "group:cobble": "丸石", "group:logs": "原木", "group:planks": "板材" })[leg.item] || nameOfItem(leg.item) || "目当ての鉱石"}を探して45分、場所も変えながら掘り続けましたが、見つかりませんでした。作業を中止します`, true); } catch {} r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; try { if (r.longtask) abortLongTask(bot, null, r); else cancelMission(bot, owner, r, true); } catch {} return; } } if (r.oreRelocate && typeof tickOreRelocation === "function" && tickOreRelocation(bot, owner, r, leg)) return; if (r.mineRelocTo) { const rl = r.mineRelocTo; if (Math.hypot(pos.x - rl.x, pos.z - rl.z) > 1.5 && Math.abs(pos.y - rl.y) < 6 && Date.now() - (r.mineRelocAt || (r.mineRelocAt = Date.now())) < 20000) { r.target = rl; return; } r.mineRelocTo = null; r.mineRelocAt = 0; } // KEEP-AT-IT-01 (v0.5.308): 掘り直しの場所へ移ってから再開 (20秒で着かなければその場で再開)
+  try { if (standOnLiquid(dim, pos) && typeof fillLiquidNear === "function" && fillLiquidNear(bot, r, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }, "stand")) { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } if (standOnLiquid(dim, pos)) { r.spiral = null; const ds = (typeof findDryDiveStart === "function" ? findDryDiveStart(dim, pos) : null) || findDryStand(dim, pos, 10); if (typeof noteDiveBlock === "function") noteDiveBlock(bot, r, "stand_liquid", pos, !!ds); if (ds) { r.target = ds; return; } r.mineLeg = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } } catch {} { const ng = (typeof mineLegNoGain === "function") ? mineLegNoGain(bot, r, leg) : false; if (ng === "relocate") { try { relocateMineLeg(bot, owner, r, leg); } catch {} return; } if (ng === true) { try { say(owner, bot, `${({ "group:cobble": "丸石", "group:logs": "原木", "group:planks": "板材" })[leg.item] || nameOfItem(leg.item) || "目当ての鉱石"}を探して45分、場所も変えながら掘り続けましたが、見つかりませんでした。作業を中止します`, true); } catch {} r.mineLeg = null; r.spiral = null; r.target = { x: pos.x, y: pos.y, z: pos.z }; try { if (r.longtask) abortLongTask(bot, null, r); else cancelMission(bot, owner, r, true); } catch {} return; } } if (r.oreRelocate && typeof tickOreRelocation === "function" && tickOreRelocation(bot, owner, r, leg, ctx)) return; if (r.mineRelocTo) { const rl = r.mineRelocTo; if (Math.hypot(pos.x - rl.x, pos.z - rl.z) > 1.5 && Math.abs(pos.y - rl.y) < 6 && Date.now() - (r.mineRelocAt || (r.mineRelocAt = Date.now())) < 20000) { r.target = rl; return; } r.mineRelocTo = null; r.mineRelocAt = 0; } // KEEP-AT-IT-01 (v0.5.308): 掘り直しの場所へ移ってから再開 (20秒で着かなければその場で再開)
   r.excavationMove = "branch_advance";
   const digAt = (x, y, z) => {
     let b = null; try { b = dim.getBlock({ x, y, z }); } catch {}
@@ -4298,7 +4298,7 @@ function tickLongTask(bot, owner, r, ctx) {
   if (lt.waitForStock && Date.now() - (lt.waitForStock.at || 0) > STOCK_WAIT_MAX_MS) { try { noteFail(bot, "longtask:stock_wait_timeout", new Error(String(lt.waitForStock.item))); } catch {} say(owner, bot, `${nameOfItem(lt.waitForStock.item)}が届かなかったので、長期タスクを中断します`, true); lt.waitForStock = null; return abortLongTask(bot, owner, r); } if (lt.userHold || lt.waitForStock) { if (lt.waitForStock && countOfGroup(countInv(bot), lt.waitForStock.item) >= lt.waitForStock.amount) { lt.waitForStock = null; lt.toolPrepFails = 0; r.toolPrepFailTotal = 0; saveLongTask(bot, r); say(owner, bot, "不足していた物を確認できたので、残りの作業を続けます。", true); } if (lt.userHold || lt.waitForStock) { r.target = { ...bot.location }; return !safetyDanger(ctx); } } if (lt.supplyRun && tickSupplyRecovery(bot, owner, r, lt, ctx)) return true; // R-C4-1 (cyc2375): leg が切り替わるたびに指定道具の装備を再適用する読み手 (工程中の持ち替えで外れた場合の復帰)
   try { if (lt.tool && r.toolAppliedLegIdx !== lt.legIdx) { r.toolAppliedLegIdx = lt.legIdx; applyRequestedTool(bot, owner, r, lt.tool); if (r.toolUseNote) r.toolUseNote = null; } } catch {}
   let fbIds = Array.isArray(lt.forbiddenTargets) ? [...lt.forbiddenTargets] : []; try { if (!Array.isArray(lt.baseForbiddenTargets)) lt.baseForbiddenTargets = deriveBaseForbiddenIds(lt.forbiddenTargets, r.sessionForbids, "gather"); fbIds = recomputeForbiddenIds(lt.baseForbiddenTargets, r.sessionForbids, "gather"); lt.forbiddenTargets = fbIds; } catch {} // v0.5.79: 和集合の単調増加を置換へ (解除が実行中タスクへ反映される) // cycle0117 G6-b: lt スナップショットと現行セッション禁止の和集合 (開始後の禁止も拾う)。断片ハーネス等で純粋核が無い環境ではスナップショットへ fail-safe
-  if (lt.phase === "deliver") {
+  if (lt.phase === "deliver") { if (typeof clearDeliverWork === "function") clearDeliverWork(bot, r);
     if (lt.sustainToolRemake) { r.longtask = null; r.ltLegActive = false; r.mineLeg = null; r.spiral = null; saveLongTask(bot, r); if (r.sustainTool) r.sustainTool.stage = "done"; return true; } // 単位2-e (SUSTAIN-TOOL-REMAKE-01): 再作成したツルハシは納品しない。所持確認と鉱場復帰は tickSustainTool が担う
     if (r.work || r.workChain || r.workHoldLeg) { r.work = null; r.workChain = null; r.workHoldLeg = null; } // LT-DELIVER-NOEXIT (cycle1322, a01): deliver 相の終了保証。従来は上限が無く、入庫常時失敗/未到達で
     // 毎tick占有し続け cb_longtask 永続化で再起動でも解消しなかった。計数は lt 自体に保持し再起動を跨ぐ。
@@ -4332,7 +4332,7 @@ const meeting = typeof cooperativeStand === "function" ? cooperativeStand(bot, o
       else { noteFail(bot, "longtask:deliver_failed", new Error(lt.target)); completeLongTask(bot, owner, r, false, "相手の持ち物がいっぱいのようです"); }
       return true;
     }
-    r.target = meeting || behindOf(owner, 2); r.moveAct = "follow"; if (owner.dimension.id === bot.dimension.id && typeof assistDeliverReturn === "function") assistDeliverReturn(bot, r, r.target); return true;
+    r.target = typeof deliverApproachGoal === "function" ? deliverApproachGoal(bot, owner, r, meeting || behindOf(owner, 2)) : meeting || behindOf(owner, 2); r.moveAct = "follow"; if (owner.dimension.id === bot.dimension.id && typeof assistDeliverReturn === "function") assistDeliverReturn(bot, r, r.target); return true;
   }
   // cycle0942 キュー0副次: toolNeed の消費点 (道具準備 leg への移行)。tickWork/branchmine が記録した
   // 道具不足を、station 修理差し込みと同型で「必要等級のツルハシを作る工程」へ変換する。
@@ -4469,7 +4469,7 @@ const meeting = typeof cooperativeStand === "function" ? cooperativeStand(bot, o
     }
     lt.legIdx++;
   }
-  if (lt.legIdx >= lt.legs.length && lt.keepResult) { completeLongTask(bot, owner, r, true, "", `${lt.name}を${lt.amount}個、用意できました`); return true; } if (lt.legIdx >= lt.legs.length) { lt.phase = "deliver"; lt.deliverSince = Date.now(); lt.deliverFails = 0; saveLongTask(bot, r); say(owner, bot, `${lt.name}が揃いました。お届けします`, true); return true; } /* WH-AUTO-01 (v0.5.313): 自分で使う物 (整理用のチェスト) は渡さず手元に残す */
+  if (lt.legIdx >= lt.legs.length && lt.keepResult) { completeLongTask(bot, owner, r, true, "", `${lt.name}を${lt.amount}個、用意できました`); return true; } if (lt.legIdx >= lt.legs.length) { lt.phase = "deliver"; if (typeof clearDeliverWork === "function") clearDeliverWork(bot, r); lt.deliverSince = Date.now(); lt.deliverFails = 0; saveLongTask(bot, r); say(owner, bot, `${lt.name}が揃いました。お届けします`, true); return true; } /* WH-AUTO-01 (v0.5.313): 自分で使う物 (整理用のチェスト) は渡さず手元に残す */
   return false;
 }
 // TOOLCHAIN-LT-RESIDUE-01 (cyc2444): tickLongTask の直接中断8経路と allowOnly の同型中断1件の共通畳み。
@@ -7704,7 +7704,7 @@ function retryMineLeg(bot, r, leg, why) {
     mr.n++;
     const d0 = r.mineDir || { x: 1, z: 0 }; const turns = [{ x: -d0.z, z: d0.x }, { x: -d0.x, z: -d0.z }, { x: d0.z, z: -d0.x }];
     const nd = turns[(mr.n - 1) % turns.length]; r.mineDir = nd; r.spiral = null; r.resteerGuard = null;
-    const p = bot.location; let ds = os?.selected?.dest || null; if (os && why !== "ore_search") { closeOreCandidate(bot, os, p); const cs=oreCandidates(bot,r,os); const c=cs.find(c=>c.state === "pending" && dryStandOk(bot.dimension,Math.floor(c.dest.x),Math.floor(c.dest.y),Math.floor(c.dest.z))); if (!c) { stopOreSearch(bot,null,r,leg,"no_observed_alternate",os); return false; } c.state="selected"; os.selected=c; ds=c.dest; noteOreCandidate(bot,os,c); r.oreRelocate={old:oreOriginKey(p),dest:ds,leg:os.leg,stage:os.stage,candidate:c,at:Date.now()}; }
+    const p = bot.location; let ds = os?.selected?.dest || null; if (os && why !== "ore_search") { closeOreCandidate(bot, os, p); let cs=oreCandidates(bot,r,os); if (typeof refreshOreDomain === "function") cs=refreshOreDomain(bot,r,os,cs); const c=cs.find(c=>c.state === "pending" && (c.source === "region_estimate" || dryStandOk(bot.dimension,Math.floor(c.dest.x),Math.floor(c.dest.y),Math.floor(c.dest.z)))); if (!c) { stopOreSearch(bot,null,r,leg,"no_observed_alternate",os); return false; } c.state="selected"; os.selected=c; ds=c.dest; noteOreCandidate(bot,os,c); r.oreRelocate={old:oreOriginKey(p),dest:ds,leg:os.leg,stage:os.stage,candidate:c,at:Date.now()}; }
     try { if (!os) { const near = { x:p.x + nd.x * 6, y:p.y, z:p.z + nd.z * 6 }; ds = why === "dive_no_dry_start" && typeof findDryDiveStart === "function" ? findDryDiveStart(bot.dimension, near) : findDryStand(bot.dimension, near, 6); } } catch {}
     r.mineRelocTo = ds || null; r.mineRelocAt = ds ? Date.now() : 0; if (ds) r.target = ds;
     noteFail(bot, "branchmine:retry", new Error(`${key} ${why} #${mr.n}`));
@@ -11240,7 +11240,7 @@ function sampleMiningFace(bot, owner, r, leg, depth) {
   face.have = have;
   if (Number.isFinite((history?.leg || leg).need) && have >= (history?.leg || leg).need) return false; if (!lowYield) return false; if (face.relocations >= 4 && typeof relocateOreSearch === "function") return relocateOreSearch(bot, owner, r, leg, "face_limit");
   face.relocations++; if (history) history.relocations = face.relocations;
-  face.sampling = false;
+  face.sampling = false; if (typeof relocateOreSearch === "function") return relocateOreSearch(bot, owner, r, leg, "empty_face");
   const direction = r.mineDir;
   r.mineDir = face.relocations % 2 ? { x: direction.z, z: -direction.x } : { x: -direction.z, z: direction.x };
   r.resteerGuard = null;
@@ -11414,7 +11414,7 @@ function tickOreLegBudget(bot, owner, r, task, terminalOnly = false) {
     r.digUp = null;
     r.tunnelExiting = false;
     r.target = null; if (typeof clearOreSearchMovement === "function") clearOreSearchMovement(r);
-    say(owner, bot, "採掘場所を変えても必要な鉱石が増えなかったため、中断します", true);
+    if (typeof beginRecoveryHandoff === "function") beginRecoveryHandoff(bot,owner,r,{reason:"ore_search_exhausted",deadline:Date.now()},"採掘場所を変えても必要な鉱石が増えず中断しました"); else say(owner, bot, "採掘場所を変えても必要な鉱石が増えなかったため、中断します", true);
     return true;
   }
   const switchAt = budget.stage === 0 ? 9000 : 15000;
@@ -11881,7 +11881,7 @@ function returnDetourCapped(bot, r) {
 //   帰り道の間は tickLongTask が呼ばれず、地上へ 48 ブロック掘り上がる途中で上限 (19,600 tick) を迎えた。準備の時計 (180 秒) は再投入で戻ってはいなかった。
 //   作業が済んで次の工程が採掘に戻ったら、帰り道を止めてその場から続ける。記録 longtask:leg_during_exit / tunnel:exit_cancel。
 function ltRunDuringExit(bot, owner, r, ctx) {
-  const lt = r.longtask; const leg = lt?.legs?.[lt.legIdx];
+  const lt = r.longtask; const leg = lt?.legs?.[lt.legIdx]; if (lt?.phase === "deliver") { const goal=r.target; const used=tickLongTask(bot,owner,r,ctx); if (r.longtask === lt) r.target=goal; return used; }
   if (!leg || !(leg.type === "craft" || leg.type === "smelt")) return false;
   const station = leg.type === "smelt" ? "minecraft:furnace" : leg.station === "table" ? "minecraft:crafting_table" : null;
   if (station && !hasItem(bot, station)) return false;
@@ -11949,7 +11949,7 @@ function oreShaftExcluded(r, shaft) {
   if (!leg) return false; const st = oreSearchState(r, leg); return st.failed.has(oreOriginKey(shaft)) || (st.candidates || []).some(c=>c.state === "failed" && (c.aliases.has(oreOriginKey(shaft)) || Math.hypot(c.dest.x-(shaft.x0+.5),c.dest.z-(shaft.z0+.5))<=1.5));
 }
 function clearOreSearchMovement(r) {
-  r.work = null; r.excWalk = null; r.spiral = null; r.mineLeg = null; r.cave = null; r.tunnel = null;
+  r.work = null; r.excWalk = null; r.spiral = null; r.mineLeg = null; r.cave = null; r.tunnel = null; r.excavationMove=null; r.returnLatch=null; r.lookSweepNow=null;
   r.d2Anchor = null; r.mTargetLoc = null; r.mTargetType = null; r.mTargetKey = ""; r.mLock = null;
   r.mineRelocTo = null; r.oreRelocate = null; r.tunnelPath = []; r.tunnelExitHold = null;
   r.workChain = null; r.workHoldLeg = null; r.branchFace = null; r.mTargetEntity = null; r.mTargetKind = null;
@@ -11959,18 +11959,18 @@ function stopOreSearch(bot, owner, r, leg, why, st) {
   if (!owner && typeof getPlayer === "function" && typeof dp === "function") owner = getPlayer(dp(bot,"cb_owner","")); leg = st.leg || leg; const have = countOfGroup(countInv(bot), leg.item);
   if (Number.isFinite(leg.need) && have >= leg.need) return false; if (st.exhausted) return true; const parent = !!r.longtask;
   st.exhausted = true; noteFail(bot,"branchmine:candidate_state",new Error(`leg=${leg.item} candidate=none state=exhausted source=domain pending=${st.candidates?.filter(c=>c.state === "pending").length || 0} failed=${st.failed.size}`)); noteFail(bot, "branchmine:search_exhausted", new Error(`why=${why} have=${have}/${leg.need} domain=${st.anchor ? oreOriginKey(st.anchor) : "unset"} pending=${st.candidates?.filter(c=>c.state === "pending").length || 0}`));
-  say(owner, bot, "採掘場所を変えても必要数を揃えられないため、中断します", true); if (r.longtask) abortLongTask(bot, owner, r);
+  if (typeof beginRecoveryHandoff !== "function") say(owner, bot, "採掘場所を変えても必要数を揃えられないため、中断します", true); if (r.longtask) abortLongTask(bot, owner, r);
   if (r.mission) cancelMission(bot, owner, r, true);
   clearOreSearchMovement(r); r.target = null; r.digUp = null; r.tunnelExiting = false;
-  noteFail(bot, "branchmine:exhausted_terminal", new Error(`item=${leg.item} need=${leg.need} have=${have} why=${why} parent=${parent}`));
+  noteFail(bot, "branchmine:exhausted_terminal", new Error(`item=${leg.item} need=${leg.need} have=${have} why=${why} parent=${parent}`)); if (typeof beginRecoveryHandoff === "function") beginRecoveryHandoff(bot, owner, r, {reason:"ore_search_exhausted", deadline:Date.now()}, "採掘場所を変えても必要数を揃えられず中断しました");
   return true;
 }
 function relocateOreSearch(bot, owner, r, leg, why, stage = 0) {
   const st = oreSearchState(r, leg); leg = st.leg || leg; st.stage = Math.max(st.stage, stage); if (st.dimension && st.dimension !== bot.dimension.id) return stopOreSearch(bot,owner,r,leg,"dimension_changed",st); if (Number.isFinite(leg.need) && countOfGroup(countInv(bot), leg.item) >= leg.need) return false;
   const old = r.spiral || st.origin || bot.location; st.failed.add(oreOriginKey(old)); if (r.shaftReuseNoted) st.failed.add(r.shaftReuseNoted); closeOreCandidate(bot, st, old);
-  const candidates = oreCandidates(bot, r, st);
-  // The fixed observation domain belongs to the gather leg, including after descent.
-  const candidate = candidates.find((c) => c.state === "pending" && Math.hypot(c.dest.x-bot.location.x,c.dest.z-bot.location.z)>1.5 && dryStandOk(bot.dimension, Math.floor(c.dest.x), Math.floor(c.dest.y), Math.floor(c.dest.z)));
+  let candidates = oreCandidates(bot, r, st); if (typeof refreshOreDomain === "function") candidates = refreshOreDomain(bot, r, st, candidates);
+  // Candidates retain leg history; exhausted local domains reconnect to regional excavation.
+  const candidate = candidates.find((c) => c.state === "pending" && Math.hypot(c.dest.x-bot.location.x,c.dest.z-bot.location.z)>1.5 && (c.source === "region_estimate" || dryStandOk(bot.dimension, Math.floor(c.dest.x), Math.floor(c.dest.y), Math.floor(c.dest.z))));
   const dest = candidate?.dest;
   if (!dest) return stopOreSearch(bot, owner, r, leg, candidates.some(c=>c.state === "failed") ? "overlapping_work" : "no_observed_alternate", st);
   candidate.state = "selected"; st.selected = candidate; noteOreCandidate(bot, st, candidate);
@@ -11983,11 +11983,11 @@ function relocateOreSearch(bot, owner, r, leg, why, stage = 0) {
   noteFail(bot, "branchmine:relocate_commit", new Error(`old=${oreOriginKey(old)} new=${oreOriginKey(dest)} candidate=${candidate.id} stage=${st.stage} state=selected`));
   return true;
 }
-function tickOreRelocation(bot, owner, r, leg) {
+function tickOreRelocation(bot, owner, r, leg, ctx) {
   const move = r.oreRelocate; if (!move) return false; if (move.dim && move.dim !== bot.dimension.id) return stopOreSearch(bot,owner,r,leg,"dimension_changed",oreSearchState(r,leg));
   if (dist(bot.location, move.dest) <= 1.5 && dryStandOk(bot.dimension, Math.floor(bot.location.x), Math.floor(bot.location.y), Math.floor(bot.location.z))) {
     noteFail(bot, "branchmine:relocate_commit", new Error(`old=${move.old} new=${oreOriginKey(move.dest)} stage=${move.stage} state=arrived`));
-    if (move.candidate) { move.candidate.state = "arrived"; noteOreCandidate(bot, oreSearchState(r, leg), move.candidate); } r.oreRelocate = null; r.mineRelocTo = null; r.mineRelocAt = 0; r.branchFace = null;
+    if (move.candidate) { move.candidate.state = "arrived"; noteOreCandidate(bot, oreSearchState(r, leg), move.candidate); } if (move.candidate?.source === "region_estimate") { r.tunnel=null; r.d2Anchor=null; r.excavationMove=null; } r.oreRelocate = null; r.mineRelocTo = null; r.mineRelocAt = 0; r.branchFace = null;
     return false;
   }
   if (Date.now() - move.at >= 20000 || moveFailedFor(r, move.dest)) {
@@ -11995,7 +11995,7 @@ function tickOreRelocation(bot, owner, r, leg) {
     noteFail(bot, "branchmine:relocate_commit", new Error(`old=${move.old} new=${oreOriginKey(move.dest)} stage=${move.stage} state=failed`));
     return relocateOreSearch(bot, owner, r, move.leg, "relocate_failed", move.stage);
   }
-  r.target = move.dest; return true;
+  if (move.candidate?.source === "region_estimate" && ctx && typeof advanceOreRegion === "function") return advanceOreRegion(bot, owner, r, move, ctx); r.target = move.dest; return true;
 }
 
 function simFloatSpace(dim, x, y, z) {
@@ -12067,12 +12067,12 @@ function oreCandidates(bot, r, st) {
   st.candidates = []; const seen = new Set();
   for (const [source, points] of [["known_shaft",shafts.map(s=>({x:s.x0+.5,y:s.y0,z:s.z0+.5}))],["observed_dry",dry]]) for (const dest of points) {
     const id = `${Math.floor(dest.x)},${Math.floor(dest.z)}`;
-    if (source === "observed_dry" && !observedRouteCell(bot, cellOfLiquidEscape(dest))) { noteFail(bot,"branchmine:candidate_rejected",new Error(`why=unobserved candidate=${id}`)); continue; }
-    if (seen.has(id)) { noteFail(bot,"branchmine:candidate_rejected",new Error(`why=alias candidate=${id}`)); continue; }
+    if (source === "observed_dry" && !observedRouteCell(bot, cellOfLiquidEscape(dest))) { noteFail(bot,"branchmine:candidate_rejected",new Error(`why=unobserved candidate=${id}`)); if (typeof noteOreRejection === "function") noteOreRejection(bot,st,"unobserved"); continue; }
+    if (seen.has(id)) { noteFail(bot,"branchmine:candidate_rejected",new Error(`why=alias candidate=${id}`)); if (typeof noteOreRejection === "function") noteOreRejection(bot,st,"alias"); continue; }
     seen.add(id);
     const overlap = st.closedColumns?.has(id) || st.failed.has(oreOriginKey(dest)) || Math.hypot(dest.x-st.anchor.x,dest.z-st.anchor.z)<=1.5;
     const c = { id, source, dest, aliases:new Set([oreOriginKey(dest)]), state:overlap ? "failed" : "pending" };
-    st.candidates.push(c); if (overlap) noteFail(bot,"branchmine:candidate_rejected",new Error(`why=overlap candidate=${id}`)); noteOreCandidate(bot,st,c);
+    st.candidates.push(c); if (overlap && typeof noteOreRejection === "function") noteOreRejection(bot,st,"overlapping_work"); if (overlap) noteFail(bot,"branchmine:candidate_rejected",new Error(`why=overlap candidate=${id}`)); noteOreCandidate(bot,st,c);
   }
   validateOreCandidates(bot,st); return st.candidates;
 }
@@ -12080,7 +12080,7 @@ function closeOreCandidate(bot, st, p) {
   (st.closedColumns ||= new Set()).add(`${Math.floor(p.x0 ?? p.x)},${Math.floor(p.z0 ?? p.z)}`);
   const selected = st.selected;
   if (selected) { selected.aliases.add(oreOriginKey(p)); selected.state = "failed"; for (const a of selected.aliases) st.failed.add(a); noteOreCandidate(bot,st,selected); st.selected = null; }
-  for (const c of st.candidates || []) if (Math.hypot(c.dest.x-(p.x0 ?? p.x),c.dest.z-(p.z0 ?? p.z))<=1.5 && c.state !== "failed") { c.state = "failed"; st.failed.add(oreOriginKey(c.dest)); noteFail(bot,"branchmine:candidate_rejected",new Error(`why=overlap candidate=${c.id}`)); }
+  for (const c of st.candidates || []) if (Math.hypot(c.dest.x-(p.x0 ?? p.x),c.dest.z-(p.z0 ?? p.z))<=1.5 && c.state !== "failed") { c.state = "failed"; st.failed.add(oreOriginKey(c.dest)); if (typeof noteOreRejection === "function") noteOreRejection(bot,st,"overlapping_work"); noteFail(bot,"branchmine:candidate_rejected",new Error(`why=overlap candidate=${c.id}`)); }
 }
 function localSurfaceOpen(bot, r) {
   const p = cellOfLiquidEscape(bot.location), dim = bot.dimension;
@@ -12130,8 +12130,8 @@ function validateOreCandidates(bot,st) {
   for (const c of st.candidates) {
     if (c.state !== "pending") continue;
     const p=c.dest, overlap=st.closedColumns?.has(c.id) || st.workedCells?.has(oreOriginKey(p));
-    if (!overlap && dryStandOk(bot.dimension,Math.floor(p.x),Math.floor(p.y),Math.floor(p.z))) continue;
-    c.state="failed"; st.failed.add(oreOriginKey(p));
+    if (!overlap && (c.source === "region_estimate" || dryStandOk(bot.dimension,Math.floor(p.x),Math.floor(p.y),Math.floor(p.z)))) continue;
+    c.state="failed"; st.failed.add(oreOriginKey(p)); if (typeof noteOreRejection === "function") noteOreRejection(bot,st,overlap ? "overlapping_work" : "unsafe");
     noteFail(bot,"branchmine:candidate_rejected",new Error(`why=${overlap ? "overlap" : "unsafe"} candidate=${c.id}`)); noteOreCandidate(bot,st,c);
   }
 }
@@ -12262,4 +12262,51 @@ function noteLiquidIngressMove(bot,r,goal) {
   if(!goal)return; const leg=r.longtask?.legs?.[r.longtask.legIdx]||r.mission, old=r.searchApproach;
   if(old?.leg===leg && old.dim===bot.dimension.id && liquidEscapeKey(old.goal)===liquidEscapeKey(goal))return;
   r.searchApproach={leg,dim:bot.dimension.id,from:{...bot.location},goal:{...goal}};
+}
+
+// v0.5.355: phase ownership cleanup and delivery goal/acceptance agreement.
+function clearDeliverWork(bot, r) {
+  if (!r.mTargetLoc && !r.work && !r.workChain && !r.workHoldLeg) return;
+  noteFail(bot,"longtask:deliver_work_release",new Error(`state=${r.mTargetState?.state || "unmeasured"} work=${!!r.work} handoff=deliver`));
+  r.work=null; r.workChain=null; r.workHoldLeg=null; r.mTargetLoc=null; r.mTargetType=null; r.mTargetKey=""; r.mTargetKind=null; r.mTargetEntity=null; r.mLock=null;
+  r.woodApproach=null; r.woodApproachProgress=null; r.woodReachMove=false; r.reachAct=null; r.reachWatch=null;
+}
+function deliverApproachGoal(bot, owner, r, goal) {
+  // A valid side spot may be reached while its arrival envelope is still outside handover range.
+  if (owner.dimension.id === bot.dimension.id && dist(bot.location,owner.location)>DELIVER_RANGE && Math.hypot(bot.location.x-goal.x,bot.location.z-goal.z)<=1 && Math.abs(bot.location.y-goal.y)<=1.1) {
+    noteFail(bot,"longtask:deliver_approach",new Error("why=near_goal_outside_transfer handoff=owner"));
+    return {...owner.location};
+  }
+  return goal;
+}
+function noteOreRejection(bot, st, why) {
+  const counts=st.rejections ||= {}; counts[why]=(counts[why] || 0)+1;
+  noteFail(bot,`branchmine:reject_${why}`,new Error(`total=${counts[why]} domain=${st.anchor ? oreOriginKey(st.anchor) : "unset"}`));
+}
+function refreshOreDomain(bot, r, st, candidates) {
+  if (candidates.some(c=>c.state === "pending")) return candidates;
+  // Re-sample around the current measured position, keeping aliases and failed columns across domains.
+  const old=candidates, previous=st.anchor;
+  st.candidates=null; const fresh=oreCandidates(bot,r,st);
+  for (const c of fresh) if (old.some(o=>o.id===c.id && o.state!=="pending")) c.state="failed";
+  st.candidates=[...old,...fresh.filter(c=>!old.some(o=>o.id===c.id))];
+  if (!st.candidates.some(c=>c.state === "pending")) {
+    // These are abstract terrain search regions, never claims about ore or empty space.
+    const p=bot.location, d=r.mineDir || {x:1,z:0};
+    for (const dir of [d,{x:-d.z,z:d.x},{x:-d.x,z:-d.z},{x:d.z,z:-d.x}]) {
+      const dest={x:Math.floor(p.x)+.5+dir.x*SHAFT_REUSE_RADIUS,y:Math.floor(p.y),z:Math.floor(p.z)+.5+dir.z*SHAFT_REUSE_RADIUS}, id=`${Math.floor(dest.x)},${Math.floor(dest.z)}`;
+      if (st.closedColumns?.has(id) || st.candidates.some(c=>c.id===id)) continue;
+      const c={id,source:"region_estimate",dest,aliases:new Set([oreOriginKey(dest)]),state:"pending"}; st.candidates.push(c); noteOreCandidate(bot,st,c);
+    }
+  }
+  noteFail(bot,"branchmine:domain_resume",new Error(`from=${previous ? oreOriginKey(previous) : "unset"} to=${oreOriginKey(st.anchor)} pending=${st.candidates.filter(c=>c.state === "pending").length} handoff=relocate`));
+  return st.candidates;
+}
+function advanceOreRegion(bot, owner, r, move, ctx) {
+  const p=cellOfLiquidEscape(bot.location), dx=move.dest.x-(p.x+.5), dz=move.dest.z-(p.z+.5);
+  const next={x:p.x+(Math.abs(dx)>=Math.abs(dz)?Math.sign(dx):0),y:p.y,z:p.z+(Math.abs(dx)<Math.abs(dz)?Math.sign(dz):0)};
+  // Existing tunnel work handles only the adjacent terrain, safety gates, real break and walk.
+  // UNKNOWN pauses this attempt; the existing relocation deadline and retry cap remain authoritative.
+  if (!observedRouteCell(bot,next)) { if (!r.lookSweepNow?.length) r.lookSweepNow=[{yawDeg:Math.atan2(-dx,dz)*180/Math.PI,pitchDeg:0}]; r.target={...bot.location}; return true; }
+  tickTunnel(bot,owner,r,ctx,next); return true;
 }
