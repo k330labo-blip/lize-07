@@ -1,4 +1,4 @@
-import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
+import { createPerceptionShadow } from "./perception_shadow.js"; import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
 // 脳: brain/all.js の意思決定表を10tickごとに評価し、移動と発話を別レイヤーで実行する
 // v0.4.x: 指示ミッション・長期自律タスク（分解＋技術ツリー＋ブランチマイニング）・飛行・建築・工場設計・装備・会話調停を統合
 // 永続化: エンティティDP（持ち主/モード/拠点/好感度/累計/注文/ミッション）とワールドDP（死亡地点/回収時の所持品）
@@ -873,11 +873,11 @@ try { if (!observationNearby(bot, r.storageObservation?.anchor, 4) || Date.now()
     // 件数統計にも入れない (間接漏洩の防止)。provider は本走査で読んだセルをキャッシュし、露出・視線
     // 判定の追加読みも同じキャッシュ経由にすることで getBlock の総読み回数を増やさない。
     const percCache = new Map();
-    const percTypeAt = (x, y, z) => { const k = `${x},${y},${z}`; if (percCache.has(k)) return percCache.get(k); let t = null; try { const bb = dim.getBlock({ x, y, z }); t = bb ? bb.typeId : null; } catch { t = null; } percCache.set(k, t); return t; };
+    const percTypeAt = (x, y, z) => { const k = `${x},${y},${z}`; if (percCache.has(k)) return percCache.get(k); let t = null; try { const bb = typeof shadowLegacyRead === "function"?shadowLegacyRead(bot,"perception-light","block",()=>dim.getBlock({ x, y, z })):dim.getBlock({ x, y, z }); t = bb ? bb.typeId : null; } catch { t = null; } percCache.set(k, t); return t; };
     const percEye = { x: bot.location.x, y: bot.location.y + 1.6, z: bot.location.z };
     const bx = Math.floor(bot.location.x), by = Math.floor(bot.location.y), bz = Math.floor(bot.location.z);
     for (let dx = -3; dx <= 3; dx++) for (let dy = -2; dy <= 2; dy++) for (let dz = -3; dz <= 3; dz++) {
-      let b = null; try { b = dim.getBlock({ x: bx + dx, y: by + dy, z: bz + dz }); } catch {}
+      let b = null; try { b = typeof shadowLegacyRead === "function"?shadowLegacyRead(bot,"perception-light","block",()=>dim.getBlock({ x: bx + dx, y: by + dy, z: bz + dz })):dim.getBlock({ x: bx + dx, y: by + dy, z: bz + dz }); } catch {}
       if (!b) { pc.failedCells++; percCache.set(`${bx + dx},${by + dy},${bz + dz}`, null); continue; } const tid = b.typeId; const dd = Math.hypot(dx, dy, dz); percCache.set(`${bx + dx},${by + dy},${bz + dz}`, tid);
       // 0-P: このセルのゲート評価は遅延・1回だけ (複数分岐が同じセルを見ても DDA を繰り返さない)。例外時は見えなかった側 (false) へ倒す
       let seenCache = null; const seen = () => { if (seenCache === null) { try { seenCache = canObserve(percTypeAt, percEye, { x: b.location.x, y: b.location.y, z: b.location.z }, { maxDist: 8, yawDeg: (() => { try { const ry = bot.getRotation?.()?.y; return Number.isFinite(ry) ? ry : undefined; } catch { return undefined; } })() }) /* FOV第2単位 (cyc2492): 知覚ライトへ現在の顔の向きを供給し正面視野を必須化 (向き不明時は従来互換) */; } catch { seenCache = false; } } return seenCache; };
@@ -898,7 +898,7 @@ try { if (!observationNearby(bot, r.storageObservation?.anchor, 4) || Date.now()
       if (isContainerBlock(tid) && seen()) { try { if (wm?.recordContainer) wm.recordContainer(b.location, dim.id, { kind: tid, source: "direct_scan", confidence: 0.9 }); } catch {} } // 0-P: 保存値の意味 (ds) は不変。登録はゲート通過後のみ
       if (tid === "minecraft:sculk_shrieker" && seen()) pc.shrieker = true;
     }
-    r.perc = pc;
+    r.perc = pc; if(typeof shadowObserve === "function") shadowObserve(bot,"perception-light",{point:r.percTargets.ore||r.percTargets.tree||null,legacyAccepted:!!(r.percTargets.ore||r.percTargets.tree)});
     r.percFresh = true;
     r.percOpps = pcOpps;
   }
@@ -1510,7 +1510,7 @@ function tickWork(bot, owner, r, ctx) {
     if (takeFromInv(bot, seedId, 1)) { try { b.setType(w.typeId); try { sfxPlace(bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId); } catch {} } catch {} } // POLISH-SND-PLACE-01 残件 (cycle2036): 植え直しへの設置音配線 (表示層のみ)
   }
   r.lastBreak = { act: "BREAK", ok: true, reason: null, item: w.typeId, gained: gain && viaBody !== "done" ? gain[1] : 0, via: viaBody, at: Date.now() }; commitLastAction(r, r.lastBreak);
-  rememberExposedVein(bot, r, w);
+  rememberExposedVein(bot, r, w); if(typeof shadowTerrainChanged === "function") shadowTerrainChanged(bot,r);
   try { if (isTrunkType(w.typeId)) { const mt = r.mission?.steps?.[r.mission?.currentStep]?.target ?? null;
     const mtTail = String(mt || "").split(":").pop();
     let al = null;
@@ -2889,17 +2889,17 @@ const warnedOnce = new Set();
 function warnOnce(key, msg) { if (warnedOnce.has(key)) return; warnedOnce.add(key); console.warn(msg); }
 // 0-P S2 (cyc2484): wide/scan gate helpers. Raw candidates only pass here.
 const SCAN_OBS_MAX_DIST = 64;
-function scanObsProvider(bot){ const dim=bot?.dimension; return (x,y,z)=>{ try{ const b=dim?.getBlock({x,y,z}); return b?(b.typeId??null):null; }catch{ return null; } }; }
+function scanObsProvider(bot){ const dim=bot?.dimension; return (x,y,z)=>{ try{ const b=typeof shadowLegacyRead === "function"?shadowLegacyRead(bot,"known-gate","block",()=>dim?.getBlock({x,y,z})):dim?.getBlock({x,y,z}); return b?(b.typeId??null):null; }catch{ return null; } }; }
 function scanObsEye(bot){ const l=bot?.location; return l?{x:l.x,y:l.y+1.6,z:l.z}:null; }
 // 0-P S5 (cyc2487): エンティティ知覚のゲート接続。provider/eye は S2 着地の scanObsProvider/scanObsEye を再利用する (同契約の別系統を作らない)。FOV は cyc2491 第1単位で entityVisible が現在の顔の向きを yawDeg として供給し必須化した (安全反応の Tier1 は従来どおり無条件)。見回し feeder の main 接続とブロック側5経路への必須化は第2単位 (BLOCKER 継続)。範囲明記: 距離上限64はゲート上限であり、列挙は現行走査半径 (ENTITY_SCAN_R=32、敵対は dangerR) に閉じる。
 function entityVisible(bot, e, opts = {}) { try { if (!bot || !e || !e.location) return false; const eye = scanObsEye(bot); if (!eye) return false; const pt = { x: e.location.x, y: e.location.y + 1.0, z: e.location.z }; const o2 = { ...opts }; const noFov = !!o2.noFov; delete o2.noFov; if (!noFov && !Number.isFinite(o2.yawDeg)) { try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) o2.yawDeg = ry; } catch {} } return canObserveEntity(scanObsProvider(bot), eye, pt, o2); } catch { return false; } } // 横断基盤 FOV 第1単位 (cyc2491): 現在の顔の向きを yawDeg として供給し正面視野を必須化する (向きが取れない場合は従来どおり LOS のみ)
-function gateFirstObserved(bot, raw){ try{ const eye=scanObsEye(bot); if(!eye||!Array.isArray(raw)) return null; let _yaw; try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) _yaw = ry; } catch {} const passed=gateScanResults(scanObsProvider(bot), eye, raw, {maxDist:SCAN_OBS_MAX_DIST, method:"seen", at:Date.now(), yawDeg:_yaw}); /* FOV第2単位 (cyc2492): scan/wide ゲートへ yaw 供給 */ return passed.length?passed[0].cell:null; }catch{ return null; } }
+function gateFirstObserved(bot, raw){ try{ const eye=scanObsEye(bot); if(!eye||!Array.isArray(raw)) return null; let _yaw; try { const ry = bot.getRotation?.()?.y; if (Number.isFinite(ry)) _yaw = ry; } catch {} const passed=gateScanResults(scanObsProvider(bot), eye, raw, {maxDist:SCAN_OBS_MAX_DIST, method:"seen", at:Date.now(), yawDeg:_yaw}); /* FOV第2単位 (cyc2492): scan/wide ゲートへ yaw 供給 */ const legacy=passed.length?passed[0].cell:null; if(typeof shadowObserve === "function") shadowObserve(bot,"known-gate",{point:legacy,legacyAccepted:!!legacy,legacyYawProvided:Number.isFinite(_yaw)}); return legacy; }catch{ return null; } }
 // (旧 SCAN_SPECIES_PER_TICK は v0.4.64 で廃止: 樹種別分割走査が pending 固着の原因だったため一括走査へ)
 function scanCachePeek(r, typeId, bot) {
   const ent = r.mScanMap && r.mScanMap[typeId];
   if (!ent) return { state: "stale" };
   if (Date.now() - ent.at >= ent.ttl) return { state: "stale" };
-if (bot && !observationNearby(bot, ent.anchor, SCAN_ANCHOR_R)) return { state: "stale" }; if (ent.loc) { if (bot) { try { if (bot.dimension.getBlock(ent.loc)?.typeId !== typeId || scanBanned(r, ent.loc, typeId, Date.now()) || (isCropBlock(typeId) && !cropMatureAt(bot.dimension, ent.loc, typeId))) return { state: "stale" }; } catch { return { state: "stale" }; } } return { state: "hit", loc: ent.loc }; }
+if (bot && !observationNearby(bot, ent.anchor, SCAN_ANCHOR_R)) return { state: "stale" }; if (ent.loc) { if (bot) { try { if (bot.dimension.getBlock(ent.loc)?.typeId !== typeId || scanBanned(r, ent.loc, typeId, Date.now()) || (isCropBlock(typeId) && !cropMatureAt(bot.dimension, ent.loc, typeId))) return { state: "stale" }; } catch { return { state: "stale" }; } } if(typeof shadowObserve === "function") shadowObserve(bot,"cache-hit",{point:ent.loc,legacyAccepted:true,legacyYawProvided:false}); return { state: "hit", loc: ent.loc }; }
   // Phase2 INSPECT Step2: 失敗過半の走査は absent と偽らない (unknown)。旧形式エントリ (failedCells無し) で loc無しも unknown
   // 0-P S2: absence is never confirmed by scan failure; always unknown
   return { state: "unknown" };
@@ -3155,7 +3155,7 @@ function recordHit(sv, id, loc) {
   recordHitReservoir(sv, id, loc, SURVEY_HITS_CAP); // survey 案R (cycle2036): drop-new を廃しリザーバサンプリングへ委譲 (survey_reservoir.js が単一の正)
 }
 // survey 用の観測者 eye (0-P S3 / フェーズ1 Step2 で存続)。
-function surveyEyeFor(dim, cx, cz) { try { let best = null, bd = Infinity; for (const e of dim.getEntities({ type: BOT_ID })) { const d = Math.hypot(e.location.x - (cx * 16 + 8), e.location.z - (cz * 16 + 8)); if (d < bd) { bd = d; best = e; } } let _sy; try { const ry = best.getRotation?.()?.y; if (Number.isFinite(ry)) _sy = ry; } catch {} return best ? { x: best.location.x, y: best.location.y + 1.6, z: best.location.z, yawDeg: _sy } : null; /* FOV第2単位 (cyc2492): survey 観測者の向きも eye へ記録しゲートへ渡す */ } catch { return null; } }
+function surveyEyeFor(dim, cx, cz) { try { let best = null, bd = Infinity; for (const e of dim.getEntities({ type: BOT_ID })) { const d = Math.hypot(e.location.x - (cx * 16 + 8), e.location.z - (cz * 16 + 8)); if (d < bd) { bd = d; best = e; } } let _sy; try { const ry = best.getRotation?.()?.y; if (Number.isFinite(ry)) _sy = ry; } catch {} if(best && typeof shadowObserve === "function") shadowObserve(best,"survey-view",{legacyAccepted:Number.isFinite(_sy),legacyYawProvided:Number.isFinite(_sy)}); return best ? { x: best.location.x, y: best.location.y + 1.6, z: best.location.z, yawDeg: _sy } : null; /* FOV第2単位 (cyc2492): survey 観測者の向きも eye へ記録しゲートへ渡す */ } catch { return null; } }
 // フェーズ1 Step2 (xray-removal): 1 チャンク分の「観測パス」。ブロック列挙は一切しない。
 // 役割は (1) 観測者が認識距離内にいることの確認 (2) 実 yaw の見回し被覆への記録 (3) そのチャンクを観測パス済み (sv.obsMask) にすること、だけ。
 // ヒットはフィーダ (noteSurveyObservation) が供給し、本関数は供給しない。
@@ -6147,7 +6147,7 @@ system.runInterval(() => {
     if ((tick + idx++ * 3) % 2 !== 0) continue;
     const r = rt(bot);
     r.excavationMove = null; r.caveReturnMove = false; r.woodReachMove = false; r.oreBranchOnly = false;
-    const { ctx, scan } = buildContext(bot, p);
+    const { ctx, scan } = buildContext(bot, p); if(typeof shadowObserve === "function") shadowObserve(bot,"decision-view",{legacyAccepted:true});
     r.lastCtx = ctx;
     // TAKEBAN-RELEASE-MISSIONGATED-01 (cyc2391 A13 確定, cyc2406 統合): 早期解除は従来 tickMission の active ゲート内にしか無く、ミッション外で付いた ban は在庫が空いても最大60秒残った。本体ループの常時経路 (buildContext 直後・在庫は同一 ctx) へ移設し、ミッション有無に無関係に評価する。条件 (inv 読めて満杯でない) は従来どおり。
     try { if (r.takeBan) { pruneTakeBans(r.takeBan, Date.now()); if (ctx?.inv && !ctx.inv.full) clearAllTakeBans(r.takeBan); } } catch {}
@@ -7549,7 +7549,7 @@ function visibleWindowScan(bot, r, typeIds) {
   const dim = bot.dimension, bx = Math.floor(bot.location.x), by = Math.floor(bot.location.y), bz = Math.floor(bot.location.z);
   const raw = {}; for (const id of want) raw[id] = [];
   for (let dx = -VW_R; dx <= VW_R; dx++) for (let dz = -VW_R; dz <= VW_R; dz++) for (let dy = VW_DY_MIN; dy <= VW_DY_MAX; dy++) {
-    let b = null; try { b = dim.getBlock({ x: bx + dx, y: by + dy, z: bz + dz }); } catch {}
+    let b = null; try { b = typeof shadowLegacyRead === "function"?shadowLegacyRead(bot,"window-fallback","block",()=>dim.getBlock({ x: bx + dx, y: by + dy, z: bz + dz })):dim.getBlock({ x: bx + dx, y: by + dy, z: bz + dz }); } catch {}
     if (!b || !want.has(b.typeId)) continue;
     const loc = { x: b.location.x, y: b.location.y, z: b.location.z };
     try { if (scanBanned(r, loc, b.typeId, now)) continue; } catch {}
@@ -7560,7 +7560,7 @@ function visibleWindowScan(bot, r, typeIds) {
     const cand = raw[id].sort((a, b) => a._dd - b._dd);
     let loc = null; try { loc = gateFirstObserved(bot, cand); } catch {}
     // 正面視野に無いだけの近傍 (露出+視線は通る) は、振り向けば見える。FOV を外した同じゲートで拾い、その方向を向く
-    if (!loc && cand.length) { try { const eye = scanObsEye(bot); const passed = eye ? gateScanResults(scanObsProvider(bot), eye, cand, { maxDist: VW_R + 2, method: "seen", at: now }) : []; if (passed.length) { loc = passed[0].cell; try { const dx0 = loc.x + 0.5 - bot.location.x, dz0 = loc.z + 0.5 - bot.location.z; bot.setRotation?.({ x: 0, y: Math.atan2(-dx0, dz0) * 180 / Math.PI }); } catch {} } } catch {} }
+    if (!loc && cand.length) { try { const eye = scanObsEye(bot); const passed = eye ? gateScanResults(scanObsProvider(bot), eye, cand, { maxDist: VW_R + 2, method: "seen", at: now }) : []; if (passed.length) { loc = passed[0].cell; if(typeof shadowObserve === "function") shadowObserve(bot,"window-fallback",{point:loc,legacyAccepted:true,legacyYawProvided:false}); try { const dx0 = loc.x + 0.5 - bot.location.x, dz0 = loc.z + 0.5 - bot.location.z; bot.setRotation?.({ x: 0, y: Math.atan2(-dx0, dz0) * 180 / Math.PI }); } catch {} } } catch {} }
     r.vwScan[id] = { at: now, anchor: observationAnchor(bot), loc };
     if (loc) { try { noteSurveyObservation(dim.id, loc, id); } catch {} }
   }
@@ -7581,19 +7581,19 @@ function rayVisibleScan(bot, want) {
   for (const pd of RAY_PITCHES) for (let i = 0; i < RAY_YAW_N; i++) {
     const yaw = (i / RAY_YAW_N) * Math.PI * 2, pr = pd * Math.PI / 180;
     const dir = { x: Math.cos(pr) * Math.cos(yaw), y: Math.sin(pr), z: Math.cos(pr) * Math.sin(yaw) };
-    let hit = null; try { hit = dim.getBlockFromRay(eye, dir, { maxDistance: RAY_SCAN_DIST, includeLiquidBlocks: false, includePassableBlocks: false }); } catch {}
+    let hit = null; try { hit = typeof shadowLegacyRead === "function"?shadowLegacyRead(bot,"all-round-ray","ray",()=>dim.getBlockFromRay(eye, dir, { maxDistance: RAY_SCAN_DIST, includeLiquidBlocks: false, includePassableBlocks: false })):dim.getBlockFromRay(eye, dir, { maxDistance: RAY_SCAN_DIST, includeLiquidBlocks: false, includePassableBlocks: false }); } catch {}
     const b = hit?.block; if (!b || !want.has(b.typeId)) continue;
     const loc = { x: b.location.x, y: b.location.y, z: b.location.z };
     const d = Math.hypot(loc.x + 0.5 - eye.x, loc.y + 0.5 - eye.y, loc.z + 0.5 - eye.z);
     if (!best[b.typeId] || d < best[b.typeId].d) best[b.typeId] = { ...loc, d };
   }
-  const out = {}; for (const k of Object.keys(best)) out[k] = { x: best[k].x, y: best[k].y, z: best[k].z };
+  const out = {}; for (const k of Object.keys(best)) out[k] = { x: best[k].x, y: best[k].y, z: best[k].z }; if(typeof shadowObserve === "function") shadowObserve(bot,"all-round-ray",{point:Object.values(out)[0]||null,legacyAccepted:Object.keys(out).length>0,legacyYawProvided:false});
   return out;
 }
 function visibleWindowHit(bot, r, typeId) {
   visibleWindowScan(bot, r, [typeId]);
   const loc = r.vwScan?.[typeId]?.loc;
-try { if (loc && bot.dimension.getBlock(loc)?.typeId === typeId && !scanBanned(r, loc, typeId, Date.now()) && (!isCropBlock(typeId) || cropMatureAt(bot.dimension, loc, typeId))) return loc; } catch {} if (loc) delete r.vwScan[typeId]; return null;
+try { if (loc && bot.dimension.getBlock(loc)?.typeId === typeId && !scanBanned(r, loc, typeId, Date.now()) && (!isCropBlock(typeId) || cropMatureAt(bot.dimension, loc, typeId))) return (typeof shadowObserve === "function" && shadowObserve(bot,"window-cache-hit",{point:loc,legacyAccepted:true,legacyYawProvided:false}),loc); } catch {} if (loc) delete r.vwScan[typeId]; return null;
 }
 // S304-009: エンチャント復元は EnchantmentType オブジェクトで渡す (文字列 type は無言で失敗していた)
 try { setEnchantmentResolver((id) => { const T = mcServer.EnchantmentTypes; let t = null; try { t = T?.get?.(id) || null; } catch {} if (!t && typeof id === "string" && !id.includes(":")) { try { t = T?.get?.("minecraft:" + id) || null; } catch {} } if (!t && typeof mcServer.EnchantmentType === "function") { try { t = new mcServer.EnchantmentType(id); } catch {} } return t; }); } catch {}
@@ -9130,7 +9130,7 @@ function reachAssist(bot, owner, r, target, tag, needsAccess = false) {
 function caveGate(bot, owner, r, step, ft) {
   if (step && step.type === "gather_block" && !r.mineLeg && !r.work && ft && ft.found && ft.kind === "block" && /_log$|_stem$|_wood$/.test(String(ft.typeId || ""))) { const ra = reachAssist(bot, owner, r, ft.loc, "wood"); return ra === "working" ? ft : null; } // v0.5.343 §5: 原木にも届かない時の手当て (葉の上から降りる) をつなぐ
   if (!step || step.type !== "gather_block" || !r.mineLeg || r.work) return null; if (r.oreBranchOnly && !r.cave || (typeof caveSurveySpent === "function" && caveSurveySpent(bot, r))) return null;
-  const now = Date.now(), dim = bot.dimension, cellAt = caveCellAt(dim), want = caveWantOre(step);
+  const now = Date.now(), dim = bot.dimension, cellAt = typeof shadowCaveProvider === "function"?shadowCaveProvider(bot,caveCellAt(dim)):caveCellAt(dim), want = caveWantOre(step);
   const pos = bot.location;
   // 探索していない時: 見えている鉱石に届かなければ手当てを先に試す (外すのは手当てが尽きてから = 従来の MINE-FOUND-GATE)
   if (!r.cave) {
@@ -9138,7 +9138,7 @@ function caveGate(bot, owner, r, step, ft) {
     if (!caveEnabled() || now - (r.caveScanAt || 0) < CAVE.RESCAN_MS || now < (r.caveCoolUntil || 0)) return null;
     r.caveScanAt = now;
     const found = detectCave(cellAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) }); // v0.5.340: 自分で掘った竪穴・坑道は洞窟に数えない (338 micro std: 自分の螺旋 span=4x26x5 を洞窟と判定して探索・帰還に時間を使った)
-    if (!found.cave) { if (found.air >= CAVE.MIN_AIR / 2 && (r.caveLastWhy !== String(found.why).split(" ")[0])) { r.caveLastWhy = String(found.why).split(" ")[0]; /* v0.5.343: 理由の種類が変わった時だけ記録 (数値違いで毎回出ていた) */ caveLog(bot, "cave:skip", `not_cave ${found.why}`); } return null; }
+    if(typeof shadowObserve === "function") shadowObserve(bot,"cave-bfs",{legacyAccepted:found.cave,legacyFrontier:found.frontier?.length??0}); if (!found.cave) { if (found.air >= CAVE.MIN_AIR / 2 && (r.caveLastWhy !== String(found.why).split(" ")[0])) { r.caveLastWhy = String(found.why).split(" ")[0]; /* v0.5.343: 理由の種類が変わった時だけ記録 (数値違いで毎回出ていた) */ caveLog(bot, "cave:skip", `not_cave ${found.why}`); } return null; }
     let hostiles = 0; try { hostiles = dim.getEntities({ location: pos, maxDistance: 16, families: ["monster"] }).length; } catch {}
     let hpPct = NaN; try { const h = bot.getComponent("minecraft:health"); hpPct = h.currentValue / h.effectiveMax; } catch {}
     let lava = false; try { lava = !!lavaNear(dim, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }); } catch {}
@@ -12334,3 +12334,11 @@ function advanceOreRegion(bot, owner, r, move, ctx) {
   delete move.observeYaw;
   tickTunnel(bot,owner,r,ctx,next); return true;
 }
+
+// v0.5.358 stage-1 shadow boundary. Never writes planner/runtime decisions.
+const perceptionShadow = createPerceptionShadow({emit:(key,fields)=>{if(LIZE_DEBUG && LIZE_DEBUG_ALL) console.warn(`[LIZE DEBUG] v${VERSION} ${key} ${JSON.stringify(fields)}`);}});
+function shadowObserve(bot,producer,options) { try { if(bot) perceptionShadow.enqueue(bot,rt(bot),producer,options,system.currentTick); } catch {} }
+function shadowLegacyRead(bot,producer,kind,read) { return perceptionShadow.measure(bot,producer,kind,read); }
+system.runInterval(()=>{try{const entries=[];for(const owner of world.getAllPlayers()){if(bodies.isBody(owner))continue;const bot=findBotEntity(owner.id);if(bot)entries.push({bot,r:rt(bot)});}perceptionShadow.pump(entries,system.currentTick);}catch{}},1);
+function shadowTerrainChanged(bot,r) { try { perceptionShadow.terrainChanged(bot,r,system.currentTick); shadowObserve(bot,"break-exposure",{legacyAccepted:true}); } catch {} }
+function shadowCaveProvider(bot,provider) { return (x,y,z)=>shadowLegacyRead(bot,"cave-bfs","block",()=>provider(x,y,z)); }
