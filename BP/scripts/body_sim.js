@@ -360,7 +360,7 @@ export function createBodyManager(gt, mc, hooks) {
       try { floatAssist(bot, r, body, sim, opts, now, escape); } catch {}
       const rise = body.floatRise; const drive = rise?.escape === escape ? (rise.stage === "bank" || rise.stage === "grounded") ? rise.bank : rise.transit || rise.surface : escape.dest; const goal = cellKey(drive) + ":" + (rise?.stage || "surface");
       if (body.goalKey !== goal || body.floatEscape !== r.liquidEscape || rise?.redrive) {
-        stop(body);
+        if (body.goalKey !== goal || body.floatEscape !== escape) stop(body);
         body.goalKey = goal;
         body.floatEscape = escape; if (rise) rise.redrive = false;
         if (drive) { try { sim.moveToLocation?.(drive); } catch {} }

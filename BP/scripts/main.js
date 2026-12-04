@@ -4016,7 +4016,7 @@ function tickBranchMine(bot, owner, r, ctx) {
     // M-1051-1 (cycle1153): 掘削ゲートの恒常 hold を "digging" に潰すと見切り・終了が一切ない永久滞留になる。
     // 新鮮な lastDigHold が対象セルと一致すれば "held" として伝播し、呼び出し側の30秒累計 (holdHeld) で leg を畳む。
     try { const lh = r.lastDigHold; if (lh && lh.loc && lh.loc.x === x && lh.loc.y === y && lh.loc.z === z && Date.now() - (lh.at || 0) < 2000) return "held"; } catch {}
-    return "digging";
+    if (typeof requiredLevelFor === "function" && requiredLevelFor(leg.item) >= 2) { try { if (dim.getBlock({x,y,z})?.typeId === "minecraft:air") return "clear"; } catch {} } return "digging";
   };
   // unknown の保持と終了保証 (cycle1156/a04+a23): その場ホールドを明示し (残留 target の消費を防ぐ)、
   // leg 単位で進捗なし unknown 累計が 30 秒を超えたら mineLeg を畳んで既存の中断経路へ委ねる (復活ループ断ち)。
@@ -12302,7 +12302,7 @@ function noteOreRejection(bot, st, why) {
   noteFail(bot,`branchmine:reject_${why}`,new Error(`total=${counts[why]} domain=${st.anchor ? oreOriginKey(st.anchor) : "unset"}`));
 }
 function refreshOreDomain(bot, r, st, candidates) {
-  if (candidates.some(c=>c.state === "pending" && c.source !== "region_estimate")) return candidates;
+  if (candidates.some(c=>(c.state === "pending" && c.source !== "region_estimate") || (c.state === "unverified" && Math.hypot(c.dest.x-bot.location.x,c.dest.z-bot.location.z)>1.5))) return candidates;
   // Re-sample around the current measured position, keeping aliases and failed columns across domains.
   const old=candidates, previous=st.anchor;
   st.candidates=null; const fresh=oreCandidates(bot,r,st);
