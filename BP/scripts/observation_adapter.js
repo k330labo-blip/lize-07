@@ -4,23 +4,35 @@ import {createObservedSpace} from './observed_space_math.js';
 export const NON_EMERGENCY_READS_PER_TICK=256;
 export const OBSERVATION_TIMEOUT_TICKS=100;
 export const MAX_PENDING_REQUESTS=64;
+// v0.5.359: the 358 budget counted provider reads only, while DDA walks,
+// working-set writes and frontier scans were unbounded (BDS watchdog hang).
+// One shared work budget now prices every kind of shadow work per tick.
+export const SHADOW_WORK_UNITS_PER_TICK=4096;
+export const WORK_UNIT={read:8,dda:1,write:2,frontier:1};
 const BUDGET=Symbol('budget');
 const identity=(a,b)=>['taskId','legId','epoch','dimension'].every(k=>a?.[k]===b?.[k]);
 // Share ONE budget across adapters/bots. Legacy safety never calls this scheduler.
-export function createAcquisitionBudget(limit=NON_EMERGENCY_READS_PER_TICK){
-  let tick=-1,reads=0;const cache=new Map();
+export function createAcquisitionBudget(limit=NON_EMERGENCY_READS_PER_TICK,workLimit=SHADOW_WORK_UNITS_PER_TICK){
+  let tick=-1,reads=0,units=0,ddaSteps=0,cellWrites=0,frontierVisits=0;const cache=new Map();
   return {
-    begin(t){if(t>tick){tick=t;reads=0;cache.clear();}},
+    begin(t){if(t>tick){tick=t;reads=0;units=0;ddaSteps=0;cellWrites=0;frontierVisits=0;cache.clear();}},
+    // Spend work units; false means the tick budget is exhausted (go partial).
+    trySpend(n=1){if(units+n>workLimit)return false;units+=n;return true;},
+    consume(n=1){units+=n;},
+    unitsLeft(){return Math.max(0,workLimit-units);},
+    chargeDda(cost){if(!this.trySpend(WORK_UNIT.dda))return false;ddaSteps++;cost.ddaSteps++;return true;},
+    chargeWrites(n){cellWrites+=n;this.consume(n*WORK_UNIT.write);},
+    chargeFrontier(n){frontierVisits+=n;this.consume(n*WORK_UNIT.frontier);},
     read(t,scope,p,provider,cost){
       this.begin(t);if(t!==tick)return BUDGET;
       const k=`${scope}:${cellKey(p)}`;
       if(cache.has(k))return cache.get(k);
-      if(reads>=limit)return BUDGET;
+      if(reads>=limit||!this.trySpend(WORK_UNIT.read))return BUDGET;
       reads++;cost.providerReads++;let value=null;
       try{value=provider(p.x,p.y,p.z)??null;}catch{}
       cache.set(k,value);return value;
     },
-    stats(){return {tick,providerReads:reads,limit};}
+    stats(){return {tick,providerReads:reads,limit,workUnits:units,workLimit,ddaSteps,cellWrites,frontierVisits};}
   };
 }
 export function createObservationAdapter({budget=createAcquisitionBudget(),space=createObservedSpace(),emit=()=>{},clock=()=>Date.now()}={}){
@@ -29,7 +41,7 @@ export function createObservationAdapter({budget=createAcquisitionBudget(),space
     const pending=r.rays?.slice(r.rayIndex).map((ray,i)=>({ray:r.rayIndex+i,nextCell:ray.cells[i===0?r.cellIndex:0]||null,anchor:ray.lastAir||r.pose?.actualEye}))||[{reason:'pose-not-applied'}];
     const out={requestId:r.requestId,taskId:r.taskId,legId:r.legId,epoch:r.epoch,dimension:r.dimension,producer:r.producer,poseTick:r.pose?.appliedTick??null,sampleTick:tick,revision:r.revision,status,state:downstreamState({status}),reason:reason||null,observations:r.observations.slice(),unprocessed:pending,cost};
     r.last=out;r.status=status;
-    out.unprocessed.push(...(r.skipped||[]),...(r.unstored||[]).map(item=>({nextCell:item.cell,anchor:item.cell,reason:'working-set-full'})));
+    out.unprocessed.push(...(r.skipped||[]),...(r.unstored||[]).map(item=>({nextCell:item.cell,anchor:item.cell,reason:item.reason||'working-set-full'})));
     out.rangeBoundaries=(r.rays||[]).filter(ray=>ray.rangeBoundary&&ray.lastAir).map(ray=>ray.lastAir);
     Object.freeze(out.observations);Object.freeze(out.unprocessed);Object.freeze(out.cost);Object.freeze(out);generated.add(out);
     emit('perception:request_result',{...out,observations:out.observations.length});return out;
@@ -81,9 +93,10 @@ export function createObservationAdapter({budget=createAcquisitionBudget(),space
         let ended=false;
         while(r.cellIndex<ray.cells.length){
           const c=ray.cells[r.cellIndex];
+          if(!budget.chargeDda(cost)){status='partial';reason='work-budget';break;}
           const value=budget.read(tick,`${r.dimension}:${decisionId}:${poseKey(r.pose)}:${r.revision}`,c,provider,cost);
           if(value===BUDGET){status='partial';reason='read-budget';break;}
-          cost.ddaSteps++;r.cellIndex++;
+          r.cellIndex++;
           if(value===null){status='unknown';reason='provider-unknown';break;}
           if(isAir(value)){air.push(c);ray.lastAir=c;}
           // Only the actually reached first surface is evidence, including partial.
@@ -93,12 +106,13 @@ export function createObservationAdapter({budget=createAcquisitionBudget(),space
         ray.rangeBoundary=!ended&&!ray.point;
         r.rayIndex++;r.cellIndex=0;
       }
-      const write=space.recordRay({air,surfaces,dimension:r.dimension,revision:r.revision,sampleTick:tick,at:clock(),source:r.producer,eye:r.pose.actualEye,protect:true,owner:r.requestId});r.unstored=write.unprocessed;
+      const maxWrites=Math.floor(budget.unitsLeft()/WORK_UNIT.write);
+      const write=space.recordRay({air,surfaces,dimension:r.dimension,revision:r.revision,sampleTick:tick,at:clock(),source:r.producer,eye:r.pose.actualEye,protect:true,owner:r.requestId,maxWrites});budget.chargeWrites(write.confirmed);r.unstored=write.unprocessed;
       for(const item of [...air.map(cell=>({cell})),...surfaces]){const rec=space.read(r.dimension,item.cell);if(rec.state==='OBSERVED')r.observations.push(rec);}
       for(const c of r.observations)space.protect(r.dimension,c.cell,r.requestId);
       if(!r.observations.length&&status==='complete'){status='unknown';reason='no-acquisition';}
       if(r.skipped.length&&status==='complete'){status='unknown';reason='fov-or-distance';}
-      if(write.partial){status='partial';reason='working-set-full';}
+      if(write.partial){status='partial';reason=write.unprocessed.some(u=>u.reason==='work-budget')?'work-budget':'working-set-full';}
       if(write.airAdded)emit('perception:space_added',{requestId:id,count:write.airAdded,dimension:r.dimension,revision:r.revision});
       if(write.surfaceAdded)emit('perception:surface_added',{requestId:id,count:write.surfaceAdded,dimension:r.dimension,revision:r.revision});
       for(const s of surfaces)if(/_ore$|ancient_debris$/.test(s.typeId))emit('perception:resource_observed',{requestId:id,...s,dimension:r.dimension,revision:r.revision});

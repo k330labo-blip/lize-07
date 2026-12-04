@@ -7,7 +7,7 @@ import * as mcServer from "@minecraft/server";
 import * as mcGametest from "@minecraft/server-gametest";
 import { BODY, createBodyManager } from "./body_sim.js";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui"; import { buildStatusView, decideCancel } from "./status_menu.js"; // UI-SIMPLE-01: 右クリックの GUI は作業状況の確認と中断だけ
-import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFood, isJunk, isWeaponish, RANGED_IDS, BOSS_IDS, ACT_LINE_CATEGORY, ACT_LABEL, FLY_ENABLE, WALK_DEFAULT, DELIVER_RANGE, LT_DELIVER_FAIL_LIMIT, LT_DELIVER_TIMEOUT_MS, BUILD_NO_PROGRESS_TIMEOUT_MS, VERSION, LIZE_DEBUG, LIZE_DEBUG_ALL, GOAP_ADOPT_S1B, ACTUATOR_MODE } from "./config.js";
+import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFood, isJunk, isWeaponish, RANGED_IDS, BOSS_IDS, ACT_LINE_CATEGORY, ACT_LABEL, FLY_ENABLE, WALK_DEFAULT, DELIVER_RANGE, LT_DELIVER_FAIL_LIMIT, LT_DELIVER_TIMEOUT_MS, BUILD_NO_PROGRESS_TIMEOUT_MS, VERSION, LIZE_DEBUG, LIZE_DEBUG_ALL, GOAP_ADOPT_S1B, ACTUATOR_MODE, PERCEPTION_SHADOW_ENABLE } from "./config.js";
 import { decide, decideGaze } from "./brain.js";
 import { ALL_LINES, CHAT_ALL, CHAT_LORE, LORE_DEEP_MIN_BOND, FOLLOWUPS, RULE_COUNT } from "./brain/all.js";
 import { OF_FOODS, OF_CONTAINERS } from "./brain/compat_orbital.js";
@@ -12336,9 +12336,17 @@ function advanceOreRegion(bot, owner, r, move, ctx) {
 }
 
 // v0.5.358 stage-1 shadow boundary. Never writes planner/runtime decisions.
-const perceptionShadow = createPerceptionShadow({emit:(key,fields)=>{if(LIZE_DEBUG && LIZE_DEBUG_ALL) console.warn(`[LIZE DEBUG] v${VERSION} ${key} ${JSON.stringify(fields)}`);}});
+// v0.5.359: emergency kill switch. The module-level switch inside
+// perception_shadow is the single source of truth; it is booted from config
+// PERCEPTION_SHADOW_ENABLE + DP "lize:perception_shadow" and can be flipped
+// at runtime via scriptevent "lize:shadow" (on|off).
+const SHADOW_PROP = "lize:perception_shadow";
+let shadowBootOn = !!PERCEPTION_SHADOW_ENABLE;
+try { if (world.getDynamicProperty(SHADOW_PROP) === false) shadowBootOn = false; } catch {}
+const perceptionShadow = createPerceptionShadow({enabled:shadowBootOn,emit:(key,fields)=>{if(LIZE_DEBUG && LIZE_DEBUG_ALL) console.warn(`[LIZE DEBUG] v${VERSION} ${key} ${JSON.stringify(fields)}`);}});
+system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => { if (id !== "lize:shadow") return; const on = !/off|0|false/i.test(String(message || "")); try { world.setDynamicProperty(SHADOW_PROP, on); } catch {} perceptionShadow.setEnabled(on); console.warn(`[LIZE] perception shadow ${on ? "ON" : "OFF"}`); });
 function shadowObserve(bot,producer,options) { try { if(bot) perceptionShadow.enqueue(bot,rt(bot),producer,options,system.currentTick); } catch {} }
 function shadowLegacyRead(bot,producer,kind,read) { return perceptionShadow.measure(bot,producer,kind,read); }
-system.runInterval(()=>{try{const entries=[];for(const owner of world.getAllPlayers()){if(bodies.isBody(owner))continue;const bot=findBotEntity(owner.id);if(bot)entries.push({bot,r:rt(bot)});}perceptionShadow.pump(entries,system.currentTick);}catch{}},1);
+system.runInterval(()=>{try{if(!perceptionShadow.isEnabled())return;const entries=[];for(const owner of world.getAllPlayers()){if(bodies.isBody(owner))continue;const bot=findBotEntity(owner.id);if(bot)entries.push({bot,r:rt(bot)});}perceptionShadow.pump(entries,system.currentTick);}catch{}},1);
 function shadowTerrainChanged(bot,r) { try { perceptionShadow.terrainChanged(bot,r,system.currentTick); shadowObserve(bot,"break-exposure",{legacyAccepted:true}); } catch {} }
 function shadowCaveProvider(bot,provider) { return (x,y,z)=>shadowLegacyRead(bot,"cave-bfs","block",()=>provider(x,y,z)); }
