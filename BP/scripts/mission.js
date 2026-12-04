@@ -511,7 +511,7 @@ export function advance(mission, observation) {
       if (hostile) return hostile;
       // 本ステップ（side_collect 自身でない）作業中は寄り道を差し込む
       if (s.type !== "side_collect") { const side = sideDirective(m, obs); if (side) return side; if (!obs.foundSide) m.sideStreak = 0; } // 到達可能性監査 (cycle1518-a09 + cycle0423-a14): 機会提示中の遮断観測では消さない (自己消去防止) が、機会が無い観測では枯渇後も含めて再充填する (旧形は < SIDE_BUDGET 条件のため枯渇からの復帰が構造的に到達不能だった)
-      if (obs.foundTarget) {
+      if (obs.searchExhausted && obs.searchReason) return suspend(m, obs.searchReason); if (obs.foundTarget) {
         s.seen = true; s.lostObs = 0;
         // cycle0710: この分岐は従来 trackStall を経由せず無出口だった。1回だけ呼び累計上限を効かせる
         const progressed = s.have > (s.lastHave || 0);
@@ -538,7 +538,7 @@ export function advance(mission, observation) {
           const hd = searchDirective(m, s, obs, "search_hold_unknown");
           if (hd) return hd;
           if (obs?.mineLegReady && s.type === "gather_block") return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status }; // DIG-NO-SUSPEND-01 (v0.5.308): 潜行 leg が用意されていれば保留せず潜る (「保留しました」→潜行の不可解な告知を出さない)
-          return suspend(m, "target_not_found");
+          return suspend(m, obs?.searchReason || "target_not_found");
         }
       } else s.unknownObs = 0;
       // 見つからない → 巡回しながら外へ広げる (v0.4.66: 段の進みは巡回点ベース。探索中は停滞に数えない)
@@ -552,7 +552,7 @@ export function advance(mission, observation) {
       if (sd) return sd;
       if (obs?.canDigDown && s.type === "gather_block") return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status };
       if (obs?.mineLegReady && s.type === "gather_block") return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status }; // DIG-NO-SUSPEND-01 (v0.5.308)
-      return suspend(m, "target_not_found"); // 全段の輪を回り終えても無かった
+      return suspend(m, obs?.searchReason || "target_not_found"); // 全段の輪を回り終えても無かった
     }
     case "return": {
       if (obs.atReturn || num(obs.nearestDist, -1) >= 0 && num(obs.nearestDist, -1) <= 2.5) {
