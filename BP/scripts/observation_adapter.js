@@ -8,16 +8,29 @@ export const MAX_PENDING_REQUESTS=64;
 // working-set writes and frontier scans were unbounded (BDS watchdog hang).
 // One shared work budget now prices every kind of shadow work per tick.
 export const SHADOW_WORK_UNITS_PER_TICK=4096;
+export const TIME_GATE_EVAL_SPENDS=32;
 export const WORK_UNIT={read:8,dda:1,write:2,frontier:1};
 const BUDGET=Symbol('budget');
 const identity=(a,b)=>['taskId','legId','epoch','dimension'].every(k=>a?.[k]===b?.[k]);
 // Share ONE budget across adapters/bots. Legacy safety never calls this scheduler.
 export function createAcquisitionBudget(limit=NON_EMERGENCY_READS_PER_TICK,workLimit=SHADOW_WORK_UNITS_PER_TICK){
+  let timeGate=null,gateVerdict=null,gateSpends=0;
   let tick=-1,reads=0,units=0,ddaSteps=0,cellWrites=0,frontierVisits=0;const cache=new Map();
   return {
-    begin(t){if(t>tick){tick=t;reads=0;units=0;ddaSteps=0;cellWrites=0;frontierVisits=0;cache.clear();}},
+    begin(t){if(t>tick){tick=t;reads=0;units=0;ddaSteps=0;cellWrites=0;frontierVisits=0;gateVerdict=null;gateSpends=0;cache.clear();}},
     // Spend work units; false means the tick budget is exhausted (go partial).
-    trySpend(n=1){if(units+n>workLimit)return false;units+=n;return true;},
+    setTimeGate(fn){timeGate=fn;gateVerdict=null;gateSpends=0;},
+    setWorkLimit(n){workLimit=n;},
+    trySpend(n=1){
+      if(timeGate){
+        if(gateVerdict===false)return false;
+        if(gateVerdict===null||gateSpends>=TIME_GATE_EVAL_SPENDS){
+          gateVerdict=!!timeGate();gateSpends=0;
+          if(!gateVerdict)return false;
+        }else gateSpends++;
+      }
+      if(units+n>workLimit)return false;units+=n;return true;
+    },
     consume(n=1){units+=n;},
     unitsLeft(){return Math.max(0,workLimit-units);},
     chargeDda(cost){if(!this.trySpend(WORK_UNIT.dda))return false;ddaSteps++;cost.ddaSteps++;return true;},

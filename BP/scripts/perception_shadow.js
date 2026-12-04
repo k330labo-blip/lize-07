@@ -17,9 +17,24 @@ export const SHADOW_POSE_ANGLE_DEG=10;
 export const SHADOW_FRONTIER_VISITS_PER_TICK=256;
 export const SHADOW_APPLY_POSE_UNITS=64;
 export const SHADOW_TICK_RESERVE_UNITS=512;
+// v0.5.360: wall-time credit bounds work across environments; unit caps remain.
+export const SHADOW_TIME_TARGET_MS_PER_TICK=1;
+export const SHADOW_TIME_ACCRUAL_MS_PER_TICK=1;
+export const SHADOW_TIME_CREDIT_CAP_MS=8;
+export const SHADOW_TIME_SLICE_MS=4;
+export const SHADOW_ADAPT_LEVELS=[
+  {heartbeat:40,maxRequests:2,frontierVisits:256,workLimit:4096,directions:[[-45,-35],[-45,0],[-45,35],[0,-35],[0,0],[0,35],[45,-35],[45,0],[45,35]]},
+  {heartbeat:80,maxRequests:1,frontierVisits:128,workLimit:2048,directions:[[0,0],[-45,0],[45,0],[0,-35],[0,35]]},
+  {heartbeat:160,maxRequests:1,frontierVisits:64,workLimit:1024,directions:[[0,0],[-45,0],[45,0]]},
+  {heartbeat:320,maxRequests:1,frontierVisits:32,workLimit:512,directions:[[0,0]]},
+];
+export const SHADOW_ADAPT_UP_MS_PER_TICK=1;
+export const SHADOW_ADAPT_DOWN_MS_PER_TICK=0.35;
+export const SHADOW_ADAPT_DOWN_WINDOWS=3;
 export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled=true}={}){
   const budget=createAcquisitionBudget(),states=new Map(),legacyCosts=new Map();
-  let on=!!enabled,costAcc={providerReads:0,ddaSteps:0,cellWrites:0,frontierVisits:0,workUnits:0,ms:0},costWindowStart=0;
+  let on=!!enabled,costAcc={providerReads:0,ddaSteps:0,cellWrites:0,frontierVisits:0,workUnits:0,ms:0},costWindowStart=null;
+  let level=0,calmWindows=0,timeCreditMs=SHADOW_TIME_CREDIT_CAP_MS,lastPumpTick=null;
   function state(bot,r,tick){
     let s=states.get(bot.id);
     if(!s){s={bot,r,epoch:0,task:null,leg:null,dimension:null,queue:new Map(),adapter:createObservationAdapter({budget,emit,clock}),rr:0,frontier:{scan:null,scanVersion:-1,counts:null,exhausted:false,coverageLost:false,signature:null}};states.set(bot.id,s);}
@@ -36,12 +51,12 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
     const l=bot.location;return {requestId:id,actualEye:{x:l.x,y:l.y+1.6,z:l.z},actualYaw:rot?.y,actualPitch:rot?.x,appliedTick:tick};
   }
   const angleDelta=(a,b)=>{if(!Number.isFinite(a)||!Number.isFinite(b))return Infinity;return Math.abs(((a-b+540)%360)-180);};
-  function materialChange(q,p,tick){
+  function materialChange(q,p,tick,heartbeat){
     const last=q.sampledPose;
     if(!last||!q.lastResult)return true;
     if(q.lastResult.status==='partial')return true;
     if(q.request.revision!==q.sampledRevision)return true;
-    if(tick-q.lastSampleTick>=SHADOW_RESAMPLE_HEARTBEAT_TICKS)return true;
+    if(tick-q.lastSampleTick>=heartbeat)return true;
     const e=p.actualEye;
     if(Math.floor(e.x)!==last.cellX||Math.floor(e.y)!==last.cellY||Math.floor(e.z)!==last.cellZ)return true;
     if(angleDelta(p.actualYaw,last.yaw)>=SHADOW_POSE_ANGLE_DEG||angleDelta(p.actualPitch,last.pitch)>=SHADOW_POSE_ANGLE_DEG)return true;
@@ -54,7 +69,7 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
     if(q){q.legacyAccepted=legacyAccepted;q.legacyFrontier=legacyFrontier;q.point=point;q.legacyYawProvided=legacyYawProvided;q.request.revision=revision;q.decisionPose=pose(bot,q.request.requestId,tick);return q.request.requestId;}
     const request=s.adapter.request({...s.context,localKey,producer,revision,target:{kind:'exploration-direction',basis:'current-eye'},distance:24},tick);
     if(!request){emit('perception:shadow_diff',{...s.context,producer,legacyAccepted,newState:'UNKNOWN',reason:'queue-full'});return null;}
-    q={request,decisionPose:pose(bot,request.requestId,tick),legacyAccepted,legacyFrontier,legacyYawProvided,point,lastResult:null,poseKey:null,addedTick:tick,sampledPose:null,sampledRevision:null,lastSampleTick:-Infinity,diffSig:null};s.queue.set(localKey,q);return request.requestId;
+    q={request,decisionPose:pose(bot,request.requestId,tick),legacyAccepted,legacyFrontier,legacyYawProvided,point,lastResult:null,poseKey:null,addedTick:tick,sampledPose:null,sampledRevision:null,lastSampleTick:-Infinity,diffSig:null,dirLevel:null};s.queue.set(localKey,q);return request.requestId;
   }
   function processEntry(s,bot,key,q,tick){
     let req=q.request,p=pose(bot,req.requestId,tick);
@@ -62,7 +77,11 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
     if(tick-req.createdTick>=100 && !changed && req.status!=='complete'){
       const recovered=s.adapter.recover(req.requestId,tick);if(recovered){q.request=req=recovered;p=pose(bot,req.requestId,tick);q.lastResult=null;q.sampledPose=null;changed=true;}
     }
-    if(changed){req.directions=[-45,0,45].flatMap(offset=>[-35,0,35].map(pitch=>({yaw:p.actualYaw+offset,pitch})));}
+    if(changed||q.dirLevel!==level){
+      req.directions=SHADOW_ADAPT_LEVELS[level].directions.map(([offset,pitch])=>({yaw:p.actualYaw+offset,pitch}));
+      if(q.dirLevel!==level){const reqObj=s.adapter.requests.get(req.requestId);if(reqObj)reqObj.pose=null;}
+      q.dirLevel=level;
+    }
     q.poseKey=poseKey(p);
     let result=null;
     const applied=s.adapter.applyPose(req.requestId,p,s.context);
@@ -90,7 +109,7 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
     // Completed queue entries are retained until pose/revision changes; bound the working queue.
     if(s.queue.size>32&&req.status==='complete'){s.adapter.retire(req.requestId);s.queue.delete(key);}
   }
-  function advanceFrontier(s,tick){
+  function advanceFrontier(s,tick,hasTime){
     const space=s.adapter.space,version=space.stats().version,f=s.frontier;
     if(f.scan&&f.scan.version!==version)f.scan=null;
     if(!f.scan){
@@ -98,9 +117,15 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
       const pending=[...s.queue.values()].flatMap(v=>[...(v.lastResult?.unprocessed||[]).map(u=>u.anchor).filter(Boolean),...(v.lastResult?.rangeBoundaries||[])]);
       f.scan=space.createFrontierScan(s.dimension,{pending});f.scanVersion=version;
     }
-    const allowance=Math.min(budget.unitsLeft(),SHADOW_FRONTIER_VISITS_PER_TICK);
-    if(allowance<=0)return;
-    const step=f.scan.step(allowance);budget.chargeFrontier(step.used);
+    let remaining=Math.min(budget.unitsLeft(),SHADOW_ADAPT_LEVELS[level].frontierVisits),step=null;
+    // Always make one chunk of progress; later chunks obey the wall-time slice.
+    while(remaining>0&&(!step||hasTime())){
+      step=f.scan.step(Math.min(32,remaining));budget.chargeFrontier(step.used);
+      remaining-=step.used;
+      if(step.done)break;
+      if(step.used===0)return;
+    }
+    if(!step)return;
     if(step.done){
       const res=step.result;f.scan=null;
       const counts={unvisited:0,blocked:0,'acquisition-incomplete':0};for(const fr of res.frontiers)counts[fr.state]++;
@@ -134,36 +159,55 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
     pump(entries,tick){
       if(!on)return;
       const pumpStart=clock();
+      if(lastPumpTick!==null)timeCreditMs=Math.min(SHADOW_TIME_CREDIT_CAP_MS,timeCreditMs+Math.max(0,tick-lastPumpTick)*SHADOW_TIME_ACCRUAL_MS_PER_TICK);
+      lastPumpTick=tick;
+      const slice=Math.min(SHADOW_TIME_SLICE_MS,Math.max(0,timeCreditMs));
+      const hasTime=()=>clock()-pumpStart<slice;
+      budget.setWorkLimit(SHADOW_ADAPT_LEVELS[level].workLimit);
       budget.begin(tick);
-      const live=new Set(entries.map(e=>e.bot.id));
-      for(const id of states.keys())if(!live.has(id))states.delete(id);
-      const offset=entries.length?tick%entries.length:0;
-      for(const {bot,r} of [...entries.slice(offset),...entries.slice(0,offset)]){
-        const s=state(bot,r,tick);
-        // Material-change gate + per-tick quota: shadow work is spread over
-        // ticks instead of being repaid in full on every pose change.
-        const items=[...s.queue.entries()];
-        const start=items.length?s.rr%items.length:0;
-        const rotated=[...items.slice(start),...items.slice(0,start)];
-        const chosen=[...rotated.filter(([,q])=>q.lastResult?.status==='partial'),...rotated.filter(([,q])=>q.lastResult?.status!=='partial')].slice(0,SHADOW_MAX_REQUESTS_PER_BOT_TICK);
-        s.rr+=Math.max(1,chosen.length);
-        for(const [key,q] of chosen){
-          const p=pose(bot,q.request.requestId,tick);
-          if(!materialChange(q,p,tick))continue;
-          // Reserve gate: new acquisitions wait for a fresh tick instead of
-          // stacking a full re-walk onto an already-spent tick budget.
-          if(q.lastResult?.status!=='partial'&&budget.unitsLeft()<SHADOW_TICK_RESERVE_UNITS)continue;
-          processEntry(s,bot,key,q,tick);
+      budget.setTimeGate(hasTime);
+      try{
+        const live=new Set(entries.map(e=>e.bot.id));
+        for(const id of states.keys())if(!live.has(id))states.delete(id);
+        const offset=entries.length?tick%entries.length:0;
+        for(const {bot,r} of [...entries.slice(offset),...entries.slice(0,offset)]){
+          if(slice<=0)continue;
+          const s=state(bot,r,tick);
+          // Material-change gate + per-tick quota: shadow work is spread over
+          // ticks instead of being repaid in full on every pose change.
+          const items=[...s.queue.entries()];
+          const start=items.length?s.rr%items.length:0;
+          const rotated=[...items.slice(start),...items.slice(0,start)];
+          const chosen=[...rotated.filter(([,q])=>q.lastResult?.status==='partial'),...rotated.filter(([,q])=>q.lastResult?.status!=='partial')].slice(0,SHADOW_ADAPT_LEVELS[level].maxRequests);
+          s.rr+=Math.max(1,chosen.length);
+          for(const [key,q] of chosen){
+            const p=pose(bot,q.request.requestId,tick);
+            if(q.dirLevel===level&&!materialChange(q,p,tick,SHADOW_ADAPT_LEVELS[level].heartbeat))continue;
+            // Reserve gate: new acquisitions wait for a fresh tick instead of
+            // stacking a full re-walk onto an already-spent tick budget.
+            if(q.lastResult?.status!=='partial'&&budget.unitsLeft()<SHADOW_TICK_RESERVE_UNITS)continue;
+            processEntry(s,bot,key,q,tick);
+          }
+          advanceFrontier(s,tick,hasTime);
         }
-        advanceFrontier(s,tick);
-      }
-      const st=budget.stats();
-      costAcc.providerReads+=st.providerReads;costAcc.ddaSteps+=st.ddaSteps;costAcc.cellWrites+=st.cellWrites;costAcc.frontierVisits+=st.frontierVisits;costAcc.workUnits+=st.workUnits;costAcc.ms+=Math.max(0,clock()-pumpStart);
-      if(!costWindowStart)costWindowStart=tick;
-      if(tick-costWindowStart>=19){
-        for(const c of legacyCosts.values())emit('perception:producer_cost',{...c,sampleTick:tick});legacyCosts.clear();
-        emit('perception:producer_cost',{botId:'all',producer:'perception-shadow',scope:'shadow',providerReads:costAcc.providerReads,ddaSteps:costAcc.ddaSteps,rays:0,ms:Math.round(costAcc.ms),cellWrites:costAcc.cellWrites,frontierVisits:costAcc.frontierVisits,workUnits:costAcc.workUnits,sampleTick:tick});
-        costAcc={providerReads:0,ddaSteps:0,cellWrites:0,frontierVisits:0,workUnits:0,ms:0};costWindowStart=tick;
+      }finally{
+        budget.setTimeGate(null);
+        const elapsed=Math.max(0,clock()-pumpStart);
+        timeCreditMs-=elapsed;
+        const st=budget.stats();
+        costAcc.providerReads+=st.providerReads;costAcc.ddaSteps+=st.ddaSteps;costAcc.cellWrites+=st.cellWrites;costAcc.frontierVisits+=st.frontierVisits;costAcc.workUnits+=st.workUnits;costAcc.ms+=elapsed;
+        if(costWindowStart===null)costWindowStart=tick;
+        if(tick-costWindowStart>=19){
+          const average=costAcc.ms/20;
+          if(average>SHADOW_ADAPT_UP_MS_PER_TICK){level=Math.min(SHADOW_ADAPT_LEVELS.length-1,level+1);calmWindows=0;}
+          else if(average<SHADOW_ADAPT_DOWN_MS_PER_TICK){
+            calmWindows++;
+            if(calmWindows>=SHADOW_ADAPT_DOWN_WINDOWS){level=Math.max(0,level-1);calmWindows=0;}
+          }else calmWindows=0;
+          for(const c of legacyCosts.values())emit('perception:producer_cost',{...c,sampleTick:tick});legacyCosts.clear();
+          emit('perception:producer_cost',{botId:'all',producer:'perception-shadow',scope:'shadow',level,timeCreditMs:Math.round(timeCreditMs),timeSliceMs:slice,providerReads:costAcc.providerReads,ddaSteps:costAcc.ddaSteps,rays:0,ms:Math.round(costAcc.ms),cellWrites:costAcc.cellWrites,frontierVisits:costAcc.frontierVisits,workUnits:costAcc.workUnits,sampleTick:tick});
+          costAcc={providerReads:0,ddaSteps:0,cellWrites:0,frontierVisits:0,workUnits:0,ms:0};costWindowStart=tick;
+        }
       }
     }
   };
