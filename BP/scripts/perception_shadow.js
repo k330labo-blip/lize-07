@@ -37,7 +37,7 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
   let level=0,calmWindows=0,timeCreditMs=SHADOW_TIME_CREDIT_CAP_MS,lastPumpTick=null;
   function state(bot,r,tick){
     let s=states.get(bot.id);
-    if(!s){s={bot,r,epoch:0,task:null,leg:null,dimension:null,queue:new Map(),adapter:createObservationAdapter({budget,emit,clock}),rr:0,frontier:{scan:null,scanVersion:-1,counts:null,exhausted:false,coverageLost:false,signature:null}};states.set(bot.id,s);}
+    if(!s){s={bot,r,epoch:0,task:null,leg:null,dimension:null,queue:new Map(),adapter:createObservationAdapter({budget,emit,clock,onRecord:(request,rec)=>{const session=s.r.gather?.active;if(session&&session.accepts(request.gatherIdentity)){session.expose(rec.kind||'cell',`${rec.cell.x},${rec.cell.y},${rec.cell.z}`,request.gatherIdentity);if(session.requests.has(request.requestId)||session.requests.size<session.seenLimit)session.requests.set(request.requestId,{requestId:request.requestId,status:request.status,epoch:session.epoch});}}}),rr:0,frontier:{scan:null,scanVersion:-1,counts:null,exhausted:false,coverageLost:false,signature:null}};states.set(bot.id,s);}
     const task=r.mission||r.longtask||null,leg=r.mineLeg||null;
     if(s.task!==task||s.leg!==leg||s.dimension!==bot.dimension.id){
       s.epoch++;s.task=task;s.leg=leg;s.dimension=bot.dimension.id;
@@ -67,7 +67,7 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
     const s=state(bot,r,tick);revision=revision??s.revision??0;const localKey=`${producer}:view`;
     let q=s.queue.get(localKey);
     if(q){q.legacyAccepted=legacyAccepted;q.legacyFrontier=legacyFrontier;q.point=point;q.legacyYawProvided=legacyYawProvided;q.request.revision=revision;q.decisionPose=pose(bot,q.request.requestId,tick);return q.request.requestId;}
-    const request=s.adapter.request({...s.context,localKey,producer,revision,target:{kind:'exploration-direction',basis:'current-eye'},distance:24},tick);
+    const gs=s.r.gather?.active;const request=s.adapter.request({...s.context,gatherIdentity:gs?{orderId:gs.orderId,epoch:gs.epoch,dimension:gs.dimension}:null,localKey,producer,revision,target:{kind:'exploration-direction',basis:'current-eye'},distance:24},tick);
     if(!request){emit('perception:shadow_diff',{...s.context,producer,legacyAccepted,newState:'UNKNOWN',reason:'queue-full'});return null;}
     q={request,decisionPose:pose(bot,request.requestId,tick),legacyAccepted,legacyFrontier,legacyYawProvided,point,lastResult:null,poseKey:null,addedTick:tick,sampledPose:null,sampledRevision:null,lastSampleTick:-Infinity,diffSig:null,dirLevel:null};s.queue.set(localKey,q);return request.requestId;
   }

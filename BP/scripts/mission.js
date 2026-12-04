@@ -226,6 +226,7 @@ function isFrozenObs(obs) {
   return obs?.invKnown === false || obs?.dangerKnown === false || obs?.targetKnown === false || obs?.posKnown === false;
 }
 function trackStall(m, s, obs) {
+  if (s.type === "gather_block" && obs?.gatherSessionOwned === true) return false;
   if (isFrozenObs(obs)) {
     // A09-FROZEN-ROUTE (cycle1133): 恒常凍結にも単調な累計上限を持たせ、経路系の無出口を解消する (region/WITHDRAW と同型)。
     // リセットは進捗認定点 (have 増加 / WITHDRAW 接近) でのみ行い、Known 1回では戻さない (フラッピング対策)。
@@ -391,7 +392,7 @@ function withdrawDirective(m, s, obs) {
   // リセットは trackStall の進捗認定点 (have 増加 / WITHDRAW EPS 接近) でのみ行う。
   if (isFrozenObs(obs)) {
     s.wdFrozenObs = (s.wdFrozenObs || 0) + 1;
-    if (s.wdFrozenObs > REGION_STALL_LIMIT) { s.wdFrozenObs = 0; return suspend(m, "no_progress"); }
+    if (!(s.type === "gather_block" && obs?.gatherSessionOwned === true) && s.wdFrozenObs > REGION_STALL_LIMIT) { s.wdFrozenObs = 0; return suspend(m, "no_progress"); }
   }
   // 明示 trackStall: withdraw で早期 return すると探索拡大側の trackStall に到達せず終了保証が消えるため、ここで1回だけ数える
   if (trackStall(m, s, obs)) {
@@ -427,7 +428,7 @@ function searchDirective(m, s, obs, reason) {
     if (typeof s.have === "number" && s.have > (s.regionLastHave ?? -1)) { s.regionObs = 0; s.regionFrozenObs = 0; s.regionTotalObs = 0; }
     s.regionLastHave = typeof s.have === "number" ? s.have : (s.regionLastHave ?? 0);
     s.regionTotalObs = (s.regionTotalObs || 0) + 1;
-    if (s.regionTotalObs > REGION_TOTAL_LIMIT) { s.regionTotalObs = 0; return null; }
+    if (!(s.type === "gather_block" && obs?.gatherSessionOwned === true) && s.regionTotalObs > REGION_TOTAL_LIMIT) { s.regionTotalObs = 0; return null; }
     // cycle0753: Known な region 探索は 49 区画で 1,900 観測を正当に超える (digdown 契約テストが
     // 「探索が続く」ことを固定) ため観測数では見切らない。出口は main 側 searchExhausted が担う。
     // ただし情報ゼロ (target/pos が unknown) の凍結が恒常化した場合は下の累計上限で見切る。
@@ -436,7 +437,7 @@ function searchDirective(m, s, obs, reason) {
     } else {
       // cycle0753-a01 B'/B'': 凍結が恒常化すると regionObs が永遠に進まず無出口になるため、凍結観測にも同型の累計上限を付ける
       s.regionFrozenObs = (s.regionFrozenObs || 0) + 1;
-      if (s.regionFrozenObs > REGION_STALL_LIMIT) { s.regionFrozenObs = 0; return null; }
+      if (!(s.type === "gather_block" && obs?.gatherSessionOwned === true) && s.regionFrozenObs > REGION_STALL_LIMIT) { s.regionFrozenObs = 0; return null; }
     }
     return { action: "move", target: { type: "search", center: s.searchCenter || null, dim: obs.dim || null, regionMode: true }, reason, step: s.type, missionStatus: m.status };
   }
@@ -453,7 +454,7 @@ function searchDirective(m, s, obs, reason) {
       // cycle1603 S-1-NULLPOS: pos が測れない観測では wpObs が進まず無出口だったため、
       // region 経路と同型の単調凍結上限を付ける (リセットは pos が読めた観測でのみ)。
       s.searchFrozenObs = (s.searchFrozenObs || 0) + 1;
-      if (s.searchFrozenObs > REGION_STALL_LIMIT) { s.searchFrozenObs = 0; return null; }
+      if (!(s.type === "gather_block" && obs?.gatherSessionOwned === true) && s.searchFrozenObs > REGION_STALL_LIMIT) { s.searchFrozenObs = 0; return null; }
       return { action: "move", target: { type: "search", center: c, dim: obs.dim || null, radius, wp: null }, reason, step: s.type, missionStatus: m.status };
     }
     s.searchFrozenObs = 0;
@@ -511,7 +512,7 @@ export function advance(mission, observation) {
       if (hostile) return hostile;
       // 本ステップ（side_collect 自身でない）作業中は寄り道を差し込む
       if (s.type !== "side_collect") { const side = sideDirective(m, obs); if (side) return side; if (!obs.foundSide) m.sideStreak = 0; } // 到達可能性監査 (cycle1518-a09 + cycle0423-a14): 機会提示中の遮断観測では消さない (自己消去防止) が、機会が無い観測では枯渇後も含めて再充填する (旧形は < SIDE_BUDGET 条件のため枯渇からの復帰が構造的に到達不能だった)
-      if (obs.searchExhausted && obs.searchReason) return suspend(m, obs.searchReason); if (obs.foundTarget) {
+      if (obs.searchExhausted && obs.searchReason && !(s.type === "gather_block" && obs.gatherSessionOwned === true)) return suspend(m, obs.searchReason); if (obs.foundTarget) {
         s.seen = true; s.lostObs = 0;
         // cycle0710: この分岐は従来 trackStall を経由せず無出口だった。1回だけ呼び累計上限を効かせる
         const progressed = s.have > (s.lastHave || 0);
@@ -538,7 +539,7 @@ export function advance(mission, observation) {
           const hd = searchDirective(m, s, obs, "search_hold_unknown");
           if (hd) return hd;
           if (obs?.mineLegReady && s.type === "gather_block") return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status }; // DIG-NO-SUSPEND-01 (v0.5.308): 潜行 leg が用意されていれば保留せず潜る (「保留しました」→潜行の不可解な告知を出さない)
-          return suspend(m, obs?.searchReason || "target_not_found");
+          if (s.type === "gather_block" && obs?.gatherSessionOwned === true) return { action: "dig", target: s.target, reason: "gather_supervised", step: s.type, missionStatus: m.status }; return suspend(m, obs?.searchReason || "target_not_found");
         }
       } else s.unknownObs = 0;
       // 見つからない → 巡回しながら外へ広げる (v0.4.66: 段の進みは巡回点ベース。探索中は停滞に数えない)
@@ -552,7 +553,7 @@ export function advance(mission, observation) {
       if (sd) return sd;
       if (obs?.canDigDown && s.type === "gather_block") return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status };
       if (obs?.mineLegReady && s.type === "gather_block") return { action: "dig", target: s.target, reason: "dig_down", step: s.type, missionStatus: m.status }; // DIG-NO-SUSPEND-01 (v0.5.308)
-      return suspend(m, obs?.searchReason || "target_not_found"); // 全段の輪を回り終えても無かった
+      if (s.type === "gather_block" && obs?.gatherSessionOwned === true) return { action: "dig", target: s.target, reason: "gather_supervised", step: s.type, missionStatus: m.status }; return suspend(m, obs?.searchReason || "target_not_found"); // 全段の輪を回り終えても無かった
     }
     case "return": {
       if (obs.atReturn || num(obs.nearestDist, -1) >= 0 && num(obs.nearestDist, -1) <= 2.5) {

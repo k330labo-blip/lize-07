@@ -1,4 +1,4 @@
-import { createPerceptionShadow } from "./perception_shadow.js"; import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
+import { GatherSession, GatherSupervisor, endGatherOrder as endGatherSession, ownsGatherLeg } from "./gather_session.js"; import { createWorldPersist, mirrorWorldShards, writeBotShards } from "./persist_world.js"; import { createEventLog } from "./event_log.js"; import { savedValueMatches, remainingSavedItem } from "./recall_math.js"; import { createPerceptionShadow } from "./perception_shadow.js"; import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
 // 脳: brain/all.js の意思決定表を10tickごとに評価し、移動と発話を別レイヤーで実行する
 // v0.4.x: 指示ミッション・長期自律タスク（分解＋技術ツリー＋ブランチマイニング）・飛行・建築・工場設計・装備・会話調停を統合
 // 永続化: エンティティDP（持ち主/モード/拠点/好感度/累計/注文/ミッション）とワールドDP（死亡地点/回収時の所持品）
@@ -205,17 +205,17 @@ const bots = new Map(); // botId -> runtime
 const ownerRt = new Map(); // playerId -> {breakAt, placeAt, spawnAt, lastDay}
 let tick = 0;
 
-const dp = (e, k, fb) => { try { const v = e.getDynamicProperty(k); return v === undefined ? fb : v; } catch (err) { noteFail(e, "dp:" + k, err); return fb; } };
-const dps = (e, k, v) => { try { e.setDynamicProperty(k, v); } catch (err) { noteFail(e, "dps:" + k, err); } };
+const dp = (e, k, fb) => { try { const v = worldPersist.handles(k) ? worldPersist.read(e, k, fb) : e.getDynamicProperty(k); return v === undefined ? fb : v; } catch (err) { noteFail(e, "dp:" + k, err); return fb; } };
+const dps = (e, k, v) => { try { if (worldPersist.handles(k)) return worldPersist.write(e, k, v); e.setDynamicProperty(k, v); } catch (err) { noteFail(e, "dps:" + k, err); } };
 // E-01 (cycle1722): 条件保留の保存・消去はこの2本に集約する (メモリと DP を必ず同時に更新し、片方だけ残して復活・消失させない)
 function setPendingCondition(bot, r, pend) { try { const n = normalizePendingCondition(pend); r.pendingConditionOrder = n || pend; dps(bot, "cb_pending_condition", serializePendingCondition(pend)); } catch {} } // A01 R-1: メモリ側も保存形 (正規化済み) に揃え、往復で形が変わらないようにする
 function clearPendingCondition(bot, r) { try { r.pendingConditionOrder = null; dps(bot, "cb_pending_condition", ""); } catch {} } // A01 R-3: メモリが既に null でも DP 残骸を必ず掃除する
 // 失敗の可視化（v0.4.1）: 握り潰す代わりに記録する。本人の文脈（c.x.lastFail）と状態表示に戻し、
 // 開発中は [LIZE DEBUG] ログも残す（同じ失敗は初回3回＋20回ごとだけ出してログを埋めない）。
-const failStats = { total: 0, byWhere: {} };
+const eventLog = createEventLog({emit: line => console.warn(line), enabled: () => LIZE_DEBUG_ALL || LIZE_DEBUG, all: () => LIZE_DEBUG_ALL}); let eventSumTick = 0; const failStats = { total: 0, byWhere: {} };
 // cycle0955 (Phase4): fail 文脈 snap 受け渡し (記録のみ、x は材料が無いため null のまま)
 function noteFail(bot, where, err, opts) {
-  failStats.total++; failStats.byWhere[where] = (failStats.byWhere[where] || 0) + 1;
+  if (!opts?.eventCounted) eventLog.ev(where); failStats.total++; failStats.byWhere[where] = (failStats.byWhere[where] || 0) + 1;
   const msg = err && err.message ? String(err.message).slice(0, 120) : String(err || "");
   const r = bot ? bots.get(bot.id) : null;
   if (r) { r.failCount = (r.failCount || 0) + 1; r.lastFail = { where, msg, at: Date.now() }; (r.failLog = r.failLog || []).push(r.lastFail); if (r.failLog.length > 20) r.failLog.shift(); try { r.trace?.recordFail({ where, msg }, { g: r.goal ?? null, p: mapPlanEvent(r.lastPlan, r.lastGoal)?.p ?? null, a: r.lastAction?.act ?? null }); } catch {} try { if (r.failAgg) recordNote(r.failAgg, where, msg, Date.now()); } catch {} try { if (r.expStore && !opts?.expDone) { const er = buildExpFromNoteFail(where, msg, { at: Date.now(), pack: VERSION }); if (er) addExpRecord(r.expStore, er); } } catch {} } // 6-ML: fail軸の記録 (内部キーはモジュール側で落ちる)
@@ -225,13 +225,13 @@ function noteFail(bot, where, err, opts) {
 // 失敗の集計は noteFail へ一本化し、last* は直近結果の射影に留める (a17/a20 裁定)。
 // Phase2 lastAction (v0.4.9): 既存 r.last* を正として維持し、その正規化ミラーを r.lastAction へ追加記録するだけ (挙動不変、読み手は Phase 4)。
 // Phase4 failAgg S3b (v0.4.77): 永続化の dirty 判定はスナップショット比較 (総数3件+両テーブル件数)。
-// serialize は flush 時のみ (tick 経路では行わない)。gen は成否判定が構造的に不可能なため前進させる
-// (書けていなければ復元側が世代/ハッシュ不一致で空開始に倒れる。cycle0238-a04 §4-2)。
+// serialize は flush 時のみ (tick 経路では行わない)。P1: world/bot の照合成功後のみ gen/snap を前進させる
+// シャードを先に書き metadata を最後に commit。途中失敗は dirty を保ち再試行する。
 function failAggSnapshot(r) { try { const a = r && r.failAgg; if (!a) return ""; return [a.actionTotal | 0, a.actionFail | 0, a.noteTotal | 0, Object.keys(a.byReason || {}).length, Object.keys(a.byWhere || {}).length].join("|"); } catch { return ""; } }
-function flushFailAgg(bot, r) { try { if (!bot || !r || !r.failAgg) return; const snap = failAggSnapshot(r); if (!snap || snap === r.failAggSnap) return; const gen = (Number.isInteger(r.failAggGen) ? r.failAggGen : 0) + 1; const out = serializeFailAggShards(r.failAgg, { gen }); if (!out) return; const plan = planShardWrites(r.failAggWrites, out.writes); for (const k of plan.del) dps(bot, k, ""); for (const [k, v] of Object.entries(plan.set)) if (k !== "cb_failagg") dps(bot, k, v); if (plan.set["cb_failagg"]) dps(bot, "cb_failagg", plan.set["cb_failagg"]); r.failAggGen = gen; r.failAggWrites = out.writes; r.failAggSnap = snap; } catch {} }
+function flushFailAgg(bot, r) { try { if (!bot || !r || !r.failAgg) return; const snap = failAggSnapshot(r); if (!snap || snap === r.failAggSnap) return; const gen = (Number.isInteger(r.failAggGen) ? r.failAggGen : 0) + 1; const out = serializeFailAggShards(r.failAgg, { gen }); if (!out) return; if (!persistShardMirror(bot, "cb_failagg", out.writes)) return; if (!persistBotShards(bot, "cb_failagg", out.writes, r.failAggWrites)) return; r.failAggGen = gen; r.failAggWrites = out.writes; r.failAggSnap = snap; } catch {} }
 // 6-ML (cycle0710): exp 永続化。failAgg と同型 (dirty は件数+バイト数の簡易スナップショット比較、保存失敗で noteFail を呼ばない=再帰防止)
 function expSnapshot(r) { try { const st = r && r.expStore; if (!st) return ""; return [st.items.length, expBytes(st)].join("|"); } catch { return ""; } }
-function flushExp(bot, r) { try { if (!bot || !r || !r.expStore) return; const snap = expSnapshot(r); if (!snap || snap === r.expSnap) return; const gen = (Number.isInteger(r.expGen) ? r.expGen : 0) + 1; const out = serializeExpStore(r.expStore, { gen }); if (!out) return; const prev = r.expWrites || {}; for (const k of Object.keys(prev)) if (!(k in out.writes)) { try { bot.setDynamicProperty(k, ""); } catch {} } for (const [k, v] of Object.entries(out.writes)) if (k !== "cb_exp") { try { bot.setDynamicProperty(k, v); } catch {} } if (out.writes["cb_exp"]) { try { bot.setDynamicProperty("cb_exp", out.writes["cb_exp"]); } catch {} } r.expGen = gen; r.expWrites = out.writes; r.expSnap = snap; } catch {} }
+function flushExp(bot, r) { try { if (!bot || !r || !r.expStore) return; const snap = expSnapshot(r); if (!snap || snap === r.expSnap) return; const gen = (Number.isInteger(r.expGen) ? r.expGen : 0) + 1; const out = serializeExpStore(r.expStore, { gen }); if (!out) return; if (!persistShardMirror(bot, "cb_exp", out.writes)) return; if (!persistBotShards(bot, "cb_exp", out.writes, r.expWrites)) return; r.expGen = gen; r.expWrites = out.writes; r.expSnap = snap; } catch {} }
 function commitLastAction(r, rec) { try { if (!r || !rec) return; r.actionSeq = (r.actionSeq || 0) + 1; r.lastAction = { act: rec.act || null, ok: !!rec.ok, reason: rec.reason || null, item: rec.item || null, at: rec.at || Date.now(), seq: r.actionSeq }; try { const trec = { k: "result", a: rec.act || null, r: rec.ok ? "ok" : "ng" }; if (!rec.ok && typeof rec.reason === "string" && rec.reason) trec.fr = { w: rec.act || null, m: rec.reason }; r.trace?.record(trec); } catch {} try { if (r.failAgg) recordAction(r.failAgg, rec, r.actionSeq); } catch {} try { if (r.expStore) { const er = buildExpFromCommit(rec, expCtxOf(r, rec, { pack: VERSION })); if (er) addExpRecord(r.expStore, er); } } catch {} } catch {} } // 6-ML: result軸の記録 (戻り値は使わない)
 // 6-ML U4 (cyc2364 A17再整形): MOVE の終端記録 (記録のみ・挙動不変)。到着=成功は目標座標キーで1回だけ、例外=失敗は同一目標+理由で5秒間引き。ground 委譲は in_progress であり失敗として記録しない。
 function recordMoveExp(r, outcome, via) {
@@ -262,7 +262,7 @@ function recordStore(r, kind, res) { try { const moved = res?.moved || 0; const 
   r.lastStore = { act: "STORE", kind, ok: moved > 0 || !failed, reason: moved === 0 && failed ? "INVENTORY_FULL" : null, moved, partial, detail: { empty: moved === 0 && !failed, partial, side: moved === 0 && failed ? "target" : null }, at: Date.now() }; commitLastAction(r, r.lastStore); } catch {} }
 function recordWithdraw(bot, r, res) { try { const d = res?.detail || {}; r.lastWithdraw = { act: "WITHDRAW", ok: !!res?.ok, reason: res?.reason || null, taken: d.taken || 0, partial: !!d.partial, item: d.item || null, at: Date.now() }; commitLastAction(r, r.lastWithdraw); if (res && !res.ok && res.reason) noteFail(bot, "bts_withdraw:" + String(res.reason).toLowerCase(), new Error("withdraw failed: " + res.reason), {expDone: true}); } catch {} }
 const wdp = (k, fb) => { try { const v = world.getDynamicProperty(k); return v === undefined ? fb : v; } catch { return fb; } };
-const wdps = (k, v) => { try { world.setDynamicProperty(k, v); } catch {} };
+const wdps = (k, v) => { try { world.setDynamicProperty(k, v); } catch {} }; const worldPersist = createWorldPersist({ getWorld: k => world.getDynamicProperty(k), setWorld: (k,v) => world.setDynamicProperty(k,v), getBot: (b,k) => b.getDynamicProperty(k), setBot: (b,k,v) => b.setDynamicProperty(k,v) });
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
 
@@ -286,7 +286,7 @@ function findBotEntity(ownerId, force = false) {
   return null;
 }
 function invOf(e) { try { return e.getComponent("minecraft:inventory")?.container; } catch { return null; } }
-function hpOf(e) { try { const h = e.getComponent("minecraft:health"); return { cur: h.currentValue, max: h.effectiveMax || h.maxValue || 20 }; } catch { return { cur: 20, max: 20 }; } }
+function hpOf(e) { try { const h = e.getComponent("minecraft:health"); return { cur: h.currentValue, max: h.effectiveMax || h.maxValue || 20, known: Number.isFinite(h.currentValue) }; } catch { return { cur: 20, max: 20, known: false }; } }
 // RR-05 (cycle1303): 実測できた HP だけを返す。再開判定は未実測 (UNKNOWN) を満タンと読まない
 function hpOfMeasured(e) { try { const h = e.getComponent("minecraft:health"); if (!h) return null; const cur = h.currentValue, max = h.effectiveMax || h.maxValue || 20; if (!Number.isFinite(cur) || !Number.isFinite(max) || max <= 0) return null; return { cur, max }; } catch { return null; } }
 const SUSPEND_RESUME_WAIT_MS = 180000;
@@ -296,7 +296,7 @@ const F1_NO_PROGRESS_RESUME_LIMIT = 3; const F1_NO_PROGRESS_MS = 240000; // PERS
 const F1_SUSPEND_TOTAL_BACKSTOP = 120; // PERSIST-01: 30→120 // cycle0033 F1: backstop via persisted suspendCount // RR-05: cannot_recover の回復待ち上限 (出口のない恒久 suspended を作らない)
 // RR-05 (cycle1303): cannot_recover で suspended な mission の再開/待ち/期限切れを集約する唯一の担い手。
 // 戻り値: null=対象外 / "resumed"=HP実測で比>=0.5 を確認し再開 / "waiting"=期限内は破棄しない / "expired"=期限超過 (終了掃除は呼び出し側の文脈別)
-function tickSuspendedResume(bot, r) {
+function tickSuspendedResume(bot, r) { if (typeof isOwnedGather === "function" && isOwnedGather(r) && r.mission?.gatherOrderId === r.gather.active.orderId) return "waiting";
   const m = r && r.mission; if (!m || m.status !== "suspended" || (m.suspendReason !== "cannot_recover" && m.suspendReason !== "inv_unreadable")) return null;
   if (!m.suspendWaitSince || !Number.isFinite(m.suspendWaitSince) || m.suspendWaitSince <= 0 || m.suspendWaitSince > Date.now()) { m.suspendWaitSince = Date.now(); persistMission(bot, r, true); } // cycle1807: 初回設定の瞬間に強制保存する (waiting 経路は保存を呼ばないため) / cycle2311: 未来値・文字列等の異常値は現在時刻へ打ち直す (無検証採用だと期限切れに到達しない)
   if (m.suspendReason === "inv_unreadable") {
@@ -313,7 +313,7 @@ function tickSuspendedResume(bot, r) {
 // suspended になった場合の期限型の出口。tickSuspendedResume のスコープは広げない別担い手。
 // 戻り値: null=対象外 / "waiting"=期限内 (初回は suspendWaitSince を打刻し強制保存) / "expired"=期限超過 (終了掃除は呼び出し側)
 // 再開はしない (停滞カウンタ掃除なしの再開は即再suspendループになるため、終了のみが出口)。
-function tickPlainSuspendExpiry(bot, r) {
+function tickPlainSuspendExpiry(bot, r) { if (typeof isOwnedGather === "function" && isOwnedGather(r) && r.mission?.gatherOrderId === r.gather.active.orderId) return "waiting";
   const m = r && r.mission; if (!m || m.status !== "suspended") return null; if (!PLAIN_SUSPEND_REASONS.has(m.suspendReason) && (m.suspendReason === "cannot_recover" || m.suspendReason === "inv_unreadable" || typeof m.suspendReason !== "string" || !m.suspendReason)) return null; // SUSPEND-REASON-UNKNOWN 形(i): 未知理由 (旧版DP・破損等) にも期限出口を持たせる。再開系2理由は tickSuspendedResume の担当なので対象外のまま
   if (m.order?.legsOnly && (r.longtask || (r.buildPlan && r.buildPlan.stage === "gather"))) return null; // legsOnly は担い手 (長期タスク leg / 建築 gather 相) が実在する間だけ対象外。担い手喪失時は通常の期限出口へ落とす (SUSPEND-LEGSONLY-ORPHAN-01)
   if (!m.suspendWaitSince || !Number.isFinite(m.suspendWaitSince) || m.suspendWaitSince <= 0 || m.suspendWaitSince > Date.now()) { m.suspendWaitSince = Date.now(); persistMission(bot, r, true); }
@@ -323,7 +323,7 @@ function tickPlainSuspendExpiry(bot, r) {
 // PERSIST-01 (v0.5.300→v0.5.301 分離): 単発の「見つからない/進まない/辿り着けない」保留を、45秒おいて探索状態を掃除してから最大3回やり直す。
 // tickPlainSuspendExpiry (期限出口の担い手) は変えず、その手前で呼ぶ別担い手とする。legsOnly (長期タスク・建築の工程) は対象外。
 // 掃除なしの再開は即再保留ループになるため、段階・巡回点・停滞の各カウンタを0へ戻す。上限超過後は従来どおり10分の期限出口へ落ちる。
-function tickPlainRetry(bot, r) {
+function tickPlainRetry(bot, r) { if (typeof isOwnedGather === "function" && isOwnedGather(r) && r.mission?.gatherOrderId === r.gather.active.orderId) return "waiting";
   const m = r && r.mission; if (!m || m.status !== "suspended" || m.order?.legsOnly) return null;
   if (!m.suspendWaitSince || !Number.isFinite(m.suspendWaitSince)) return null; // 打刻は tickPlainSuspendExpiry が担う
   if (PLAIN_RETRY_REASONS.has(m.suspendReason) && (m.plainRetries || 0) < PLAIN_RETRY_MAX && Date.now() - m.suspendWaitSince > PLAIN_RETRY_WAIT_MS) {
@@ -470,7 +470,7 @@ function rt(bot) {
       } else r.longtask = null;
     } catch { r.longtask = null; }
   }
-  return r;
+  if (typeof restoreGather === "function") restoreGather(bot, r); return r;
 }
 function stats(bot) { try { const p = JSON.parse(dp(bot, "cb_stats", "{}")); const a = acceptPersistObject(p); if (a.status === "future" || a.status === "invalid") return {}; const { v: _v, ...rest } = p; return rest; } catch { return {}; } } // PERSIST 2a: 旧形受理・未来版/非オブジェクトは {} へ
 function saveStats(bot, s) { dps(bot, "cb_stats", JSON.stringify(stampPersistVersion(s))); } // PERSIST 2a: v:1 付与 (遅延移行)
@@ -591,7 +591,7 @@ function buildContext(bot, owner) {
     drops: { count: 0, nearestDist: -1, valuableDist: -1, foodDist: -1, ownerDroppedDist: -1 },
     home: { registered: !!home, chestFull: false, chestMissing: false, dist: homeDist, dimensionSame: homeSameDim, depositBlocked }, // cycle0740 deposit P2
     flags: { warnOk: true, justDelivered: !!r.justDelivered, justDeposited: !!r.justDeposited, bond: dp(bot, "cb_bond", 30), trust: dp(bot, "cb_trust", 30) },
-    x: {},
+    x: { hpKnown: bHp.known === true },
   };
   // インベントリ集計
   const cont = invOf(bot);
@@ -1147,7 +1147,7 @@ function execArrive(bot, owner, rule, ctx, scan) {
       const cont = invOf(bot); let stack = null; try { stack = item.getComponent("minecraft:item")?.itemStack; } catch {}
       if (cont && stack) {
         const rest = cont.addItem(stack);
-        if (!rest) { try { item.remove(); } catch {} const st = stats(bot); st.pickup = (st.pickup || 0) + stack.amount; saveStats(bot, st); recordTake(r, "execArrive", { ok: true, taken: stack.amount, item: stack.typeId }); noteInspectPickup(bot, r, ctx, stack.typeId); /* POLISH-SND-PICKUP-01 (cycle0710) */ try { if (!r.sfxState) r.sfxState = createSfxState(); sfxPickup(r.sfxState, bot.dimension, bot.location, Date.now()); } catch {} if (Math.random() < 0.5) say(owner, bot, genSpeech({ say: { item: nameOfItem(stack.typeId), count: stack.amount }, drops: { count: ctx.drops.count }, flags: { bond: dp(bot, "cb_bond", 30) }, x: {} }, "pickup_report"));
+        if (!rest) { try { item.remove(); } catch {} const st = stats(bot); st.pickup = (st.pickup || 0) + stack.amount; if (r.gather?.active?.item === stack.typeId) r.gather.active.collected(stack.amount); saveStats(bot, st); recordTake(r, "execArrive", { ok: true, taken: stack.amount, item: stack.typeId }); noteInspectPickup(bot, r, ctx, stack.typeId); /* POLISH-SND-PICKUP-01 (cycle0710) */ try { if (!r.sfxState) r.sfxState = createSfxState(); sfxPickup(r.sfxState, bot.dimension, bot.location, Date.now()); } catch {} if (Math.random() < 0.5) say(owner, bot, genSpeech({ say: { item: nameOfItem(stack.typeId), count: stack.amount }, drops: { count: ctx.drops.count }, flags: { bond: dp(bot, "cb_bond", 30) }, x: {} }, "pickup_report"));
         else sayFromCategory(owner, bot, isValuable(stack.typeId) ? "pickup_valuable" : "pickup_done"); }
         else if (rest.amount < stack.amount) { try { item.remove(); bot.dimension.spawnItem(rest, item.location); } catch {} recordTake(r, "execArrive", { ok: true, taken: stack.amount - rest.amount, partial: true, item: stack.typeId }); }
         else { recordTake(r, "execArrive", { ok: false, reason: "INVENTORY_FULL", item: stack.typeId }); noteTakeFull(bot, r, String(item.id) + ":" + stack.typeId, stack.typeId); noteTakeBan(r, item.id, stack.typeId); }
@@ -2183,7 +2183,7 @@ function clearPathAhead(bot, r, blocked) {
   }
 }
 // v0.4.70: 体 (模擬プレイヤー) の管理
-const bodies = createBodyManager(mcGametest, mcServer, { noteFail: (bot, where, err) => noteFail(bot, where, err) });
+const bodies = createBodyManager(mcGametest, mcServer, { countEvent: where => eventLog.ev(where), noteFail: (bot, where, err, opts) => noteFail(bot, where, err, opts) });
 if (!bodies.available) console.warn("[LIZE] SIMMOVE unavailable. Surface movement stopped. Enable Beta APIs.");
 system.run(() => bodies.cleanup());
 system.runInterval(() => bodies.cleanup(), 100);
@@ -3630,7 +3630,7 @@ function applyRequestedTool(bot, owner, r, tool) {
   } catch {}
   return res;
 }
-function startMission(bot, owner, r, mo, announce = true, opts = {}) {
+function startMission(bot, owner, r, mo, announce = true, opts = {}) { if (!mo.legsOnly && !opts.noLongTask && typeof prepareGatherOrder === "function" && !prepareGatherOrder(bot, owner, r)) return null;
   // Phase5 読み手R1 (cycle2006): セッション禁止を入口でマージする。主対象自体が禁止なら leg でない注文は立てない (legsOnly は decomposer 側の完全一致除外に任せる) try { r.amountCapNote = null; } catch {}
   const baseFb579 = Array.isArray(mo.constraints?.forbiddenTargets) ? [...mo.constraints.forbiddenTargets] : []; // v0.5.79: 注文由来の禁止 (base) を merge 前に固定。セッション由来分は毎tick再計算で出し入れする
   try { const mg = mergeSessionForbids(r.sessionForbids, mo); if (mg.mo) mo = mg.mo; if (mg.blocked) { if (announce || mo.legsOnly) say(owner, bot, `その対象は、しないと約束しています。${nameOfItem(mo.target)}は対象にしません`, true); return null; } } catch {} // cycle0117 G2: legsOnly も入口で止める (出口は呼び出し側A/Bに配線済み)
@@ -3707,7 +3707,7 @@ function startMission(bot, owner, r, mo, announce = true, opts = {}) {
 }
 // Phase3 stale是正 F2 (v0.4.22, cycle1301 A05/A16): ミッション終了・差替時に計画系レコードを無効化する。残留した allow を将来の読み手が使う事故を防ぐ (記録の掃除のみ、分岐には使わない)。
 function clearPlanRecords(r) { try { r.planRunner?.cancelCurrent("superseded"); } catch {} try { r.toolNeed = null; r.lastPlan = null; r.lastPlanGate = null; r.lastPlanGateP3 = null; r.lastPlanRevalP4 = null; r.lastPlanGateUnified = null; r.lastPlanRevalFull = null; r.lastPlanRevalAdopt = null; r.lastPlanRevalFullAdopt = null; r.lastPlanGateUnifiedAdopt = null; r.lastGoal = null; r.lastGoalRead = null; r.inspectMovePending = null; r.lastPlanInspect = null; r.inspectReturn = null; r.lastInspectReturnUsed = null; r.inspect2c = null; r.lastInspectCandidate = null; r.lastPlanAt = 0; r.planAdoptSeen = null; r.planAdoptShieldUsedFor = null; r.planHandoverUsedFor = null; r.lastPlanHandover = null; r.lastPlanAdoptEffect = null; r.tracePlanSeen = null; r.traceActSeen = null; } catch {} }
-function finishMission(bot, owner, r) {
+function finishMission(bot, owner, r) { if (typeof gatherMissionExit === "function" && !gatherMissionExit(bot, owner, r, "complete")) return false;
   const finishedLegOnly = !!r.mission?.order?.legsOnly; // GEARSET-LEG-CHAIN-01 (v0.5.269): 長期タスクの工程ミッション完了では一式の次部位を始めない
   const prevWin = r.mission?.order?.constraints?.window || null; // WINDOW-END-CHAINPHASE-SCOPE-01 (cyc2432): mission を畳む前に window を捕捉し、次部位へ継承する
   r.mission = null; clearPlanRecords(r);
@@ -3739,7 +3739,7 @@ function finishMission(bot, owner, r) {
   try { if (r.mineLeg?.plain) { r.mineLeg = null; r.spiral = null; } r.plainDigMission = null; r.plainDigFoldedFor = null; } catch {} // PLAIN-DIG-DOWN-01: 単発の潜行 leg を畳む (次の指示は startMission 側でも掃除する)
   persistMission(bot, r, true);
   dps(bot, "cb_order", ""); if (typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, !finishedLegOnly && !r.longtask, true, "mission", ""); // v0.5.325 §2: 製作の終わりを見張りへ渡す
-  if (r.buildPlan && r.buildPlan.stage === "gather") advanceBuildGather(bot, owner, r);
+  if (r.buildPlan && r.buildPlan.stage === "gather") advanceBuildGather(bot, owner, r); if (typeof eventLog !== "undefined") eventLog.sumLine();
 }
 // BLD1621-04 (cycle1640): gather 中の集めミッションが完了以外の形で消えた時に buildPlan を畳む (孤児化防止)。同一性確認つき。
 function foldGatherBuildPlan(bot, owner, r, reason, dyingMission) {
@@ -3789,7 +3789,7 @@ function refreshWarehouseCandidates(bot, r) {
     return 0;
   } catch { return 0; }
 }
-function startLongTask(bot, owner, r, mo, plan, announce = true) {
+function startLongTask(bot, owner, r, mo, plan, announce = true) { if (typeof prepareGatherOrder === "function" && !prepareGatherOrder(bot,owner,r)) return false;
   const ltName = (plan.target.name && !String(plan.target.name).includes(":")) ? plan.target.name : (mo.name || lname(plan.target.item)); // v0.4.67(外部): ID のまま表示しない
   r.longtask = { target: plan.target.item, name: ltName, amount: plan.target.count, legs: plan.legs, fallbackLegs: Array.isArray(plan.fallbackLegs) ? plan.fallbackLegs : null, legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", initiative: !!mo.initiative, keepResult: !!mo.keepResult, setParts: Array.isArray(mo.setParts) ? mo.setParts : null, hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], startedAt: Date.now(), baseForbiddenTargets: Array.isArray(mo.baseForbiddenTargets) ? mo.baseForbiddenTargets : null, tool: mo.tool ?? null, placement: mo.placement ?? null, window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null }; // 0-C4 (cyc2020): 長期タスクでも道具指定・設置位置を保持する (従来は脱落していた) / WINDOW-END-LONGTASK-SCOPE-01 (cyc2426): window 写しも保持する (saveLongTask の JSON 永続化に同梱され DP 往復でも落ちない)
   r.dialogDraft = null; r.dialogRetreat = null; r.longtask.dialogPolicy = mo.dialogPolicy ?? null; r.mission = null; clearPlanRecords(r); r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
@@ -3935,7 +3935,7 @@ if (b && present(b.typeId)) { (r.localStation ??= {})[need] = { dim: dim.id, x: 
 const SUSTAIN_PIT_DEFAULT_DEPTH = -58; // SUSTAIN-PIT-01: 指定が無ければ岩盤の手前まで
 const SUSTAIN_BRANCH_DEFAULT_DEPTH = -54, SUSTAIN_BRANCH_LEG_ITEM = "minecraft:diamond_ore";
 // ブランチマイニング：目標深度まで縦穴を掘り、深度では前方を掘り進む。鉱石が見つかれば通常の採取に戻る。
-function tickBranchMine(bot, owner, r, ctx) {
+function tickBranchMine(bot, owner, r, ctx) { if (typeof isOwnedGather === "function" && isOwnedGather(r, r.mineLeg)) { const session = r.gather.active; if (session.status !== "active") return; if (session.relocateRequested) { session.relocateRequested = false; const leg = r.mineLeg || session.leg || session.memory?.leg; if (leg) relocateOreSearch(bot,owner,r,leg,"gather_strategy",1); return; } }
   if (r.excWalk) return; const leg = r.mineLeg; if (!leg) return; // B1: 歩行中は待つ
   // キュー7 (cycle1443): survey ヒント方向 (本関数内に置く: digdown E2E ハーネスが本関数を逐語抽出して評価するため)
   const surveyHintDir = () => {
@@ -4278,7 +4278,7 @@ function tickToolPrepPromote(bot, owner, r) {
     const needTotal = countOfGroup(countInv(bot), mo.target) + remain + sideFold; // leg の need は lt 意味論 (手持ち+不足分、材料不足差し込みの前例)
     const resumeLeg = { type: "gather", item: mo.target, need: needTotal, via: null, yRange: null, depth: mineDepthFor(mo.target), crafts: 0, needs: null, station: null, sideTasks };
     r.longtask = { target: mo.target, name: mo.name || lname(mo.target), amount: mo.amount, legs: [resumeLeg], legIdx: 0, phase: "legs", returnTo: mo.returnTo || "owner", hostiles: mo.constraints?.hostiles || "avoid", forbiddenTargets: mo.constraints?.forbiddenTargets || [], window: mo.constraints?.window ? { raw: mo.constraints.window.raw || "", kind: mo.constraints.window.kind || "" } : null, startedAt: m.startedAt || Date.now(), dialogPolicy: mo.dialogPolicy ?? null, toolRepairs: r.toolPrepTotal || 0, toolPrepFails: r.toolPrepFailTotal || 0 }; // cycle2058: 失敗 streak も昇格を跨いで引き継ぐ
-    r.mission = null; r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
+    if (typeof isOwnedGather === "function" && isOwnedGather(r)) { const session = r.gather.active; r.longtask.gatherTaskId = session.taskId; resumeLeg.gatherOrderId = session.orderId; resumeLeg.gatherLegId = session.legId; session.leg = resumeLeg; } r.mission = null; r.ltLegActive = false; r.mineLeg = null; r.spiral = null;
     persistMission(bot, r, true); saveLongTask(bot, r);
     // toolNeed は消さない: 次 tick の tickLongTask が既存消費点で道具準備 leg を resumeLeg の前へ差し込む
     return true;
@@ -4297,7 +4297,7 @@ function shrinkLegToRemain(leg, have) {
   const needs = {}; for (const [k, v] of Object.entries(leg.needs || {})) needs[k] = Math.round(v * scale);
   return { ...leg, need: crafts * outPer, crafts, needs };
 }
-function tickLongTask(bot, owner, r, ctx) {
+function tickLongTask(bot, owner, r, ctx) { if (typeof gatherTaskHeld === "function" && gatherTaskHeld(r)) return false;
   const lt = r.longtask; if (!lt) return false; if (typeof tickOreLegBudget === "function" && tickOreLegBudget(bot, owner, r, lt)) return true;
   if (lt.waitForStock && Date.now() - (lt.waitForStock.at || 0) > STOCK_WAIT_MAX_MS) { try { noteFail(bot, "longtask:stock_wait_timeout", new Error(String(lt.waitForStock.item))); } catch {} say(owner, bot, `${nameOfItem(lt.waitForStock.item)}が届かなかったので、長期タスクを中断します`, true); lt.waitForStock = null; return abortLongTask(bot, owner, r); } if (lt.userHold || lt.waitForStock) { if (lt.waitForStock && countOfGroup(countInv(bot), lt.waitForStock.item) >= lt.waitForStock.amount) { lt.waitForStock = null; lt.toolPrepFails = 0; r.toolPrepFailTotal = 0; saveLongTask(bot, r); say(owner, bot, "不足していた物を確認できたので、残りの作業を続けます。", true); } if (lt.userHold || lt.waitForStock) { r.target = { ...bot.location }; return !safetyDanger(ctx); } } if (lt.supplyRun && tickSupplyRecovery(bot, owner, r, lt, ctx)) return true; // R-C4-1 (cyc2375): leg が切り替わるたびに指定道具の装備を再適用する読み手 (工程中の持ち替えで外れた場合の復帰)
   try { if (lt.tool && r.toolAppliedLegIdx !== lt.legIdx) { r.toolAppliedLegIdx = lt.legIdx; applyRequestedTool(bot, owner, r, lt.tool); if (r.toolUseNote) r.toolUseNote = null; } } catch {}
@@ -4491,7 +4491,7 @@ function ltInvestFallback(bot, owner, r) {
     if (!leg || !leg.invest) return false;
     const inv = (() => { try { return countInv(bot); } catch { return {}; } })();
     const legs = lt.fallbackLegs.map((l) => ({ ...l })).filter((l) => !(l.type === "craft" && /_(pickaxe|axe|shovel|hoe|sword)$/.test(l.item || "") && countOfGroup(inv, l.item) >= (l.need || 1)));
-    noteFail(bot, "longtask:invest_fallback", new Error(`${leg.type}:${leg.item}`));
+    if (typeof isOwnedGather === "function" && isOwnedGather(r) && !endGatherOrder(bot,owner,r,"replace","tool_fallback")) return false; noteFail(bot, "longtask:invest_fallback", new Error(`${leg.type}:${leg.item}`));
     if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); }
     lt.legs = legs; lt.legIdx = 0; lt.fellBack = true; lt.fallbackLegs = null;
     r.ltLegActive = false; r.mineLeg = null; r.spiral = null; r.f1ProgSnap = null; r.f1NoProgResumes = 0; r.f1ProgAt = 0;
@@ -4500,14 +4500,14 @@ function ltInvestFallback(bot, owner, r) {
     return true;
   } catch { return false; }
 }
-function abortLongTask(bot, owner, r) {
+function abortLongTask(bot, owner, r) { if (typeof gatherMissionExit === "function" && !gatherMissionExit(bot, owner, r, "abort")) return false;
   const _pt = r.pendingAfterTool || null; if (typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, r.longtask && !r.longtask.initiative, false, "longtask_abort", r.lastSay || ""); // v0.5.325 §2
   if (r.mission) { r.mission = null; clearPlanRecords(r); persistMission(bot, r, true); }
   r.ltLegActive = false; r.mineLeg = null; r.spiral = null; r.longtask = null;
   clearPendingTool(bot, r); clearPendingGearSet(bot, r);
   saveLongTask(bot, r);
   if (_pt && owner) { try { const _tid = toolItemIdOf(_pt.tool); say(owner, bot, `${_tid ? nameOfItem(_tid) : "指定の道具"}が用意できなかったため、先ほどの指示は始められませんでした`, true); } catch {} }
-  return true;
+  if (typeof eventLog !== "undefined") eventLog.sumLine(); return true;
 }
 // 0-C4 RG-1 (cyc2377): 道具調達の保留 (pendingAfterTool) と道具指定の印を畳む共通掃除。
 // clearPendingCondition と対で使う。中止・保留失効で残すと、無関係な次ミッションの完了時に
@@ -4520,7 +4520,7 @@ function savePendingTool(bot, r) { try { dps(bot, "cb_pending_tool", r.pendingAf
 // 保存は DP cb_pending_gear (条件保留 cb_pending_condition と同作法)、掃除は終了経路から必ず通す。
 function savePendingGearSet(bot, r) { try { dps(bot, "cb_pending_gear", Array.isArray(r.pendingGearSet) && r.pendingGearSet.length ? JSON.stringify({ v: 1, items: r.pendingGearSet }) : ""); } catch {} } // PERSIST 2b: エンベロープ化
 function clearPendingGearSet(bot, r) { try { r.pendingGearSet = null; if (bot) dps(bot, "cb_pending_gear", ""); } catch {} }
-function cancelMission(bot, owner, r, silent = false) {
+function cancelMission(bot, owner, r, silent = false) { if (typeof gatherMissionExit === "function" && !gatherMissionExit(bot, owner, r, silent ? "suspend" : "cancel")) return false;
   clearPendingCondition(bot, r); // E-02+E-01: 中止は条件保留も畳む (保留だけが残って後で発火するのを防ぐ。DP 側も同時に消す)
   clearPendingTool(bot, r); // RG-1 (cyc2377): 中止は道具調達の保留も畳む (条件保留と同じ非対称の解消)
   try { r.returnLatch = null; } catch {} // P5-R06 V2: 中止は帰還ラッチも畳む
@@ -4530,7 +4530,7 @@ function cancelMission(bot, owner, r, silent = false) {
   if (r.buildPlan && typeof buildProgressReport === "function") { r.workReport = buildProgressReport(bot, r.buildPlan); r.buildResume = r.buildPlan; } r.buildPlan = null;
   r.buildStallKey = null; r.buildStallSince = 0; r.buildStallBest = null; r.buildDangerSince = null; r.buildDangerNoted = false; r.buildProgressAt = null; r.buildProgressIdx = null; r.buildProgressPlaced = null; // 基礎 R-3 (v0.4.81, cycle0417-a04): 中止した建築の stall/危険時計を残さない + BUILD-HOLD-NOEXIT (cycle1343)
   clearPendingGearSet(bot, r); // 0-F R-2 (cyc2379): 中止は一式の残り部位も畳む (残すと次ミッション完了時に未依頼部位が開始する)
-  if (!silent) say(owner, bot, "指示、中止しました。……今の作業はここまでです", true); if (!silent && typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, true, false, "cancelled", "中止の指示"); // v0.5.325 §2
+  if (!silent) say(owner, bot, "指示、中止しました。……今の作業はここまでです", true); if (!silent && typeof noteWhCraftEnd === "function") noteWhCraftEnd(r, true, false, "cancelled", "中止の指示"); if (typeof eventLog !== "undefined") eventLog.sumLine(); // v0.5.325 §2
 }
 const SUSPEND_JP = { target_not_found: "対象が見つかりませんでした", no_progress: "進捗が止まってしまいました", cannot_reach_area: "指定の場所へ辿り着けませんでした", cannot_return: "帰還できませんでした", cannot_recover: "体力が回復しませんでした", unknown_step: "手順が読み取れませんでした", inv_unreadable: "持ち物が読み取れませんでした", hostile_stuck: "敵に阻まれて進めなくなりました", search_stuck: "原木を探しても収集が進みませんでした", region_exhausted: "探索した範囲では必要な原木を確認できませんでした", surface_exit_unreachable: "原木を探すための地表へ辿り着けませんでした" }; // cannot_recover は cycle0731 / hostile_stuck は cycle0606 で追加 (欠落していた表示漏れ)
 function handleMissionSay(bot, owner, r, d) {
@@ -5149,7 +5149,7 @@ function tickConditionWindow(bot, owner, r, ctx) {
 }
 function tickMission(bot, owner, ctx, scan) {
   const r = rt(bot); const m = r.mission;
-  if (!m || m.status !== "active") return false; if (m.order?.legsOnly && typeof longTaskPickReady === "function" && !longTaskPickReady(bot, r, r.longtask?.legs?.[r.longtask.legIdx])) return true;
+  if (!m || m.status !== "active" && !(typeof isOwnedGather === "function" && isOwnedGather(r))) return false; if (!(typeof isOwnedGather === "function" && isOwnedGather(r) && r.gather.active.status === "suspended") && m.order?.legsOnly && typeof longTaskPickReady === "function" && !longTaskPickReady(bot, r, r.longtask?.legs?.[r.longtask.legIdx])) return true;
   /* forbids G6-a (cycle1058): 開始後に記録された禁止も実行中 mission の寄り道・引き出しゲートへ届ける (G6-b の longtask 和集合パターンの横展開)。
      和集合は単調増加のみ。G3 の解除が入ったら置換へ見直すこと */
   try { if (m.order) { const kind579 = m.order?.kind || "gather"; if (!Array.isArray(m.baseForbiddenTargets)) m.baseForbiddenTargets = deriveBaseForbiddenIds(m.order?.constraints?.forbiddenTargets, r.sessionForbids, kind579); const fbNow = recomputeForbiddenIds(m.baseForbiddenTargets, r.sessionForbids, kind579); m.order.constraints = { ...(m.order.constraints || {}), forbiddenTargets: fbNow }; } } catch {} // v0.5.79: 置換式の再計算 (旧コメントの「解除が入ったら置換へ見直す」を実施。base は注文由来のみ、セッション分は現行値で出し入れ)
@@ -5222,7 +5222,7 @@ function tickMission(bot, owner, ctx, scan) {
     }
   }
   try { if (ft && ft.found && r.mTargetLoc && ft.loc === r.mTargetLoc) ft = preemptNearTarget(bot, r, scan, step, ft); } catch {} // TARGET-PREEMPT-NEAR-01: 固定目標のときだけ (固定区間の外で適用する)
-  try { const cg = typeof caveGate === "function" ? caveGate(bot, owner, r, step, ft) : null; if (cg && /^cave_/.test(cg.detail?.via || "")) { r.mFound = false; r.caveReturnMove = cg.detail.via === "cave_return"; if (r.caveReturnMove) return true; return; } if (cg) ft = cg; else if (typeof mineFoundGate === "function") ft = mineFoundGate(bot, owner, r, step, ft); } catch {} r.mFound = !!ft.found; // MINE-FOUND-GATE-01 (v0.5.310): 洞窟の近くで見えている石・鉱石へ近づけず止まる時は、その場で掘り下げる
+  try { const cg = typeof caveGate === "function" ? caveGate(bot, owner, r, step, ft) : null; if (cg && /^cave_/.test(cg.detail?.via || "")) { r.mFound = false; r.caveReturnMove = cg.detail.via === "cave_return"; if (r.caveReturnMove) return true; return; } if (cg) ft = cg; else if (typeof mineFoundGate === "function") ft = mineFoundGate(bot, owner, r, step, ft); } catch {} r.mFound = !!ft.found; if (typeof gatherTargetObserved === "function") gatherTargetObserved(bot, r, step, ft, ctx); // MINE-FOUND-GATE-01 (v0.5.310): 洞窟の近くで見えている石・鉱石へ近づけず止まる時は、その場で掘り下げる
   try { r.mTargetState = { state: ft.found ? "present" : (ft.detail?.state || "absent"), typeId: step?.target || null, at: Date.now() }; } catch {} // Phase2 INSPECT Step 3a (v0.4.11): 対象状態の記録のみ (分岐は変えない、読み手移行は Step 3b)
   // Phase3 GOAP-lite 影評価 (v0.4.12→v0.4.14): gather ステップについて代替調達＋CRAFT/PLACE 計画を 5 秒間引きで計算し r.lastPlan へ記録するだけ (実行・分岐は変えない、Phase 4 の読み手用)。state は goap_state が三状態で構築する (99 番兵は廃止: near は存在=1、chest は中身実測の合算のみ)
   try {
@@ -5432,7 +5432,7 @@ function tickMission(bot, owner, ctx, scan) {
   } catch {}
   if (step?.type === "gather_block" && /^(log|logs|group:logs)$|_log|_wood|_stem/.test(step.target || "") && r.woodRejected?.keys?.size && typeof searchStuck === "function" && searchStuck(bot, r, step)) searchExhausted = true; if (searchExhausted && typeof latchWoodSearch === "function") latchWoodSearch(bot, r, step, "region_exhausted"); const searchResult = typeof woodSearchResult === "function" ? woodSearchResult(bot, r, step) : null; if (searchResult) searchExhausted = true; const wCand = buildWithdrawCandidate(bot, r, m, step); if (r.oreBranchOnly && r.mineLeg && !ft.found) searchExhausted = true;
   const obs = {
-    canDigDown, digEager, mineLegReady: !!(r.mineLeg && searchExhausted && !r.mineLeg.plain), // DIG-NO-SUSPEND-01 (v0.5.308): 長期タスクの潜行 leg は探し尽くしたら保留でなく dig 指示へ
+    gatherSessionOwned: typeof isOwnedGather === "function" && isOwnedGather(r) && step?.type === "gather_block" && step.target === r.gather.active.item, canDigDown, digEager, mineLegReady: !!(r.mineLeg && searchExhausted && !r.mineLeg.plain), // DIG-NO-SUSPEND-01 (v0.5.308): 長期タスクの潜行 leg は探し尽くしたら保留でなく dig 指示へ
     regionSearch, searchExhausted, searchReason: searchResult?.why,
     invCounts, kills: m.huntLoot?.kills ?? r.missionKills ?? 0, huntRecovered: typeof huntRecovered === "function" ? huntRecovered(m, step, invCounts) : null, nearestDist, gotoHoriz, gotoDy,
     dangerDist: ctx.danger.safetyNearestDist, pos: posSnap, dim: dimSnap,
@@ -5480,7 +5480,7 @@ function tickMission(bot, owner, ctx, scan) {
   // BIOME-ESCAPE-01 (v0.5.300): 原木を探しているのに木の生えないバイオーム (砂漠・荒野・海・山頂など) にいて見つからないときは、
   // 輪の探索で粘らず、近くの「木が生えうるバイオーム」の方角へまっすぐ移動する。バイオームが変わったら通常探索をその場から始め直す。
   try { if (tickBiomeEscape(bot, owner, r, m, step, ft)) { persistMission(bot, r); return true; } } catch {}
-  if (typeof tickHuntPickup === "function" && tickHuntPickup(bot, owner, r, m, step, obs, scan, ctx)) return true; try { d = advance(m, obs); } catch {}
+  if (typeof isOwnedGather === "function" && isOwnedGather(r) && r.gather.active.status === "suspended" && !ctx.inv?.full && !m.detour) return true; if (typeof tickHuntPickup === "function" && tickHuntPickup(bot, owner, r, m, step, obs, scan, ctx)) return true; try { d = advance(m, obs); } catch {}
   // Phase3 READ-1 (v0.4.54): G-1 第1層 採用会計 (転記のみ・再分類なし) + 消費記録。applyDirective より前に確定させる
   try {
     if (GOAP_ADOPT_S1B) {
@@ -6095,7 +6095,7 @@ const GOAL_TAG = {
   mine_ore: "採掘に向かっています", gather_wood: "伐採に向かっています", gather_stone: "採石に向かっています",
   follow_owner: "追従中", explore_nearby: "周囲を確認中", idle_near_owner: "そばにいます",
 };
-function statusTagOf(bot, r, effAct) { if (r.recoveryStatus && !r.mission && !r.longtask && Date.now() < r.recoveryStatus.until) return r.recoveryStatus.text;
+function statusTagOf(bot, r, effAct) { if (r.gather?.held || r.gather?.active?.status === "suspended") { const s = r.gather.held || r.gather.active; return `採取保留：${nameOfItem(s.item)} (${s.suspension?.reason || "確認待ち"})`; } if (r.recoveryStatus && !r.mission && !r.longtask && Date.now() < r.recoveryStatus.until) return r.recoveryStatus.text;
   if (r.structureRun) { const { label, phase } = r.structureRun; if (r.structureBoat) return "ボートで探索中"; if (phase === "interior") return "構造物の中を調べています"; if (phase === "portal") return "ポータルを探しています"; if (phase === "gateway") return "エンドゲートウェイを探しています"; return phase === "return" ? "探索から帰還中" : phase === "guide" ? `${label}へ案内中` : `${label}を探索中`; } if (r.longtask) {
     const lt = r.longtask;
     if (lt.phase === "deliver") return `${lt.name}をお届け中`;
@@ -6139,7 +6139,7 @@ function setTag(bot, r, text) {
 }
 
 // 脳（ループは10tick間隔、偶奇で半分ずつ処理するため各Botの思考は実効20tick=1秒ごと。v0.4.56 コメント是正）
-system.runInterval(() => {
+system.runInterval(() => { tickEventSummary();
   let idx = 0;
   for (const p of world.getAllPlayers()) {
     if (bodies.isBody(p)) continue; // v0.4.70: リゼの体 (模擬プレイヤー) は持ち主ではない
@@ -6147,7 +6147,7 @@ system.runInterval(() => {
     if ((tick + idx++ * 3) % 2 !== 0) continue;
     const r = rt(bot);
     r.excavationMove = null; r.caveReturnMove = false; r.woodReachMove = false; r.oreBranchOnly = false;
-    const { ctx, scan } = buildContext(bot, p); if(typeof shadowObserve === "function") shadowObserve(bot,"decision-view",{legacyAccepted:true});
+    const { ctx, scan } = buildContext(bot, p); tickGatherSupervisor(bot, p, r, ctx); if(typeof shadowObserve === "function") shadowObserve(bot,"decision-view",{legacyAccepted:true});
     r.lastCtx = ctx;
     // TAKEBAN-RELEASE-MISSIONGATED-01 (cyc2391 A13 確定, cyc2406 統合): 早期解除は従来 tickMission の active ゲート内にしか無く、ミッション外で付いた ban は在庫が空いても最大60秒残った。本体ループの常時経路 (buildContext 直後・在庫は同一 ctx) へ移設し、ミッション有無に無関係に評価する。条件 (inv 読めて満杯でない) は従来どおり。
     try { if (r.takeBan) { pruneTakeBans(r.takeBan, Date.now()); if (ctx?.inv && !ctx.inv.full) clearAllTakeBans(r.takeBan); } } catch {}
@@ -6374,21 +6374,21 @@ world.afterEvents.itemUse.subscribe((ev) => {
     const spawnDest = placeSpawnDest(p.dimension, p.location, { x: p.location.x + 1, y: p.location.y, z: p.location.z }); // queue3 step2: 生成前に place ゲートで行き先を決める
     if (!spawnDest) { try { p.sendMessage("§b<リゼ>§r 今は安全に立てる場所がありません。少し開けた場所で、もう一度お願いします"); } catch {} return; } // cycle0922 FC-13: 全候補 hold は spawn 見送り (bot 未生成のため say は使えない)
     const bot = p.dimension.spawnEntity(BOT_ID, spawnDest);
-    noteSummonScan(rt(bot)); // POLISH-ANIM-SUMMONSCAN-01 (cycle1110): 新規スポーン成功直後のみ (生成分岐はここ1件)
-    dps(bot, "cb_owner", p.id); dps(bot, "cb_mode", "follow"); dps(bot, "cb_bond", 30); dps(bot, "cb_trust", 30);
+    dps(bot, "cb_owner", p.id); noteSummonScan(rt(bot)); // POLISH-ANIM-SUMMONSCAN-01 (cycle1110): 新規スポーン成功直後のみ (生成分岐はここ1件)
+    dps(bot, "cb_owner", p.id); dps(bot, "cb_mode", "follow"); if (!worldPersist.hasRelation(bot)) { dps(bot, "cb_bond", 30); dps(bot, "cb_trust", 30); }
     botByOwner.set(p.id, { bot, at: Date.now() });
-    try { dps(bot, "cb_firstday", world.getDay()); } catch {}
+    try { if (!worldPersist.hasRelation(bot)) dps(bot, "cb_firstday", world.getDay()); } catch {}
     try { bot.nameTag = "リゼ"; } catch {}
     // 回収されていた所持品を復元
     try {
-      const saved = JSON.parse(wdp(`cb_savedinv:${p.id}`, "[]"));
-      const cont = invOf(bot);
-      if (cont && saved.length) { const norm = normalizeSavedInv(saved); for (const s of norm) { try { const st = new ItemStack(s.t, s.a); applyItemData(st, s); cont.addItem(st); } catch {} } wdps(`cb_savedinv:${p.id}`, "[]"); try { const rr = rt(bot); if (shouldRecallcheck({ restoredCount: norm.length, lastFiredMs: rr.recallcheckLastAt ?? null, nowMs: Date.now() })) { rr.recallcheckAnimAt = Date.now(); rr.recallcheckLastAt = rr.recallcheckAnimAt; } } catch {} }
+      restoreRecalledInventory(bot, p);
+      // v0.5.361: restoration keeps any units rejected by addItem.
+      // The shared helper also retains per-item metadata.
     } catch {}
     // 装備の復元: 退避しておいた装備状態を新個体の cb_equip へ渡し、初回の equipCoreOf で restore() させる
     try {
       const se = wdp(`cb_saved_equip:${p.id}`, "");
-      if (se) { dps(bot, "cb_equip", se); wdps(`cb_saved_equip:${p.id}`, ""); }
+      if (se) { dps(bot, "cb_equip", se); if (savedValueMatches(se, dp(bot, "cb_equip", null))) wdps(`cb_saved_equip:${p.id}`, ""); else say(p, bot, "装備の復元を確認できませんでした。退避データを保持しています", true); }
     } catch {}
     say(p, bot, "作業補助機、LIZE-07です。……リゼ、と呼んでください。そのほうが、返事をしやすいので", true);
   });
@@ -6497,7 +6497,7 @@ function openDevMenu(p, bot) { // UI-SIMPLE-01: 旧メニュー (設定・記憶
       try { const bLines = formatFailBlendLine(r.failBlendAgg); for (const bl of bLines) p.sendMessage(bl); } catch {} // Phase4 P4-B 段1: 影 v2 の累積回収 (表示のみ)
       try { const iLines = formatInspectSummaryLines(summarizeInspectAgg(r.inspectAgg)); for (const il of iLines) p.sendMessage(il); } catch {} // Phase6 INSPECT S0-1.5 (cycle0252): 集計の表示読み手はこの1点のみ。判断・計画・ゲートには使わない
     }
-    if (res.selection === 7) { wdps(`cb_savedinv:${p.id}`, JSON.stringify(serializeInv(bot))); const ec = equipCoreOf(bot, r); if (ec) { try { wdps(`cb_saved_equip:${p.id}`, ec.serialize()); } catch {} } try { flushFailAgg(bot, r); } catch {} try { flushExp(bot, r); } catch {} try { bodies.release(r); } catch {} /* 6-ML: 消滅前 flush 相乗り */ try { bot.remove(); } catch {} bots.delete(bot.id); } // S3b: 消滅前に failAgg を flush (実体がある selection 7 が実効箇所。メインループの不在検出箇所は entity が無く flush 不能)
+    if (res.selection === 7) { recallBot(bot, p, r); } // v0.5.361: verify inventory/equipment before removal; ancillary flush failures do not block recall.
     if (res.selection === 8) {
       if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended")) {
         const cf = new ActionFormData();
@@ -6714,7 +6714,7 @@ function openBuildMenu(p, bot) {
 // 指示の確認・中止（order_ui_spec.md §4）
 function openMissionStatus(p, bot) {
   const r = rt(bot);
-  const lines = [];
+  const lines = []; if (r.gather?.held || r.gather?.active?.status === 'suspended') { const g = r.gather.held || r.gather.active; lines.push(`採取保留: ${nameOfItem(g.item)} / ${g.suspension?.reason} / 再開条件 ${g.suspension?.resumeCondition}`); }
   if (r.mission) { const s = missionSummary(r.mission); if (s) lines.push(`指示: ${nameOfItem(s.target)} ${s.currentStep ? `${s.currentStep.have}/${s.currentStep.need}` : ""}（${s.status}、段階 ${s.stepsDone}/${s.stepsTotal}）`); }
   if (r.buildPlan) lines.push(`建築: ${r.buildPlan.name}（${r.buildPlan.stage === "gather" ? "材料集め中" : `設置 ${r.buildPlan.placed} 箇所`}）`);
   if (!lines.length) { say(p, bot, "受けている指示は、今はありません", true); return; }
@@ -6722,8 +6722,8 @@ function openMissionStatus(p, bot) {
   form.title("指示の確認");
   form.body(lines.join("\n"));
   form.button("このまま続ける", "textures/items/lize_remote");
-  form.button("指示をやめる", "textures/items/lize_remote");
-  form.show(p).then((res) => { if (!res.canceled && res.selection === 1) cancelMission(bot, p, r); }).catch(() => {});
+  form.button("指示をやめる", "textures/items/lize_remote"); if (r.gather?.held || r.gather?.active?.status === "suspended") { form.button("保留した採取を再開"); form.button("保留した採取を中止"); }
+  form.show(p).then((res) => { if (!res.canceled && res.selection === 1) cancelMission(bot, p, r); if (!res.canceled && res.selection === 2) resumeGatherOrder(bot,p,r); if (!res.canceled && res.selection === 3) cancelHeldGather(bot,p,r); }).catch(() => {});
 }
 
 world.afterEvents.entityDie.subscribe((ev) => {
@@ -6747,7 +6747,7 @@ world.afterEvents.entityDie.subscribe((ev) => {
   }
   if (dead.typeId === BOT_ID) {
     const oid = dp(dead, "cb_owner", "");
-    if (oid) { wdps(`cb_savedinv:${oid}`, JSON.stringify(serializeInv(dead))); const rr = bots.get(dead.id); if (rr?.equipCore) { try { wdps(`cb_saved_equip:${oid}`, rr.equipCore.serialize()); } catch {} } const p = getPlayer(oid); if (p) say(p, dead, "……少し、休みます。リモコンで呼んでください。中身は保持しています", true); }
+    if (oid) { const persisted = worldPersist.flush(dead); const rr = bots.get(dead.id); const saved = saveRecalledState(dead, oid, rr?.equipCore); const p = getPlayer(oid); if (p) say(p, dead, saved.ok && persisted ? "……少し、休みます。リモコンで呼んでください。中身は保持しています" : "退避保存を確認できませんでした。所持品や装備が失われた可能性があります", true); eventLog.sumLine(); }
     try { const rr2 = bots.get(dead.id); if (rr2) bodies.release(rr2); } catch {}
     bots.delete(dead.id);
   }
@@ -7702,10 +7702,10 @@ function retryMineLeg(bot, r, leg, why) {
   try {
     if (!r.mineLeg) return false;
     const key = `${leg?.item || ""}@${leg?.depth ?? ""}`, cnt = countOfGroup(countInv(bot), leg?.item);
-    const os = requiredLevelFor(leg.item) >= 2 ? oreSearchState(r, leg) : null; if (os?.retryTerminal) return false; const mr = os ? (os.retry ||= { key, n:0, cnt }) : ((r.mineRetry && r.mineRetry.key === key) ? r.mineRetry : (r.mineRetry = { key, n: 0, cnt })); r.mineRetry = mr;
+    const os = requiredLevelFor(leg.item) >= 2 ? oreSearchState(r, leg) : null; if (os?.retryTerminal && !(typeof isOwnedGather === "function" && isOwnedGather(r, leg))) return false; const mr = os ? (os.retry ||= { key, n:0, cnt }) : ((r.mineRetry && r.mineRetry.key === key) ? r.mineRetry : (r.mineRetry = { key, n: 0, cnt })); r.mineRetry = mr;
     if (cnt > mr.cnt) { mr.n = 0; mr.cnt = cnt; }
-    if (mr.n >= MINE_RETRY_MAX) { noteFail(bot, "branchmine:retry_exhausted", new Error(`${key} ${why}`)); if (os) { os.retryTerminal = true; noteFail(bot, "branchmine:retry_terminal", new Error(`n=${mr.n} why=${why} leg=${key}`)); stopOreSearch(bot, null, r, leg, "retry_exhausted", os); } else r.mineRetry = null; return false; }
-    mr.n++;
+    if (mr.n >= MINE_RETRY_MAX && !(typeof isOwnedGather === "function" && isOwnedGather(r, leg))) { noteFail(bot, "branchmine:retry_exhausted", new Error(`${key} ${why}`)); if (os) { os.retryTerminal = true; noteFail(bot, "branchmine:retry_terminal", new Error(`n=${mr.n} why=${why} leg=${key}`)); stopOreSearch(bot, null, r, leg, "retry_exhausted", os); } else r.mineRetry = null; return false; }
+    mr.n++; if (typeof isOwnedGather === "function" && isOwnedGather(r, leg)) gatherAttempt(bot, r, "retry:" + mr.n, "window", why);
     const d0 = r.mineDir || { x: 1, z: 0 }; const turns = [{ x: -d0.z, z: d0.x }, { x: -d0.x, z: -d0.z }, { x: d0.z, z: -d0.x }];
     const nd = turns[(mr.n - 1) % turns.length]; r.mineDir = nd; r.spiral = null; r.resteerGuard = null;
     const p = bot.location; let ds = os?.selected?.dest || null; if (os && why !== "ore_search") { closeOreCandidate(bot, os, p); let cs=oreCandidates(bot,r,os); if (typeof refreshOreDomain === "function") cs=refreshOreDomain(bot,r,os,cs); const near = c => Math.hypot(c.dest.x-bot.location.x,c.dest.z-bot.location.z)>1.5;
@@ -7720,7 +7720,7 @@ function retryMineLeg(bot, r, leg, why) {
 // 掘削の成功は進捗に数えるため (F1)、レアな鉱石 (古代の残骸など) でも途中で投げ出さないが、永久には掘らない。
 const MINE_LEG_NO_GAIN_MS = 2700000; // v0.5.316: 15分 → 45分 (その間に6分ごとの場所替えを最大6回挟む)
 const MINE_RELOCATE_MS = 360000, MINE_RELOCATE_MAX = 6;
-function mineLegNoGain(bot, r, leg) {
+function mineLegNoGain(bot, r, leg) { if (typeof isOwnedGather === "function" && isOwnedGather(r, leg)) { gatherWindow(bot, r, "dig"); return false; }
   try {
     const key = `${leg?.item || ""}#${r.longtask ? r.longtask.legIdx : (r.mission?.id ?? "")}`, now = Date.now(), cnt = countOfGroup(countInv(bot), leg?.item); // 深度違いで作り直されても同じ leg として数える
     const g = r.mineGain;
@@ -7782,7 +7782,7 @@ const SHAFT_REUSE_RADIUS = 32, SHAFT_MAX = 8;
 function shaftStoreKey(bot) { return "cb_shafts"; }
 function loadShafts(bot, r) {
   if (Array.isArray(r.knownShafts)) return r.knownShafts;
-  let a = []; try { const raw = bot.getDynamicProperty?.(shaftStoreKey(bot)); if (typeof raw === "string") a = JSON.parse(raw); } catch {}
+  let a = []; try { const raw = dp(bot, shaftStoreKey(bot), ""); if (typeof raw === "string") a = JSON.parse(raw); } catch {}
   r.knownShafts = Array.isArray(a) ? a.filter((s) => s && Number.isFinite(s.x0) && Number.isFinite(s.y0)) : [];
   return r.knownShafts;
 }
@@ -7791,9 +7791,9 @@ function rememberShaft(bot, r, st) {
   const rec = { dim, x0: st.x0, z0: st.z0, y0: st.y0, chirality: st.chirality, phase: st.phase, bottom: st.y0 - Math.max(0, st.k || 0), at: Date.now() }; // v0.5.327 §1: 底は実際に掘った段 (旧形は目標深さを記録し、未掘削の段を入口にしていた)
   const i = list.findIndex((s) => s.dim === dim && s.x0 === rec.x0 && s.z0 === rec.z0 && s.y0 === rec.y0 && s.chirality === rec.chirality && s.phase === rec.phase);
   if (i >= 0) { list[i].bottom = Math.min(list[i].bottom, rec.bottom); list[i].at = rec.at; } else { list.push(rec); while (list.length > SHAFT_MAX) list.shift(); }
-  try { bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } catch {}
+  try { dps(bot, shaftStoreKey(bot), JSON.stringify(list)); } catch {}
 }
-function shaftNoteBottom(bot, r, st, y) { try { const list = loadShafts(bot, r); const s = list.find((x) => x.dim === bot.dimension.id && x.x0 === st.x0 && x.z0 === st.z0 && x.y0 === st.y0 && x.chirality === st.chirality && x.phase === st.phase); if (s && y < s.bottom) { s.bottom = y; bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } } catch {} }
+function shaftNoteBottom(bot, r, st, y) { try { const list = loadShafts(bot, r); const s = list.find((x) => x.dim === bot.dimension.id && x.x0 === st.x0 && x.z0 === st.z0 && x.y0 === st.y0 && x.chirality === st.chirality && x.phase === st.phase); if (s && y < s.bottom) { s.bottom = y; dps(bot, shaftStoreKey(bot), JSON.stringify(list)); } } catch {} }
 // 戻り値: 螺旋状態 (この場で既存の螺旋に乗っている) / "walk" (既存の螺旋の入口へ移動中) / null (近くに無い)
 function reuseKnownShaft(bot, r, pos, targetY, sKey, own = null) {
   const list = loadShafts(bot, r); if (!list.length) return null; const nowMs = Date.now(); const skip = r.shaftSkip || {};
@@ -7819,7 +7819,7 @@ function reuseKnownShaft(bot, r, pos, targetY, sKey, own = null) {
   { const sw = r.shaftWalk, dNow = Math.hypot(pos.x - ent.x, pos.y - ent.y, pos.z - ent.z); if (sw.bestD == null || dNow < sw.bestD - 1) { sw.bestD = dNow; sw.bestAt = Date.now(); } sw.stalled = Date.now() - (sw.bestAt || sw.at) > 15000 || (r.simMove?.status === "blocked" && r.simMove?.reason === "unreachable"); } // v0.5.326 §1: 近づけていないなら 15 秒で見切る (旧形は一律 60 秒待ち、324 dia39_xl で 16 回 = 最大約 19,000 tick)
   if (Date.now() - r.shaftWalk.at > 60000 || r.shaftWalk.stalled) { // v0.5.327 §1: 着けなかっただけでは忘れない。入口の段が実際に空いていなければ (塞がれた・崩れた = 存在しない) 忘れ、空いていれば今回は後回し (10 分)
     const gone = (typeof shaftEntryGone === "function") ? shaftEntryGone(bot, st, kEntry) : true;
-    if (gone) { const i = list.indexOf(s); if (i >= 0) list.splice(i, 1); try { bot.setDynamicProperty?.(shaftStoreKey(bot), JSON.stringify(list)); } catch {} try { noteFail(bot, "branchmine:shaft_forget", new Error(`${s.x0},${s.y0},${s.z0} absent`)); } catch {} }
+    if (gone) { const i = list.indexOf(s); if (i >= 0) list.splice(i, 1); try { dps(bot, shaftStoreKey(bot), JSON.stringify(list)); } catch {} try { noteFail(bot, "branchmine:shaft_forget", new Error(`${s.x0},${s.y0},${s.z0} absent`)); } catch {} }
     else { (r.shaftSkip ??= {})[`${s.x0},${s.z0},${s.y0}`] = Date.now() + 600000; const why = Date.now() - r.shaftWalk.at > 60000 ? "timeout" : (r.simMove?.status === "blocked" && r.simMove?.reason === "unreachable") ? "unreachable" : "no_approach_15s"; try { noteFail(bot, "branchmine:shaft_skip", new Error(`${s.x0},${s.y0},${s.z0} why=${why} py=${py} entryY=${c.y} bottom=${s.bottom} d=${Math.round(r.shaftWalk.bestD ?? -1)}`)); } catch {} } // v0.5.328 §B: 理由 (why=) と高さを残す
     r.shaftWalk = null; return null;
   }
@@ -9127,7 +9127,7 @@ function reachAssist(bot, owner, r, target, tag, needsAccess = false) {
   r.reachWatch = null; return "give_up";
 }
 // mineFoundGate の手前の判断。null = 従来の判断へ渡す / ft = これを使う (MINE-FOUND-GATE を迂回)
-function caveGate(bot, owner, r, step, ft) {
+function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "function" && isOwnedGather(r) && step?.target === r.gather.active.item) return null;
   if (step && step.type === "gather_block" && !r.mineLeg && !r.work && ft && ft.found && ft.kind === "block" && /_log$|_stem$|_wood$/.test(String(ft.typeId || ""))) { const ra = reachAssist(bot, owner, r, ft.loc, "wood"); return ra === "working" ? ft : null; } // v0.5.343 §5: 原木にも届かない時の手当て (葉の上から降りる) をつなぐ
   if (!step || step.type !== "gather_block" || !r.mineLeg || r.work) return null; if (r.oreBranchOnly && !r.cave || (typeof caveSurveySpent === "function" && caveSurveySpent(bot, r))) return null;
   const now = Date.now(), dim = bot.dimension, cellAt = typeof shadowCaveProvider === "function"?shadowCaveProvider(bot,caveCellAt(dim)):caveCellAt(dim), want = caveWantOre(step);
@@ -11019,7 +11019,7 @@ function longTaskPickReady(bot, r, leg) {
   if (leg?.type !== "gather") return true;
   const level = Math.max(requiredLevelFor(leg.item), requiredPickLevel(leg.via || ""));
   if (!level || bestPickLevel(bot) >= level) return true;
-  r.toolNeed = { reqLv: level, item: leg.item, at: Date.now() };
+  r.toolNeed = { reqLv: level, item: leg.item, at: Date.now() }; if (typeof suspendGather === "function") suspendGather(bot, null, r, "tool", "tool_ready");
   r.work = null;
   r.target = { ...bot.location };
   noteFail(bot, "longtask:pick_prerequisite", new Error(`item=${leg.item} required=${level}`));
@@ -11242,7 +11242,7 @@ function sampleMiningFace(bot, owner, r, leg, depth) {
   const lowYield = typeof miningFaceWindow === "function" ? gained === 0 : gained * 48 < face.broken * 2;
   noteFail(bot, "branchmine:face_yield", new Error(`item=${leg.item} broken=${face.broken} gained=${gained} relocate=${lowYield && face.relocations < 4} window=${minBreaks} basis=${minBreaks === 24 ? "empty" : "yield"}`));
   face.broken = 0;
-  face.have = have;
+  face.have = have; if (typeof isOwnedGather === "function" && isOwnedGather(r, leg)) { gatherAttempt(bot,r,`face:${r.gather.active.faceSerial = (r.gather.active.faceSerial || 0) + 1}`,"window",`mining_face:${minBreaks}`); return false; }
   if (Number.isFinite((history?.leg || leg).need) && have >= (history?.leg || leg).need) return false; if (!lowYield) return false; if (face.relocations >= 4 && typeof relocateOreSearch === "function") return relocateOreSearch(bot, owner, r, leg, "face_limit");
   face.relocations++; if (history) history.relocations = face.relocations;
   face.sampling = false; if (typeof relocateOreSearch === "function") return relocateOreSearch(bot, owner, r, leg, "empty_face");
@@ -11336,7 +11336,7 @@ function consumeRecoveryTerminal(bot, owner, r) {
   const result = r.recoveryTerminal;
   if (!result) return false;
   r.recoveryTerminal = null; if (!result.task && !result.mission && r.recoveryHandoff?.reason===result.reason) { noteFail(bot,"mission:recovery_notice",new Error(`reason=${result.reason} ownerResolved=${!!owner} suppressed`)); return false; }
-  if (result.mission !== r.mission || result.task !== r.longtask) return false;
+  if (result.mission !== r.mission || result.task !== r.longtask) return false; if (typeof isOwnedGather === "function" && isOwnedGather(r) && result.reason !== "resume") { suspendGather(bot,owner,r,"safety","safe"); return true; }
   r.excWalk = null;
   r.tunnelExiting = false;
   r.moveAct = null;
@@ -11392,7 +11392,7 @@ function recoverySwimGoal(bot, pos, rejected) {
   return highest;
 }
 
-function tickOreLegBudget(bot, owner, r, task, terminalOnly = false) {
+function tickOreLegBudget(bot, owner, r, task, terminalOnly = false) { if (typeof isOwnedGather === "function" && isOwnedGather(r, task.legs?.[task.legIdx])) { gatherWindow(bot, r, "budget"); return false; }
   if (task.userHold || task.waitForStock || task.supplyRun || task.phase === "deliver") return false;
   const leg = task.legs[task.legIdx];
   if (leg?.type !== "gather" || !Number.isFinite(leg.depth) || requiredLevelFor(leg.item) < 2) return false;
@@ -11939,7 +11939,7 @@ function commitTunnelArrival(bot, r, pending) {
   r.tunnel.steps++; r.tunnel.lastStepAt = Date.now(); r.mTargetSince = Date.now();
   noteFail(bot, "move:tunnel_advance_landed", new Error(`steps=${r.tunnel.steps} at=${liquidEscapeKey(bot.location)}`));
 }
-function oreSearchState(r, leg) {
+function oreSearchState(r, leg) { if (typeof isOwnedGather === "function" && isOwnedGather(r, leg)) { const session = r.gather.active; if (!session.oreState) session.oreState = { leg: session.leg || leg, failed: new Set(), relocations: 0, stage: 0, gatherOrderId: session.orderId }; r.oreSearch = session.oreState; return session.oreState; }
   const task = r.longtask || r.mission || leg;
   const canonical = r.longtask?.legs?.find((l) => l === leg) || r.oreLegOwners?.get(leg) || (r.longtask?.legs?.[r.longtask.legIdx]?.type === "gather" ? r.longtask.legs[r.longtask.legIdx] : leg); r.oreLegOwners ||= new WeakMap(); r.oreLegOwners.set(leg, canonical);
   if (r.oreSearchTask !== task) { r.oreSearchTask = task; r.oreSearches ||= new WeakMap(); }
@@ -11960,7 +11960,7 @@ function clearOreSearchMovement(r) {
   r.workChain = null; r.workHoldLeg = null; r.branchFace = null; r.mTargetEntity = null; r.mTargetKind = null;
   if (r.body) { try { r.body.sim.stopMoving?.(); } catch {} r.body.goalKey = null; r.body.waypoint = null; r.body.walk = null; }
 }
-function stopOreSearch(bot, owner, r, leg, why, st) {
+function stopOreSearch(bot, owner, r, leg, why, st) { if (typeof isOwnedGather === "function" && isOwnedGather(r, leg)) { gatherAttempt(bot, r, "domain:" + (st.gatherSerial = (st.gatherSerial || 0) + 1), "window", why); return true; }
   if (!owner && typeof getPlayer === "function" && typeof dp === "function") owner = getPlayer(dp(bot,"cb_owner","")); leg = st.leg || leg; const have = countOfGroup(countInv(bot), leg.item);
   if (Number.isFinite(leg.need) && have >= leg.need) return false; if (st.exhausted) return true; const parent = !!r.longtask;
   st.exhausted = true; noteFail(bot,"branchmine:candidate_state",new Error(`leg=${leg.item} candidate=none state=exhausted source=domain pending=${st.candidates?.filter(c=>c.state === "pending").length || 0} failed=${st.failed.size}`)); noteFail(bot, "branchmine:search_exhausted", new Error(`why=${why} have=${have}/${leg.need} domain=${st.anchor ? oreOriginKey(st.anchor) : "unset"} pending=${st.candidates?.filter(c=>c.state === "pending").length || 0}`));
@@ -12004,7 +12004,7 @@ function tickOreRelocation(bot, owner, r, leg, ctx) {
   }
   if (dist(bot.location, move.dest) <= 1.5 && dryStandOk(bot.dimension, Math.floor(bot.location.x), Math.floor(bot.location.y), Math.floor(bot.location.z))) {
     noteFail(bot, "branchmine:relocate_commit", new Error(`old=${move.old} new=${oreOriginKey(move.dest)} stage=${move.stage} state=arrived`));
-    if (move.candidate) { move.candidate.state = "arrived"; noteOreCandidate(bot, oreSearchState(r, leg), move.candidate); } if (staged) { r.tunnel=null; r.d2Anchor=null; r.excavationMove=null; } r.oreRelocate = null; r.mineRelocTo = null; r.mineRelocAt = 0; r.branchFace = null;
+    if (typeof gatherArrived === "function") gatherArrived(bot, r, move); if (move.candidate) { move.candidate.state = "arrived"; noteOreCandidate(bot, oreSearchState(r, leg), move.candidate); } if (staged) { r.tunnel=null; r.d2Anchor=null; r.excavationMove=null; } r.oreRelocate = null; r.mineRelocTo = null; r.mineRelocAt = 0; r.branchFace = null;
     return false;
   }
   if (Date.now() - move.at >= 20000 || (!staged && moveFailedFor(r, move.dest)) || (staged && !Number.isFinite(move.observeYaw) && r.excWalk && moveFailedFor(r,r.excWalk.dest))) {
@@ -12073,7 +12073,7 @@ function liquidBankRoute(bot, r, pos, st, escape) {
   if (st.routeKey !== k) { st.routeKey = k; noteFail(bot,"liquid:bank_route",new Error(`state=selected next=${k} source=observed`)); }
   st.routeState = "selected"; escape.transit = {point:best,source:"observed"}; delete escape.routeReason; return { point:best };
 }
-function noteOreCandidate(bot, st, c) {
+function noteOreCandidate(bot, st, c) { if (typeof gatherCandidate === "function") gatherCandidate(bot, st, c);
   noteFail(bot,"branchmine:candidate_state",new Error(`leg=${st.leg.item} candidate=${c.id} state=${c.state} source=${c.source} approach=${!!c.approach} pending=${st.candidates.filter(c=>c.state === "pending").length} failed=${st.candidates.filter(c=>c.state === "failed").length}`));
 }
 function oreCandidates(bot, r, st) {
@@ -12343,10 +12343,268 @@ function advanceOreRegion(bot, owner, r, move, ctx) {
 const SHADOW_PROP = "lize:perception_shadow";
 let shadowBootOn = !!PERCEPTION_SHADOW_ENABLE;
 try { if (world.getDynamicProperty(SHADOW_PROP) === false) shadowBootOn = false; } catch {}
-const perceptionShadow = createPerceptionShadow({enabled:shadowBootOn,emit:(key,fields)=>{if(LIZE_DEBUG && LIZE_DEBUG_ALL) console.warn(`[LIZE DEBUG] v${VERSION} ${key} ${JSON.stringify(fields)}`);}});
+const perceptionShadow = createPerceptionShadow({enabled:shadowBootOn,emit:(key,fields)=>{eventLog.ev(key,fields);if(LIZE_DEBUG && LIZE_DEBUG_ALL) console.warn(`[LIZE DEBUG] v${VERSION} ${key} ${JSON.stringify(fields)}`);}});
 system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => { if (id !== "lize:shadow") return; const on = !/off|0|false/i.test(String(message || "")); try { world.setDynamicProperty(SHADOW_PROP, on); } catch {} perceptionShadow.setEnabled(on); console.warn(`[LIZE] perception shadow ${on ? "ON" : "OFF"}`); });
 function shadowObserve(bot,producer,options) { try { if(bot) perceptionShadow.enqueue(bot,rt(bot),producer,options,system.currentTick); } catch {} }
 function shadowLegacyRead(bot,producer,kind,read) { return perceptionShadow.measure(bot,producer,kind,read); }
 system.runInterval(()=>{try{if(!perceptionShadow.isEnabled())return;const entries=[];for(const owner of world.getAllPlayers()){if(bodies.isBody(owner))continue;const bot=findBotEntity(owner.id);if(bot)entries.push({bot,r:rt(bot)});}perceptionShadow.pump(entries,system.currentTick);}catch{}},1);
 function shadowTerrainChanged(bot,r) { try { perceptionShadow.terrainChanged(bot,r,system.currentTick); shadowObserve(bot,"break-exposure",{legacyAccepted:true}); } catch {} }
 function shadowCaveProvider(bot,provider) { return (x,y,z)=>shadowLegacyRead(bot,"cave-bfs","block",()=>provider(x,y,z)); }
+
+// v0.5.361 JP-1 / P4 helpers. Existing main.js line anchors are unchanged.
+function tickEventSummary() {
+  const now = system.currentTick;
+  if (now - eventSumTick >= 1200) { eventSumTick = now; eventLog.sumLine(); }
+}
+const recallSnapshots = new WeakMap();
+function saveRecalledState(bot, ownerId, ec) {
+  try {
+    if (!invOf(bot)) return { ok: false, reason: "所持品が読み取れません" };
+    const key = `cb_savedinv:${ownerId}`;
+    const current = wdp(key, "[]"), prior = recallSnapshots.get(bot);
+    const pendingRaw = prior?.saved === current ? prior.pending : current;
+    const pending = JSON.parse(pendingRaw);
+    if (!Array.isArray(pending)) return { ok: false, reason: "退避所持品が読み取れません" };
+    const inventory = JSON.stringify([...pending, ...serializeInv(bot)]);
+    // Serialize before writing either store, so serialization errors are retryable.
+    const equipment = ec ? ec.serialize() : null;
+    if (equipment != null) {
+      const ek = `cb_saved_equip:${ownerId}`;
+      wdps(ek, equipment);
+      if (!savedValueMatches(equipment, wdp(ek, null))) return { ok: false, reason: "装備の保存を確認できません" };
+    }
+    wdps(key, inventory);
+    if (!savedValueMatches(inventory, wdp(key, null))) return { ok: false, reason: "所持品の保存を確認できません" };
+    recallSnapshots.set(bot, { pending: pendingRaw, saved: inventory });
+    return { ok: true };
+  } catch { return { ok: false, reason: "所持品・装備の退避に失敗しました" }; }
+}
+function recallBot(bot, p, r) {
+  if (!worldPersist.flush(bot)) { say(p, bot, "主人との記録の保存を確認できません。回収を中止します", true); return false; }
+  let saved;
+  try { saved = saveRecalledState(bot, p.id, equipCoreOf(bot, r)); }
+  catch { saved = { ok: false, reason: "装備が読み取れません" }; }
+  if (!saved.ok) { say(p, bot, saved.reason + "。回収を中止します", true); return false; }
+  try { flushFailAgg(bot, r); } catch {}
+  try { flushExp(bot, r); } catch {}
+  eventLog.sumLine();
+  try { bodies.release(r); } catch {}
+  try { bot.remove(); } catch { return false; }
+  bots.delete(bot.id);
+  return true;
+}
+function restoreRecalledInventory(bot, p) {
+  const key = `cb_savedinv:${p.id}`;
+  const saved = JSON.parse(wdp(key, "[]"));
+  const cont = invOf(bot);
+  if (!cont || !Array.isArray(saved) || !saved.length) return;
+  const norm = normalizeSavedInv(saved), remaining = [];
+  let restoredCount = 0;
+  for (const s of norm) {
+    let result;
+    try { const st = new ItemStack(s.t, s.a); applyItemData(st, s); result = remainingSavedItem(s, cont.addItem(st)); }
+    catch { result = remainingSavedItem(s, null, true); }
+    if (result.remaining) remaining.push(result.remaining);
+    if (result.inserted > 0) restoredCount++;
+  }
+  const encoded = JSON.stringify(remaining);
+  wdps(key, encoded);
+  if (!savedValueMatches(encoded, wdp(key, null))) say(p, bot, "所持品の復元記録を更新できませんでした。退避データを確認してください", true);
+  if (restoredCount) { try { const rr = rt(bot); if (shouldRecallcheck({ restoredCount, lastFiredMs: rr.recallcheckLastAt ?? null, nowMs: Date.now() })) { rr.recallcheckAnimAt = Date.now(); rr.recallcheckLastAt = rr.recallcheckAnimAt; } } catch {} }
+}
+
+function persistShardMirror(bot, base, writes) { return mirrorWorldShards({ owner: dp(bot, "cb_owner", ""), base, writes, getWorld: k => world.getDynamicProperty(k), setWorld: (k,v) => world.setDynamicProperty(k,v), verify: base === "cb_exp" ? restoreExpStore : restoreFailAggShardsWithReport }); }
+
+function persistBotShards(bot, base, writes, previous) { return writeBotShards({ base, writes, previous, getBot: k => bot.getDynamicProperty(k), setBot: (k,v) => bot.setDynamicProperty(k,v), verify: base === "cb_exp" ? restoreExpStore : restoreFailAggShardsWithReport }); }
+
+// v0.5.361 stage 2. Fixed-size adapter work on each decision, no terrain reads.
+const gatherSupervisor = new GatherSupervisor({ gapTicks: 40 });
+let gatherSerial = 0;
+const GATHER_EXECUTION_KEYS = ['oreSearch','oreRelocate','mineLeg','spiral','work','workChain','workHoldLeg','excWalk','tunnel','d2Anchor','cave','mineRelocTo','branchFace','mTargetLoc','mTargetEntity','mLock','returnLatch','tunnelExitHold','digUp','mineGain','mineDir','mineRelocAt','mineNoGainFor','mineRetry','mineNavigation','mineDepthShift','oreBranchOnly','tunnelPath','mTargetSince','mTargetType','mTargetKind','mTargetKey','mFound','resteerGuard','resteerHintCache','mStall','plainDigMission','plainDigFoldedFor','oreBudgetTask','oreBudgets','oreSearchTask','oreSearches','oreLegOwners','target'];
+const GATHER_PENDING_KEYS = ['pendingAfterTool','pendingGearSet','pendingConditionOrder','pendingHuntResume','pendingHuntOrder','requestedTool','toolAppliedLegIdx','toolNeed'];
+function gatherIdentity(s) { return { orderId:s.orderId, taskId:s.taskId, legId:s.legId, epoch:s.epoch, dimension:s.dimension }; }
+function isOwnedGather(r, leg = null) {
+  const s = r?.gather?.active;
+  return !!s && !s.terminal && (!leg || !leg.sustain && (leg.gatherOrderId === s.orderId || leg.item === s.item));
+}
+function gatherEmit(bot, r, key, fields) {
+  eventLog.ev(key, fields);
+  if (key === 'gather:report') { const owner = getPlayer(dp(bot,'cb_owner','')); if (owner) say(owner,bot,`採取の状況：収量 ${fields.yield}、残り ${fields.remaining ?? '未確認'}。戦略 ${JSON.stringify(fields.tried)}、最後の観測 ${fields.lastObservation}。${fields.reason === 'all_strategies_stalled' ? '進捗を確認できないため保留します。再開は指示の確認から選べます' : '採取を続けています'}`,true); else r.gather.reportPending = fields; }
+}
+function gatherEnvelope(bot,r,active=r.gather.active,held=r.gather.held) {
+  return {v:1,ownerId:dp(bot,'cb_owner',''),dead:r.gather.dead||[],pendingOwners:r.gather.pendingOwners||{},active:active?.snapshot() || null,held:held?.snapshot() || null};
+}
+function saveGather(bot,r,record=null,s=r.gather.active) {
+  if(r.gather.quarantined)return false;try {
+    const data=gatherEnvelope(bot,r);
+    if(record){if(record.status==='ended')data.dead=[...data.dead.filter(d=>d.orderId!==s.orderId),{...record,taskId:s.taskId}].slice(-32);const slot=r.gather.held===s?'held':'active';data[slot]={...s.snapshot(),status:record.status,suspension:record.suspension,terminal:record.status==='ended'?record:null,committed:record};}
+    const raw=JSON.stringify(data);if(raw.length>30000)return false;
+    bot.setDynamicProperty('cb_gather',raw);const ok=bot.getDynamicProperty('cb_gather')===raw;if(ok)r.gather.dead=data.dead;return ok;
+  } catch { return false; }
+}
+function registerGatherCleanup(bot,r,s) {
+  if(s.bound)return;s.bound=true;s.refs=new Map();
+  for(const key of [...GATHER_EXECUTION_KEYS,...GATHER_PENDING_KEYS])s.registerCleanup(key,()=>{
+    const ref=s.refs.get(key);if(ref!==undefined && r[key]===ref){r[key]=null;}
+    if(key==='pendingAfterTool' && ref!==undefined && (r[key]===null || r[key]===ref))savePendingTool(bot,r);
+    if(key==='pendingGearSet' && ref!==undefined && (r[key]===null || r[key]===ref))clearPendingGearSet(bot,r);
+    if(key==='pendingConditionOrder' && ref!==undefined && (r[key]===null || r[key]===ref))clearPendingCondition(bot,r);
+    const dpKey={pendingAfterTool:'cb_pending_tool',pendingGearSet:'cb_pending_gear',pendingConditionOrder:'cb_pending_condition'}[key];if(dpKey && ref!==undefined && r[key]===null && dp(bot,dpKey,'')!=='')return false;
+  },GATHER_PENDING_KEYS.includes(key)?'pending':'execution');
+  s.registerCleanup('body',()=>{if(r.body){r.body.sim.stopMoving?.();r.body.goalKey=null;r.body.waypoint=null;r.body.walk=null;}r.excavationMove=null;r.mTargetKey='';r.tunnelExiting=false;},'execution');
+  s.registerCleanup('mission',record=>{if(r.mission?.gatherOrderId===s.orderId){r.mission=null;clearPlanRecords(r);persistMission(bot,r,true);dps(bot,'cb_order','');}if(record.route==='cancel'&&r.longtask?.gatherTaskId===s.taskId){r.longtask=null;r.ltLegActive=false;saveLongTask(bot,r);}},'pending');
+}
+function claimGatherState(bot,r,s) {
+  registerGatherCleanup(bot,r,s);
+  for(const key of [...GATHER_EXECUTION_KEYS,...GATHER_PENDING_KEYS]) {
+    const value=r[key];if(value==null)continue;
+    s.refs.set(key,value);if(GATHER_PENDING_KEYS.includes(key)){s.attachments[key]=value;r.gather.pendingOwners[key]=s.orderId;}if(typeof value==='object'&&!Array.isArray(value)&&!(value instanceof WeakMap))value.gatherOrderId=s.orderId;
+  }
+  if(r.mission?.steps?.[r.mission.currentStep]?.target===s.item)r.mission.gatherOrderId=s.orderId;
+}
+function restoreGather(bot,r) {
+  if(r.gather!==undefined)return;
+  r.gather={active:null,held:null,dead:[],pendingOwners:{}};let raw;
+  try{raw=JSON.parse(dp(bot,'cb_gather','')||'null');}catch{return;}
+  if(raw?.v>1){r.gather.quarantined=true;return;}if(!raw||raw.v!==1||raw.ownerId!==dp(bot,'cb_owner',''))return;
+  r.gather.dead=Array.isArray(raw.dead)?raw.dead.slice(-32):[];r.gather.pendingOwners=raw.pendingOwners||{};
+  for(const terminal of r.gather.dead){if(r.mission?.gatherOrderId===terminal.orderId){r.mission=null;persistMission(bot,r,true);}if(terminal.route==='cancel'&&r.longtask?.gatherTaskId===terminal.taskId){r.longtask=null;saveLongTask(bot,r);}for(const key of GATHER_PENDING_KEYS)if(r.gather.pendingOwners[key]===terminal.orderId){r[key]=null;if(key==='pendingAfterTool')clearPendingTool(bot,r);if(key==='pendingGearSet')clearPendingGearSet(bot,r);if(key==='pendingConditionOrder')clearPendingCondition(bot,r);}}
+  for(const slot of ['active','held']){
+    const data=raw[slot],s=GatherSession.restore(data,(key,fields)=>gatherEmit(bot,r,key,fields));if(!s)continue;
+    r.gather[slot]=s;registerGatherCleanup(bot,r,s);s.leg=r.longtask?.legs?.[r.longtask.legIdx] || s.memory?.leg;
+    if(s.terminal){
+      // Tombstone is read before legacy restored state can execute.
+      for(const key of [...GATHER_EXECUTION_KEYS,...GATHER_PENDING_KEYS])if(r[key]?.gatherOrderId===s.orderId || r.gather.pendingOwners[key]===s.orderId)s.refs.set(key,r[key]);
+      if(r.mission?.gatherOrderId===s.orderId){r.mission=null;persistMission(bot,r,true);}
+      if(r.longtask?.gatherTaskId===s.taskId&&s.terminal.route==='cancel'){r.longtask=null;saveLongTask(bot,r);}
+      for(const c of s.cleanup.values())try{c.fn(s.terminal);}catch{}
+      r.gather[slot]=null;
+    }else if(data.committed){
+      s.transitions.set(s.orderId+':'+data.committed.terminalId,{record:data.committed,done:new Set()});
+    }
+  }
+}
+function endGatherOrder(bot,owner,r,route,reason=route,resumeCondition='owner_instruction',session=r.gather?.active) {
+  const s=session;if(!s)return true;if(r.gather.active===s){claimGatherState(bot,r,s);if(route==='cancel'&&r.longtask?.gatherTaskId===s.taskId&&r.mission)r.mission.gatherOrderId=s.orderId;}registerGatherCleanup(bot,r,s);
+  const token=`${route}:${s.epoch}:${s.attempts}:${s.handoffSerial || 0}`;
+  const ok=endGatherSession(s,{route,reason,resumeCondition,terminalId:token,save:record=>saveGather(bot,r,record,s)});
+  if(ok){saveGather(bot,r);eventLog.sumLine();}return ok;
+}
+function suspendGather(bot,owner,r,reason,resumeCondition='owner_instruction') {
+  if(!isOwnedGather(r))return false;const s=r.gather.active;
+  if(s.status==='suspended')return true;
+  s.memory={leg:r.mineLeg?{...r.mineLeg}:null,entry:r.oreSearch?.origin||null};
+  return endGatherOrder(bot,owner,r,'suspend',reason,resumeCondition);
+}
+function gatherMissionExit(bot,owner,r,route) {
+  if(!isOwnedGather(r)){
+    if(route==='cancel'&&r.gather?.held){const s=r.gather.held;if(!endGatherOrder(bot,owner,r,'cancel','owner_cancel','owner_instruction',s))return false;r.gather.held=null;saveGather(bot,r);}return true;
+  }
+  const s=r.gather.active;
+  if(route==='suspend'&&r.mission?.gatherOrderId!==s.orderId)return true;
+  if(route==='suspend'){suspendGather(bot,owner,r,'safety','safe');return false;}
+  if(route==='abort'){suspendGather(bot,owner,r,r.toolNeed||r.longtask?.toolPrepWatch?'tool':'safety',r.toolNeed||r.longtask?.toolPrepWatch?'tool_ready':'safe');return false;}
+  if(route==='complete'&&(r.mission?.gatherOrderId!==s.orderId || s.status==='suspended' && s.suspension?.reason==='tool'))return true; // Tool child completion.
+  if(!endGatherOrder(bot,owner,r,route,route))return false;
+  if(route==='complete'||route==='cancel'){r.gather.active=null;saveGather(bot,r);}return true;
+}
+function prepareGatherOrder(bot,owner,r) {
+  const g=r.gather;if(!g?.active)return true;
+  if(g.active.status==='suspended'){
+    if(g.held&&g.held!==g.active){say(owner,bot,'保留中の採取が1件あります。先に再開または中止してください',true);return false;}
+    g.active.savedOrder={mission:r.mission,longtask:r.longtask};g.held=g.active;g.active=null;return saveGather(bot,r);
+  }
+  return gatherMissionExit(bot,owner,r,'cancel');
+}
+function gatherTaskHeld(r) {
+  const s=r.gather?.active;
+  return !!s&&s.status==='suspended'&&(!s.suspension?.automatic||s.suspension.reason==='safety');
+}
+function tickGatherSupervisor(bot,owner,r,ctx) {
+  restoreGather(bot,r);const g=r.gather;if(g.quarantined)return;
+  const task=r.longtask||r.mission;
+  const step=r.mission?.steps?.[r.mission.currentStep];
+  const leg=r.longtask?.legs?.[r.longtask.legIdx] || (step?.type==='gather_block'?{type:'gather',item:step.target,need:step.need}:null) || r.mineLeg;
+  const eligible=leg && ownsGatherLeg({...leg,type:leg.type||'gather'},requiredLevelFor(leg.item)) && !r.mineLeg?.sustain && !task?.sustainToolRemake && !!(r.mineLeg || r.oreSearch || Number.isFinite(leg.depth));
+  if(!g.active&&eligible){
+    const taskId=task?.gatherTaskId || `${bot.id}:gather:${Date.now()}:${++gatherSerial}`;
+    if(task)task.gatherTaskId=taskId;
+    const legId=leg.gatherLegId || `${taskId}:leg:${r.longtask?.legIdx ?? r.mission?.currentStep ?? 0}`;
+    leg.gatherLegId=legId;
+    g.active=new GatherSession({orderId:`${legId}:order`,taskId,legId,dimension:bot.dimension.id,item:leg.item,need:leg.need||1,emit:(key,fields)=>gatherEmit(bot,r,key,fields)});
+    g.active.leg=leg;leg.gatherOrderId=g.active.orderId;claimGatherState(bot,r,g.active);saveGather(bot,r);if(r.longtask)saveLongTask(bot,r);if(r.mission)persistMission(bot,r,true);
+  }
+  const s=g.active;if(!s)return;
+  if(s.terminal){if(endGatherOrder(bot,owner,r,s.terminal.route,s.terminal.reason)){g.active=null;saveGather(bot,r);}return;}
+  if(s.dimension!==bot.dimension.id){s.dimension=bot.dimension.id;s.epoch++;s.attempt=null;s.lastValidation=null;suspendGather(bot,owner,r,'dimension','world_revalidated');saveGather(bot,r);}
+  const known=ctx.x?.obs?ctx.x.obs.inv==='ok':ctx.x?.invOk===true;
+  const have=known?(ctx.x?.items?.[s.item]||0):null;
+  gatherSupervisor.tick(s,{tick:system.currentTick,have});if(r.oreRelocate?.dest&&s.status==='active')s.approach(`candidate:${r.oreRelocate.candidate?.id || oreOriginKey(r.oreRelocate.dest)}`,dist(bot.location,r.oreRelocate.dest));
+  if(s.status==='active'&&s.pendingAttempt&&s.lastValidation&&system.currentTick-s.lastValidation.tick<=40){
+    const input=s.pendingAttempt;s.pendingAttempt=null;
+    if(!s.attempt)s.beginAttempt(input.token,input.kind);
+    const old=s.strategy;s.closeAttempt(s.attempt.token,{observation:input.observation});s.closed.add(input.token);if(s.closed.size>256)s.closed.delete(s.closed.values().next().value);
+    if(s.strategy!==old || s.strategy===1 && s.zeros[1]>0)s.relocateRequested=true;
+    saveGather(bot,r);
+  }
+  if(s.relocateRequested&&s.status==='active')r.oreBranchOnly=true;
+  if(s.status==='active'){
+    claimGatherState(bot,r,s);
+    if(r.mission?.status==='suspended')suspendGather(bot,owner,r,r.mission.suspendReason==='inv_unreadable'?'inventory':'safety',r.mission.suspendReason==='inv_unreadable'?'inventory_readable':'safe');
+    else if(!ctx.owner?.present)suspendGather(bot,owner,r,'owner_absent','owner_present');
+    else if(ctx.x?.hpKnown===false || ctx.self?.hpPct<0.5 || (ctx.danger?.safetyNearestDist ?? 999)<6)suspendGather(bot,owner,r,'safety','safe');
+    else if(ctx.inv?.full)suspendGather(bot,owner,r,'full','space');
+    else if(r.toolNeed||r.longtask?.toolPrepWatch)suspendGather(bot,owner,r,'tool','tool_ready');
+    else gatherWindow(bot,r,'dig');
+  }else{
+    const reason=s.suspension?.reason;
+    const ready=reason==='full'?!ctx.inv?.full:reason==='tool'?!r.toolNeed&&!r.longtask?.toolPrepWatch:reason==='safety'?ctx.x?.hpKnown===true&&ctx.self?.hpPct>=0.5&&(ctx.danger?.safetyNearestDist??0)>=6:!!ctx.owner?.present;
+    const validation=s.lastValidation;
+    if(ready&&gatherSupervisor.resume(s,{worldKnown:!!validation&&validation.epoch===s.epoch&&validation.dimension===s.dimension&&system.currentTick-validation.tick<=40,inventoryKnown:known,explicit:!!s.resumeRequested})){
+      s.handoffSerial=(s.handoffSerial||0)+1;s.resumeRequested=false;
+      if(!r.mineLeg&&s.memory?.leg)r.mineLeg={...s.memory.leg};
+      if(r.mission?.gatherOrderId===s.orderId){r.mission.status='active';r.mission.suspendReason=null;}
+      claimGatherState(bot,r,s);saveGather(bot,r);
+    }
+  }
+  if(s.status==='suspended'&&s.suspension?.reason==='all_strategies_stalled'&&!s.safetyCommitted){if(endGatherOrder(bot,owner,r,'stalled','all_strategies_stalled'))s.safetyCommitted=true;}
+  if(g.reportPending&&owner){gatherEmit(bot,r,'gather:report',g.reportPending);g.reportPending=null;}
+  if(system.currentTick-(s.savedTick||0)>=1200){s.savedTick=system.currentTick;saveGather(bot,r);}
+}
+function gatherWindow(bot,r,source) {
+  const s=r.gather?.active;if(!s||s.status!=='active')return;
+  if(!s.attempt)s.beginAttempt(`${s.epoch}:work:${s.attempts}`,'window');
+}
+function gatherAttempt(bot,r,token,kind,observation) {
+  const s=r.gather?.active;if(!s||s.status!=='active'||s.pendingAttempt)return;
+  if(s.closed.has(`${s.epoch}:${token}`))return;
+  s.pendingAttempt={token:`${s.epoch}:${token}`,kind,observation};
+}
+function gatherTargetObserved(bot,r,step,ft,ctx) {
+  const s=r.gather?.active;if(!s||step?.type!=='gather_block'||step.target!==s.item)return;
+  const known=ft.found||ft.detail?.state==='absent';
+  s.lastObservation=known?(ft.found?'present':'absent'):'UNKNOWN';
+  if(known&&ctx.x?.obs?.scan==='ok')s.lastValidation={...gatherIdentity(s),tick:system.currentTick};else s.lastValidation=null;
+  if(ft.found&&ft.loc){const key=`target:${ft.typeId}:${oreOriginKey(ft.loc)}`;s.approach(key,dist(bot.location,ft.loc));}
+  if(r.mineLeg&&Number.isFinite(r.mineLeg.depth)&&Math.floor(bot.location.y)===Math.floor(r.mineLeg.depth))s.arrive('depth',Math.floor(r.mineLeg.depth));
+}
+function gatherCandidate(bot,st,c) {
+  const r=bots.get(bot.id),s=r?.gather?.active;if(!s||st.leg?.item!==s.item||c.source==='region_estimate')return;
+  s.expose('candidate',c.id);if(c.state==='selected'&&s.lastCandidateId!==c.id){s.lastCandidateId=c.id;s.attempt=null;s.beginAttempt(`${s.epoch}:candidate:${c.id}:${s.attempts}`,'candidate');}if(s.candidates.size<s.seenLimit)s.candidates.set(c.id,c);
+}
+function gatherArrived(bot,r,move) {
+  const s=r.gather?.active;if(!s)return;s.arrive('relocation',oreOriginKey(move.dest));gatherAttempt(bot,r,`arrival:${oreOriginKey(move.dest)}`,'relocation','arrived');
+}
+function resumeGatherOrder(bot,owner,r) {
+  const g=r.gather,s=g?.held||g?.active;if(!s||s.status!=='suspended')return false;
+  if(g.held){if(g.active||r.mission||r.longtask){say(owner,bot,'今の指示が終わってから保留を再開できます',true);return false;}g.active=s;g.held=null;r.mission=s.savedOrder?.mission||null;r.longtask=s.savedOrder?.longtask||null;}
+  for(const key of GATHER_PENDING_KEYS)if(s.attachments[key]!==undefined)r[key]=s.attachments[key];s.resumeRequested=true;saveGather(bot,r);return true;
+}
+
+function cancelHeldGather(bot,owner,r) {
+  const s=r.gather?.held || (r.gather?.active?.status==='suspended'?r.gather.active:null);if(!s)return false;
+  if(!endGatherOrder(bot,owner,r,'cancel','owner_cancel','owner_instruction',s))return false;
+  if(r.gather.held===s)r.gather.held=null;else r.gather.active=null;saveGather(bot,r);return true;
+}
+
+world.afterEvents.playerLeave.subscribe(ev=>{const bot=botByOwner.get(ev.playerId)?.bot;const r=bot&&bots.get(bot.id);if(r&&isOwnedGather(r))suspendGather(bot,null,r,'owner_absent','owner_present');});

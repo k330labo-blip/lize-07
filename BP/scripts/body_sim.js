@@ -126,8 +126,9 @@ export function createBodyManager(gt, mc, hooks) {
   }
 
   function fail(bot, r, reason, err, now) {
+    hooks.countEvent?.("simmove:" + reason);
     if (r.simMove?.reason !== reason || now >= (r.simLogAt ?? 0)) {
-      hooks.noteFail(bot, "simmove:" + reason, err);
+      hooks.noteFail(bot, "simmove:" + reason, err, { eventCounted: typeof hooks.countEvent === "function" });
       r.simLogAt = now + 200;
     }
     r.simMove = { status: "blocked", reason };

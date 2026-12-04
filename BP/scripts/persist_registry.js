@@ -6,7 +6,7 @@
 // 保存値・保存形式・復元順は一切変えない。版つき6系統は各所有モジュールの
 // 版定数を正とし、本表はその値の写しを宣言として持つ (値の変更は所有側で行う)。
 // 版なしキー (version: null) は「現行形を版1として登録」した状態であり、
-// 版フィールドの導入と移行判定は第2段で行う (第2段まで新規 DP キーの追加は凍結)。
+// 版フィールドの導入と移行判定は第2段で行う (JP-2 裁定で新規 DP キー凍結を解除、P1 移行先を登録)。
 //
 // フィールド:
 //   key:      基本キー名 (接尾辞つきキーは base として登録)
@@ -28,6 +28,20 @@ export const PERSIST_REGISTRY_VERSION = 1;
 
 const B = "bot", W = "world";
 export const PERSIST_KEYS = Object.freeze([
+  { key: "cb_gather", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "gather_session.js / GATHER_VERSION", owner: "gather_session.js", dependsOn: [], note: "P2 active/held session and terminal tombstone, entity lifetime" },
+  { key: "cb_w_home", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_warehouse", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_rel", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_stats", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_endgoal", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_shafts", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_structure", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_initiative", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_forbids", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_allowonly", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_anchor", scope: W, scoped: "owner", kind: "single", format: "json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M2 owner envelope {v,rev,data}; rel aggregates bond/trust/firstday" },
+  { key: "cb_w_exp", scope: W, scoped: "owner", kind: "shards", format: "sharded-json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M1 shards; suffix owner[:table]:index, M2 deferred" },
+  { key: "cb_w_failagg", scope: W, scoped: "owner", kind: "shards", format: "sharded-json", version: 1, versionConst: "persist_world.js / inline v", owner: "persist_world.js", dependsOn: [], note: "P1 M1 shards; suffix owner[:table]:index, M2 deferred" },
   // --- 個体 DP・版なし (第2段で版導入と移行判定を行う) ---
   { key: "cb_allowonly", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "inline v (cyc2498 2b)", owner: "allow_only.js", dependsOn: [], note: "限定 (allowOnly) の永続化" },
   { key: "cb_anchor", scope: B, scoped: null, kind: "single", format: "json", version: 1, versionConst: "inline v (cyc2497 2a)", owner: "main.js", dependsOn: [], note: "帰還アンカー (2a で帯域内 v:1 導入。旧形 v0 は形検証を通れば受理し遅延移行)" },

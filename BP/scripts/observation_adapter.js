@@ -48,7 +48,7 @@ export function createAcquisitionBudget(limit=NON_EMERGENCY_READS_PER_TICK,workL
     stats(){return {tick,providerReads:reads,limit,workUnits:units,workLimit,ddaSteps,cellWrites,frontierVisits};}
   };
 }
-export function createObservationAdapter({budget=createAcquisitionBudget(),space=createObservedSpace(),emit=()=>{},clock=()=>Date.now()}={}){
+export function createObservationAdapter({budget=createAcquisitionBudget(),space=createObservedSpace(),emit=()=>{},clock=()=>Date.now(),onRecord=()=>{}}={}){
   const requests=new Map(),generated=new WeakSet();let serial=0;
   function result(r,status,tick,cost,reason){
     const pending=r.rays?.slice(r.rayIndex).map((ray,i)=>({ray:r.rayIndex+i,nextCell:ray.cells[i===0?r.cellIndex:0]||null,anchor:ray.lastAir||r.pose?.actualEye}))||[{reason:'pose-not-applied'}];
@@ -121,7 +121,7 @@ export function createObservationAdapter({budget=createAcquisitionBudget(),space
       }
       const maxWrites=Math.floor(budget.unitsLeft()/WORK_UNIT.write);
       const write=space.recordRay({air,surfaces,dimension:r.dimension,revision:r.revision,sampleTick:tick,at:clock(),source:r.producer,eye:r.pose.actualEye,protect:true,owner:r.requestId,maxWrites});budget.chargeWrites(write.confirmed);r.unstored=write.unprocessed;
-      for(const item of [...air.map(cell=>({cell})),...surfaces]){const rec=space.read(r.dimension,item.cell);if(rec.state==='OBSERVED')r.observations.push(rec);}
+      for(const item of [...air.map(cell=>({cell})),...surfaces]){const rec=space.read(r.dimension,item.cell);if(rec.state==='OBSERVED'){r.observations.push(rec);onRecord(r,rec);}}
       for(const c of r.observations)space.protect(r.dimension,c.cell,r.requestId);
       if(!r.observations.length&&status==='complete'){status='unknown';reason='no-acquisition';}
       if(r.skipped.length&&status==='complete'){status='unknown';reason='fov-or-distance';}
