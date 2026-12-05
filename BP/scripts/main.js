@@ -9162,7 +9162,7 @@ import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCra
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
-import { createCaveDiscoveryState, discoverySweepDue, noteDiscoverySweep, caveReasonCategory, caveDetectFields, CAVE_DISCOVERY_MIN_DIRECTIONS, CAVE_DISCOVERY_RAY_DISTANCE, caveClassifyHeadline, caveClassifyFields, discoveryEvalReady, noteDiscoveryEvalPending, clearDiscoveryEval, caveCompartmentKey, caveReconDue, noteCaveRecon, caveDiscoveryDirections } from "./cave_discovery_math.js";
+import { createCaveDiscoveryState, discoverySweepDue, noteDiscoverySweep, caveReasonCategory, caveDetectFields, CAVE_DISCOVERY_MIN_DIRECTIONS, CAVE_DISCOVERY_RAY_DISTANCE, caveClassifyHeadline, caveClassifyFields, discoveryEvalReady, noteDiscoveryEvalPending, clearDiscoveryEval, caveCompartmentKey, caveReconDue, noteCaveRecon, caveDiscoveryDirections, caveReconActive } from "./cave_discovery_math.js";
 const CAVE_PROP = "lize:cave_explore";
 function caveEnabled() { try { return world.getDynamicProperty(CAVE_PROP) !== false; } catch { return true; } }
 system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => { if (id !== "lize:cave") return; const on = !/off|0|false/i.test(String(message || "")); try { world.setDynamicProperty(CAVE_PROP, on); } catch {} console.warn(`[LIZE] cave explore ${on ? "ON" : "OFF"}`); }); // /scriptevent lize:cave on|off
@@ -9455,10 +9455,24 @@ function tickCaveSession(bot, owner, r, step, ft) {
     // 入洞の実行 (移動の開始) は従来どおり作業の合間だけ: deferEntry で記録と保留印に留め、
     // 作業が空いた次の評価 (RESCAN 間隔) で通常どおり入る。全面撤廃ではなく安全な分離。
     if (!caveEnabled()) return null;
-    return caveSessionDiscover(bot, owner, r, step, now, { deferEntry: true, force: !!evalDue });
+    const deferredRes = caveSessionDiscover(bot, owner, r, step, now, { deferEntry: true, force: !!evalDue });
+    // RECON-GATE (v0.5.371): 偵察の窓の間はその場に留まる (下の通常経路と同じ保留)。
+    if (!r.cave && r.caveDisc && typeof caveReconActive === "function" && caveReconActive(r.caveDisc, now)) return { found: false, detail: { state: "unknown", via: "cave_recon" } };
+    return deferredRes;
   }
   if (!caveEnabled()) return null;
-  if (!r.caveS || !r.cave) return caveSessionDiscover(bot, owner, r, step, now, evalDue ? { force: true } : undefined);
+  if (!r.caveS || !r.cave) {
+    const res = caveSessionDiscover(bot, owner, r, step, now, evalDue ? { force: true } : undefined);
+    if (res) return res;
+    // RECON-GATE (v0.5.371, work-v370-analysis/ANALYSIS §6 案4): 偵察の窓 (9秒) の
+    // 間は降下 leg を止め、その場で見回しと評価だけを続ける。370 の実測では、
+    // 窓の間も Bot は降下を続けて観測位置が接続口から流れていた。caveGate の
+    // 呼び出し側は detail.via が cave_ で始まる戻り値を「この tick はセッションが
+    // 持つ」として扱うため、保留はこの形で返す (エピソードが始まった場合は
+    // そちらの戻り値が優先する)。
+    if (r.caveDisc && typeof caveReconActive === "function" && caveReconActive(r.caveDisc, now)) return { found: false, detail: { state: "unknown", via: "cave_recon" } };
+    return null;
+  }
   return caveSessionExplore(bot, owner, r, step, now);
 }
 // CLASSIFY-01 (v0.5.367): 分類結果から「今回の発見判定の対象区画」を選ぶ。
@@ -9485,7 +9499,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   if (!observedAt) {
     // SUPPLY-01 (v0.5.368): 観測空間が無く評価に届かなかった回も数えられるようにする
     // (ANALYSIS §8-2: 早期 return の回が痕跡なしでは「評価していない」と区別できない)。
-    try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:discover_eval", { origin: "no_space", originCell: `${oCell.x},${oCell.y},${oCell.z}`, compartments: null, candidate: null, flat: null, forced: !!opts.force, deferred: !!opts.deferEntry, fp: 0, headOres: null, headCorner: null, otherOresMax: null }); } catch {}
+    try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:discover_eval", { origin: "no_space", originCell: `${oCell.x},${oCell.y},${oCell.z}`, compartments: null, candidate: null, flat: null, forced: !!opts.force, deferred: !!opts.deferEntry, fp: 0, headOres: null, headCorner: null, otherOresMax: null, headC1Ceil: null, headC1Open: null, headC1Det: null }); } catch {}
     return null; // 観測空間が無い (shadow 無効) 間は、観測なしに洞窟とは言わない
   }
   r.caveScanAt = now;
@@ -9520,7 +9534,13 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
       const originState = oId == null ? "unknown" : (oId === "minecraft:air" || oId === "minecraft:cave_air" || oId === "minecraft:void_air" ? "air" : "solid");
       let otherOresMax = null;
       if (classified && Array.isArray(classified.compartments)) for (const c of classified.compartments) { if (c === cand || !Array.isArray(c.ores)) continue; if (otherOresMax == null || c.ores.length > otherOresMax) otherOresMax = c.ores.length; }
-      eventLog.ev("cave:discover_eval", { origin: originState, originCell: `${oCell.x},${oCell.y},${oCell.z}`, compartments: classified && Array.isArray(classified.compartments) ? classified.compartments.length : null, candidate: cand ? (cand.labels && cand.labels.target) || null : null, flat: caveReasonCategory(found.why), forced: !!opts.force, deferred: !!opts.deferEntry, fp: fpCells, headOres: cand && Array.isArray(cand.ores) ? cand.ores.length : null, headCorner: headKey, otherOresMax });
+      // VIS-C1 (v0.5.371, work-v370-analysis/ANALYSIS §6 案1): headline 区画の C1 の
+      // 実数 (天井列・開放列・確定列) も毎回載せる。skip 側は間引きで潰れるため、
+      // 偵察の前後で確定列が何列増えたかは、間引きのないこの EV でしか追えない
+      // (370 の最良 run では attempt 2/3 の後の実数が記録に残らなかった)。
+      // 記録のみで、判定には使わない。
+      const headC1 = cand && cand.conditions && cand.conditions.C1 ? cand.conditions.C1 : null;
+      eventLog.ev("cave:discover_eval", { origin: originState, originCell: `${oCell.x},${oCell.y},${oCell.z}`, compartments: classified && Array.isArray(classified.compartments) ? classified.compartments.length : null, candidate: cand ? (cand.labels && cand.labels.target) || null : null, flat: caveReasonCategory(found.why), forced: !!opts.force, deferred: !!opts.deferEntry, fp: fpCells, headOres: cand && Array.isArray(cand.ores) ? cand.ores.length : null, headCorner: headKey, otherOresMax, headC1Ceil: headC1 ? headC1.ceil : null, headC1Open: headC1 ? headC1.open : null, headC1Det: headC1 ? headC1.determined : null });
     }
   } catch {}
   if (cand && cand.labels.target !== "target") {
@@ -9545,7 +9565,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
           noteCaveRecon(r.caveDisc, cand, now);
           if (typeof noteDiscoveryEvalPending === "function") noteDiscoveryEvalPending(r.caveDisc, now);
           try { if (!r.lookSweepState && typeof createLookSweepState === "function") r.lookSweepState = createLookSweepState(); if (r.lookSweepState && !r.lookSweepState.active && typeof startLookSweep === "function") { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(r.lookSweepState, now, by); } } catch {}
-          try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:discover_recon", { key: due.key, attempts: r.caveDisc.reconAttempts, missing: (cand.labels.missing || []).join("+") }); } catch {}
+          try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:discover_recon", { key: due.key, attempts: r.caveDisc.reconAttempts, missing: (cand.labels.missing || []).join("+"), portal: due.portalDist != null ? due.portalDist : null }); } catch {}
         }
       }
     } catch {}

@@ -240,6 +240,10 @@ export const ORE_HOST_ROCKS = new Set(["minecraft:stone", "minecraft:deepslate",
 export const CAVE_CLASSIFY = {
   DEPTH_MIN: 4, HOST_MIN: 8, HOST_SPREAD: 3, FLOOD_RATIO: 0.5,
   TALL_MIN: 3, TALL_CLUSTER_MIN: 6, CEIL_UP: 12, C1_MIN_DETERMINED: 8,
+  // NEAR-ORIGIN (v0.5.371): 候補の残存判定 (nearOrigin) で、接続口が起点から
+  // この距離 (マンハッタン) 以内にある区画だけを near とする。階段坑の水平
+  // ずれ (2〜3) と縦の余裕 (3〜4) を覆う校正値。
+  NEAR_PORTAL_DIST: 6,
 };
 const isCanopy = (id) => !!id && /(_leaves|_log|_wood)$/.test(id); // C1: 木・葉は天井に数えない
 const ARTIFICIAL_IDS = new Set(["minecraft:ladder", "minecraft:rail", "minecraft:golden_rail", "minecraft:detector_rail", "minecraft:activator_rail", "minecraft:web"]);
@@ -255,6 +259,8 @@ const isArtificial = (id) => !!id && (ARTIFICIAL_IDS.has(id) || /(_planks|_fence
 //   water/lava/sky/skyCeil/skyUnknown/skyCols/cave/why) を持ち、そのまま完遂判定・
 //   目標選択・decideEnter に渡せる。加えて conditions (C1〜C6 の {v:'T'|'F'|'U', 根拠})
 //   と labels ({shape, origin, knowledge, missing, target, reason}) を持つ。
+//   v0.5.371: 接続口の錨セル (anchorCell) と起点からの距離 (portalDist) も持つ
+//   (同一性キー・nearOrigin・偵察ゲートの材料。詳細は集計部の PORTAL-ID コメント)。
 export function detectCaveClassified(observedAt, origin, { ignore = null, blocked = null, scanMax = CAVE.SCAN_MAX, scanR = CAVE.SCAN_R, ownKnown = null } = {}) {
   const o = { x: Math.floor(origin.x), y: Math.floor(origin.y), z: Math.floor(origin.z) };
   const empty = { compartments: [], originComp: null, originOwn: false, ownCells: 0, truncated: false, ores: [], frontier: [] };
@@ -326,19 +332,41 @@ export function detectCaveClassified(observedAt, origin, { ignore = null, blocke
     const cellSet = new Set(comp.cells.map((c) => key(c.x, c.y, c.z)));
     comp.cellSet = cellSet;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    const portals = new Set(); const adjGroups = new Set();
+    const portals = new Set(); const adjGroups = new Set(); const originPortals = [];
     for (const c of comp.cells) {
       minX = Math.min(minX, c.x); maxX = Math.max(maxX, c.x); minY = Math.min(minY, c.y); maxY = Math.max(maxY, c.y); minZ = Math.min(minZ, c.z); maxZ = Math.max(maxZ, c.z);
       for (const [dx, dy, dz] of N6) {
         const nk = key(c.x + dx, c.y + dy, c.z + dz);
         if (cellSet.has(nk)) continue;
-        if (cells.has(nk)) { portals.add(key(c.x, c.y, c.z)); const g = groupOf.get(nk); if (g) adjGroups.add(g); }
+        if (cells.has(nk)) { portals.add(key(c.x, c.y, c.z)); const g = groupOf.get(nk); if (g) adjGroups.add(g); if (originGroup != null && g === originGroup) originPortals.push(c); }
       }
     }
     comp.span = [maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1];
     comp.air = comp.cells.length;
     comp.adjacentGroups = adjGroups;
-    comp.nearOrigin = comp === originComp || (originGroup != null && adjGroups.has(originGroup)) || comp.cells.some((c) => Math.abs(c.x - o.x) + Math.abs(c.y - o.y) + Math.abs(c.z - o.z) <= 1);
+    // PORTAL-ID (v0.5.371, work-v370-analysis/ANALYSIS §6 案2・案4): 接続口の錨と
+    // 距離。錨 = 起点グループ (自分のいる坑道) に隣接する区画側セルのうち起点に
+    // 最も近いもの (同距離は座標の辞書順で決定的に選ぶ)。同一性キー
+    // (cave_discovery_math の caveCompartmentKey) の材料で、区画の実セルなので
+    // 区画が成長しても接続口が動かない限り変わらない。portalDist は起点から錨
+    // までのマンハッタン距離で、起点が区画の中にある場合は 0、起点グループに
+    // 接していない区画では null (接続口が確認できない)。
+    comp.anchorCell = null;
+    comp.portalDist = comp === originComp ? 0 : null;
+    if (originPortals.length) {
+      let best = null, bestD = Infinity;
+      for (const c of originPortals) {
+        const d = Math.abs(c.x - o.x) + Math.abs(c.y - o.y) + Math.abs(c.z - o.z);
+        if (d < bestD || (d === bestD && best && (c.x < best.x || (c.x === best.x && (c.y < best.y || (c.y === best.y && c.z < best.z)))))) { best = c; bestD = d; }
+      }
+      comp.anchorCell = { x: best.x, y: best.y, z: best.z };
+      if (comp !== originComp) comp.portalDist = bestD;
+    }
+    // NEAR-ORIGIN (v0.5.371, ANALYSIS §6 案3): 残存判定は「起点グループ (坑道
+    // 全体) への隣接」では広すぎた (地表で坑道に接する区画が、坑道の底にいる
+    // 時点でも候補に残り続けた)。接続口が起点の近傍 (NEAR_PORTAL_DIST 以内)
+    // にある場合だけ near とする。
+    comp.nearOrigin = comp === originComp || (comp.portalDist != null && comp.portalDist <= CAVE_CLASSIFY.NEAR_PORTAL_DIST) || comp.cells.some((c) => Math.abs(c.x - o.x) + Math.abs(c.y - o.y) + Math.abs(c.z - o.z) <= 1);
     // 列の分類 (C1): 区画の列ごとに最上部セルから上を見て、天井の証拠/開けている証拠/不明を数える。
     // 365 の列分類 (起点+6 より上のセルだけ) と違い、区画の全列を最上部から数える (J7 の広げる方向)。
     const colYs = new Map();

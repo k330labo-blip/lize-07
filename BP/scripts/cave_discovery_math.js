@@ -50,7 +50,7 @@ export const CAVE_DISCOVERY_DRIFT = 10;
 export const CAVE_DISCOVERY_SWEEP_MS = 20000;
 
 export function createCaveDiscoveryState() {
-  return { sweepAt: 0, x: null, y: null, z: null, sweeps: 0, evalPending: false, evalNotedAt: 0, evalSawActive: false, reconKey: null, reconAttempts: 0, reconLastAt: 0, reconUntil: 0 };
+  return { sweepAt: 0, x: null, y: null, z: null, sweeps: 0, evalPending: false, evalNotedAt: 0, evalSawActive: false, reconKey: null, reconAttempts: 0, reconLastAt: 0, reconUntil: 0, reconByKey: {} };
 }
 
 // ===== RECON-C1 (v0.5.370): C1 不足時の偵察 (work-v369-analysis/ANALYSIS §5-F1) =====
@@ -74,42 +74,101 @@ export const CAVE_RECON_DIRECTIONS = [[0, -90], [0, -65], [-45, -65], [45, -65],
 export const CAVE_RECON_MAX_ATTEMPTS = 3;
 export const CAVE_RECON_COOLDOWN_MS = 20000;
 export const CAVE_RECON_WINDOW_MS = 9000;
+// RECON-GATE (v0.5.371, work-v370-analysis/ANALYSIS §6 案4): 偵察の attempt は、
+// Bot が候補区画の接続口 (起点グループに隣接する区画側セル) の近傍にいる時だけ
+// 消費する。portalDist (cave_explore が分類時に数える起点から最寄りの接続口セル
+// までのマンハッタン距離) がこの値以内でのみ発動し、遠方の評価では保留して
+// 回数を数えない。370 の実測では attempt 2/3 が接続口から 6〜10 セル下の坑道で
+// 消費され、真上方向の観測が自分の坑道の列しか調べられなかった。3 は接続口に立つ
+// 場合の距離 1〜2 に、階段坑の水平ずれ分 (1〜2) の余裕を加えた校正値。
+export const CAVE_RECON_PORTAL_DIST = 3;
+// 試行状態の保持 (v0.5.371): キーごとの小さいマップに保持し、上限件数と失効を
+// 持たせる。降下中に headline が行き来する区画は断片・本体・近傍で数件程度で、
+// 8 件あれば通常の1回の降下で現れる区画は収まる。失効 10 分は「1回の接続口
+// 通過とその前後の評価」を十分に覆い、それより古い予算は別の降下・別の場所の
+// ものとして数え直してよい長さ。
+export const CAVE_RECON_KEY_CACHE_MAX = 8;
+export const CAVE_RECON_KEY_TTL_MS = 600000;
 
-// 区画の同一性キー: 最小隅 (全セルの最小 x/y/z) + 空気セル数。F5 の skip 間引きの
-// 拡張と、偵察の予算キーで共用する。セルを持たない区画は null (同一性なし)。
+// 区画の同一性キー (v0.5.371 で安定化)。370 までは「最小隅 + 空気セル数」だったが、
+// 空気セル数は観測が進むたびに変わるため、同じ物理的区画でも評価ごとに別キーに
+// なり、偵察の予算が成長のたびにリセットされていた (s370-a: air 162→170 で別キー)。
+// 新しいキーは接続口の錨セル (cave_explore が分類時に置く anchorCell: 起点
+// グループに隣接する区画側セルのうち起点に最も近いもの) を使う。錨は区画の
+// 実セルそのものなので、異なる区画が同じキーになることは構造的に無い。錨は
+// 接続口 (掘った坑道と区画の接点) にあり、区画が成長しても接続口自体は動かない
+// ため、観測の蓄積でキーは変わらない。錨を持たない区画 (起点グループに接して
+// いない) は最小隅のみで識別する (air 数は使わない。最小隅も走査の切り取りで
+// 動きうるが、air 数よりはるかに安定)。F5 の skip 間引きと偵察の予算キーで共用。
 export function caveCompartmentKey(comp) {
-  if (!comp || !Array.isArray(comp.cells) || !comp.cells.length) return null;
+  if (!comp) return null;
+  const a = comp.anchorCell;
+  if (a && Number.isFinite(a.x) && Number.isFinite(a.y) && Number.isFinite(a.z)) return `p:${a.x},${a.y},${a.z}`;
+  if (!Array.isArray(comp.cells) || !comp.cells.length) return null;
   let minX = Infinity, minY = Infinity, minZ = Infinity;
   for (const c of comp.cells) {
     if (!c || !Number.isFinite(c.x) || !Number.isFinite(c.y) || !Number.isFinite(c.z)) continue;
     if (c.x < minX) minX = c.x; if (c.y < minY) minY = c.y; if (c.z < minZ) minZ = c.z;
   }
   if (!Number.isFinite(minX)) return null;
-  return `${minX},${minY},${minZ}:${comp.cells.length}`;
+  return `c:${minX},${minY},${minZ}`;
 }
 
-// 偵察が要るか。分類が判定不能 (target=unknown) で不足に C1 が含まれ、同一区画の
-// 試行上限とクールダウンを満たす時だけ due。区画が変われば予算は新しい区画のもの
-// になる (attempts はキーごとに数える)。
+// キーごとの試行状態を読む。失効 (TTL 超過) したエントリは「予算なし」として
+// 扱う (ここでは消さない。掃除は noteCaveRecon 側)。
+function reconEntry(state, key, now) {
+  if (!state || !state.reconByKey || key == null) return null;
+  const e = state.reconByKey[key];
+  if (!e) return null;
+  if (finite(now) && now - (e.lastAt || 0) > CAVE_RECON_KEY_TTL_MS) return null;
+  return e;
+}
+
+// 偵察が要るか。分類が判定不能 (target=unknown) で不足に C1 が含まれ、接続口の
+// 近傍におり、同一区画の試行上限とクールダウンを満たす時だけ due。試行回数は
+// キーごとのマップで保持するため、headline が別区画へ移って戻ってきても
+// リセットされない。クールダウンはキー単位に加えて全体 (reconLastAt) にも
+// 効かせ、キーの交互切替で間隔を回避できないようにする (ANALYSIS §6 案2)。
 export function caveReconDue(state, comp, now) {
   if (!state || !comp || !comp.labels || !finite(now)) return { due: false, why: "invalid" };
   if (comp.labels.target !== "unknown") return { due: false, why: "not_unknown" };
   if (!(comp.labels.missing || []).includes("C1")) return { due: false, why: "c1_not_missing" };
   const key = caveCompartmentKey(comp);
   if (key == null) return { due: false, why: "no_key" };
-  const attempts = key === state.reconKey ? (state.reconAttempts || 0) : 0;
-  if (attempts >= CAVE_RECON_MAX_ATTEMPTS) return { due: false, why: "exhausted", key, attempts };
-  if (attempts > 0 && now - (state.reconLastAt || 0) < CAVE_RECON_COOLDOWN_MS) return { due: false, why: "cooldown", key, attempts };
-  return { due: true, why: "c1_evidence", key, attempts };
+  // RECON-GATE: 接続口が確認できない (portalDist が無い) 場合も、遠い場合も、
+  // attempt は消費せず保留する (接続口に戻った評価で改めて判定する)。
+  const portalDist = comp.portalDist == null ? null : comp.portalDist;
+  if (portalDist == null || portalDist > CAVE_RECON_PORTAL_DIST) return { due: false, why: "far_from_portal", key, portalDist };
+  const entry = reconEntry(state, key, now);
+  const attempts = entry ? (entry.attempts || 0) : 0;
+  if (attempts >= CAVE_RECON_MAX_ATTEMPTS) return { due: false, why: "exhausted", key, attempts, portalDist };
+  if (attempts > 0 && now - (entry.lastAt || 0) < CAVE_RECON_COOLDOWN_MS) return { due: false, why: "cooldown", key, attempts, portalDist };
+  if ((state.reconLastAt || 0) > 0 && now - state.reconLastAt < CAVE_RECON_COOLDOWN_MS) return { due: false, why: "cooldown", key, attempts, portalDist };
+  return { due: true, why: "c1_evidence", key, attempts, portalDist };
 }
 
-// 偵察の開始を記録する (試行回数・時刻・窓)。キーが変われば回数は数え直し。
+// 偵察の開始を記録する (試行回数・時刻・窓)。回数はキーごとのマップに保持し、
+// reconKey / reconAttempts / reconLastAt は「直近に使ったキー」の写しとして
+// 併せて更新する (記録側の読み手のため)。失効したエントリはここで掃除し、
+// 件数が上限を超えたら最も古いものから落とす。
 export function noteCaveRecon(state, comp, now) {
   if (!state || !finite(now)) return state;
   const key = caveCompartmentKey(comp);
   if (key == null) return state;
-  if (key !== state.reconKey) { state.reconKey = key; state.reconAttempts = 0; }
-  state.reconAttempts = (state.reconAttempts || 0) + 1;
+  if (!state.reconByKey || typeof state.reconByKey !== "object") state.reconByKey = {};
+  const byKey = state.reconByKey;
+  for (const k of Object.keys(byKey)) { const e = byKey[k]; if (!e || now - (e.lastAt || 0) > CAVE_RECON_KEY_TTL_MS) delete byKey[k]; }
+  const entry = byKey[key] || { attempts: 0, lastAt: 0 };
+  entry.attempts = (entry.attempts || 0) + 1;
+  entry.lastAt = now;
+  byKey[key] = entry;
+  const keys = Object.keys(byKey);
+  if (keys.length > CAVE_RECON_KEY_CACHE_MAX) {
+    keys.sort((a, b) => (byKey[a].lastAt || 0) - (byKey[b].lastAt || 0));
+    for (const k of keys.slice(0, keys.length - CAVE_RECON_KEY_CACHE_MAX)) if (k !== key) delete byKey[k];
+  }
+  state.reconKey = key;
+  state.reconAttempts = entry.attempts;
   state.reconLastAt = now;
   state.reconUntil = now + CAVE_RECON_WINDOW_MS;
   return state;
