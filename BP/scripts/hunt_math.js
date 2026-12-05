@@ -23,6 +23,21 @@ export function huntTypeMatches(target, typeId) {
   } catch { return false; }
 }
 
+// HUNT-NODROP-01 (v0.5.364): ドロップを持たない種別の明示定義。
+// 根拠は実データ: BDS バニラ BP の loot_tables/entities/ に村人・行商人の
+// ルートテーブルは存在せず (どちらも minecraft:loot を持たない)、倒しても何も落とさない。
+// 行商人のラマは対象外: その実体定義は loot_tables/entities/llama.json
+// (leather 0-2) を参照するドロップ持ちであり、従来どおり回収で数える。
+// ゾンビ村人は rotten_flesh のドロップ持ちで別種 (照合でも一致しない)。
+const HUNT_NO_DROP_TYPES = ["minecraft:villager", "minecraft:wandering_trader"];
+/** その種別がドロップを持たないか (世代IDの等価込み)。 */
+export function huntHasNoDrops(typeId) {
+  try {
+    if (!typeId || typeof typeId !== "string") return false;
+    return HUNT_NO_DROP_TYPES.some((t) => huntTypeMatches(t, typeId));
+  } catch { return false; }
+}
+
 /**
  * 死亡実体を現行 hunt ステップの進捗として数えてよいか。
  * @param {string|null|undefined} stepTarget hunt_entity ステップの target

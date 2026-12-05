@@ -142,7 +142,7 @@ import { pickaxeItemForLevel, requiredLevelFor, GROUPS } from "./bootstrap.js"; 
 import { createResidueState, residueTick, emitResidueParticle } from "./env_residue.js"; // POLISH-FX-ENVRESIDUE-01 (cycle0942): 環境残留表現の状態機械 (パーティクルID未照合の間は記録のみ)
 import { createSfxState, sfxDigHit, sfxDigBreak, sfxStep, sfxPlace, sfxPickup, sfxSplash, sfxEat, sfxAttack, sfxLand, sfxHurt } from "./sfx.js"; // POLISH-SND-LAND-01/HURT-01 (cycle0942): 着地音・被弾音も配線 // POLISH-SND-SWIM-01 (cycle0731): 入水/出水音も配線 // POLISH-SND-PICKUP-01 (cycle0710): 回収音も配線 // 要望バッチF (v0.4.88): 素材別サウンド
 import { findSources, planFor, entitySourceIds, SOURCING } from "./sourcing.js";
-import { huntKillCounts, nearestEntityOfType, huntCredit, noteHuntHit, huntLedgerHitAt } from "./hunt_math.js"; // HUNT-ANIMAL-PROGRESS-01 / HUNT-NEAREST-01 (cyc2385) / HUNT-CREDIT-01 (cyc2453): 帰属の純粋核
+import { huntKillCounts, nearestEntityOfType, huntCredit, noteHuntHit, huntLedgerHitAt, huntHasNoDrops } from "./hunt_math.js"; // HUNT-ANIMAL-PROGRESS-01 / HUNT-NEAREST-01 (cyc2385) / HUNT-CREDIT-01 (cyc2453): 帰属の純粋核 / HUNT-NODROP-01 (v0.5.364): ドロップ無し種別の判定
 import { createMission, advance, missionSummary, withdrawKeyOf, STEP_TYPES } from "./mission.js";
 import { selectWithdrawCandidate, candKeyForFirstStep } from "./withdraw_candidate.js"; // Phase3 candKey B1 (v0.4.26): 候補選定・射影の純粋関数
 import { scanOpportunities, noteAttempt, pruneCooldowns } from "./side_tasks.js";
@@ -3937,7 +3937,11 @@ const SUSTAIN_PIT_DEFAULT_DEPTH = -58; // SUSTAIN-PIT-01: 指定が無ければ�
 const SUSTAIN_BRANCH_DEFAULT_DEPTH = -54, SUSTAIN_BRANCH_LEG_ITEM = "minecraft:diamond_ore";
 // ブランチマイニング：目標深度まで縦穴を掘り、深度では前方を掘り進む。鉱石が見つかれば通常の採取に戻る。
 function tickBranchMine(bot, owner, r, ctx) { if (typeof isOwnedGather === "function" && isOwnedGather(r, r.mineLeg)) { const session = r.gather.active; if (session.status !== "active") return; if (session.relocateRequested) { session.relocateRequested = false; const leg = r.mineLeg || session.leg || session.memory?.leg; if (leg) relocateOreSearch(bot,owner,r,leg,"gather_strategy",1); return; } }
-  if (r.excWalk) return; const leg = r.mineLeg; if (!leg) return; // B1: 歩行中は待つ
+  const leg = r.mineLeg; if (!leg) return;
+  // SPIRAL-SPEED-01 (v0.5.364) 案B: 螺旋の段移動 (branch_advance) の歩行中だけは早期 return しない。
+  // 次段セルの掘削を歩行と重ねるためで、再同期の抑制と移動の再発行ガードは螺旋分岐側に置く。
+  const spiralFlight = !!(r.excWalk && r.excWalk.reason === "branch_advance" && r.spiral && !r.spiral.up && r.spiral.key === `${leg.item || ""}@${leg.depth ?? ""}`);
+  if (r.excWalk && !spiralFlight) return; // B1: 歩行中は待つ
   // キュー7 (cycle1443): survey ヒント方向 (本関数内に置く: digdown E2E ハーネスが本関数を逐語抽出して評価するため)
   const surveyHintDir = () => {
     try {
@@ -4010,7 +4014,7 @@ function tickBranchMine(bot, owner, r, ctx) { if (typeof isOwnedGather === "func
     // LAVA-SAFETY-01 (v0.5.303): 安全層。溶岩に面したセルは掘らない (掘ると流れ込む/その先へ降りる)。
     // 液体扱いで返し、螺旋は離れた場所での作り直し→畳み、前方掘りは方向転換、上り螺旋は畳みの既存出口へ流す。
     try { if (lavaNear(dim, { x, y, z })) { r.lastLavaGuard = { x, y, z, at: Date.now(), via: "branch" }; return "liquid"; } } catch {}
-    if (startWork(bot, r, { x, y, z, typeId: b.typeId }, { skipAccess: true })) { if (r.work && r.branchFace?.leg === leg && r.branchFace.sampling) r.work.branchFace = r.branchFace; r.target = { x: x + 0.5, y, z: z + 0.5 }; tickWork(bot, owner, r, ctx); tickWork(bot, owner, r, ctx); tickWork(bot, owner, r, ctx); } // 掘削ペース×3（縦穴・坑道を実用速度で）。v0.4.76 a06 M3: 坑道セル自体が対象なので遮蔽解決はしない
+    if (startWork(bot, r, { x, y, z, typeId: b.typeId }, { skipAccess: true })) { if (r.work && r.branchFace?.leg === leg && r.branchFace.sampling) r.work.branchFace = r.branchFace; r.target = { x: x + 0.5, y, z: z + 0.5 }; tickWork(bot, owner, r, ctx); tickWork(bot, owner, r, ctx); tickWork(bot, owner, r, ctx); tickWork(bot, owner, r, ctx); } // 掘削ペース×4（縦穴・坑道を実用速度で）。v0.4.76 a06 M3: 坑道セル自体が対象なので遮蔽解決はしない / SPIRAL-SPEED-01 (v0.5.364) 案A: ×3 では硬さ4のカウントダウンが脳周期2回に跨り螺旋1段が8周期に量子化していた。×4 で同一周期内に破壊開始まで進める
     // cycle0922 キュー0副次 (a02 P0): tickWork が TOOL_INSUFFICIENT で畳んでも無条件に "digging" を返すと、
     // 呼び出し側が同セルを毎 tick 再試行し 30 秒終了保証の対象外で無限ループになる。鮮度つきで伝播させる。
     try { const lb = r.lastBreak; if (lb && lb.reason === "TOOL_INSUFFICIENT" && lb.item === b.typeId && Date.now() - (lb.at || 0) < 2000) return "tool"; } catch {}
@@ -4081,7 +4085,7 @@ function tickBranchMine(bot, owner, r, ctx) { if (typeof isOwnedGather === "func
     const st0 = r.spiral, k0 = `${leg.item || ""}@${leg.depth ?? ""}`;
     if (st0 && st0.key === k0) {
       const lk0 = spiralLocateK(st0, pos), tot0 = spiralStepsTotal(st0);
-      if (lk0 != null && lk0 >= tot0) { const h0 = spiralHeading(st0, tot0); r.mineDir = { x: h0[0], z: h0[1] }; r.spiral = null; applyReSteer(); }
+      if (lk0 != null && lk0 >= tot0 && !r.excWalk) { const h0 = spiralHeading(st0, tot0); r.mineDir = { x: h0[0], z: h0[1] }; r.spiral = null; applyReSteer(); } // SPIRAL-SPEED-01 案B: 段移動の歩行中に完了へ落とさない (前方掘りが歩行を上書きするため、着地後の tick で完了させる)
     }
   } catch {}
   // SPIRAL-GUARD-EARLYEXIT-01 (v0.5.268, 実機報告): ガード (pos.y > targetY + 2) だけだと、深度 = 現在y-4 の
@@ -4142,14 +4146,20 @@ function tickBranchMine(bot, owner, r, ctx) { if (typeof isOwnedGather === "func
       const v = chooseSpiralVariant({ y0: Math.floor(pos.y), targetY, wantDir });
       st = r.spiral = { ...createSpiral({ x: Math.floor(pos.x), z: Math.floor(pos.z), y: Math.floor(pos.y), targetY, chirality: v.chirality, phase: v.phase }), key: sKey }; try { rememberShaft(bot, r, st); } catch {}
     } else {
-      const lk = (() => { const k0 = spiralLocateK(st, pos); return k0 != null ? k0 : (typeof spiralNearK === "function" ? spiralNearK(st, pos, st.k) : null); })(); // v0.5.327 §1: 段のセルから少しずれた (降り切る前・2×2 の隣の柱) だけなら近い段に合わせ直す
-      const ru2 = (lk == null && !st.reused && typeof reuseKnownShaft === "function") ? (() => { const keep = r.knownShafts; return reuseKnownShaft(bot, r, pos, targetY, sKey, st); })() : null; /* v0.5.327 §1: 今掘っている自分の螺旋は再利用の候補にしない */ if (ru2 === "walk") return; if (ru2) { st = r.spiral = ru2; } else if (lk == null) { // 螺旋の外に出ている (SHAFT-REUSE-01 v0.5.311: 先に既知の螺旋を探す): 現在セルで再アンカー (交差セルは「既に空＝開通済み」で吸収)
+      // SPIRAL-SPEED-01 (v0.5.364) 案B: 段 st.k への歩行中 (excWalk の行き先が段 st.k のセル) は再同期で k を戻さない。
+      // 未着地の位置では locateK が旧段を返すため、そのまま合わせると歩行周期が丸ごと再同期に消費されていた。
+      // 掘削ゲートは実際の目位置で評価されるので、未着地でも次段セルの掘削先行は正しく判定できる。
+      const fcB = spiralStepCell(st, st.k);
+      const flyingB = !!(r.excWalk && r.excWalk.reason === "branch_advance" && Math.abs(r.excWalk.dest.x - (fcB.x + 0.5)) < 0.6 && Math.abs(r.excWalk.dest.z - (fcB.z + 0.5)) < 0.6 && Math.abs(r.excWalk.dest.y - fcB.y) < 1.6);
+      const lk = flyingB ? st.k : (() => { const k0 = spiralLocateK(st, pos); return k0 != null ? k0 : (typeof spiralNearK === "function" ? spiralNearK(st, pos, st.k) : null); })(); // v0.5.327 §1: 段のセルから少しずれた (降り切る前・2×2 の隣の柱) だけなら近い段に合わせ直す
+      const ru2 = (!flyingB && lk == null && !st.reused && typeof reuseKnownShaft === "function") ? (() => { const keep = r.knownShafts; return reuseKnownShaft(bot, r, pos, targetY, sKey, st); })() : null; /* v0.5.327 §1: 今掘っている自分の螺旋は再利用の候補にしない */ if (ru2 === "walk") return; if (ru2) { st = r.spiral = ru2; } else if (lk == null) { // 螺旋の外に出ている (SHAFT-REUSE-01 v0.5.311: 先に既知の螺旋を探す): 現在セルで再アンカー (交差セルは「既に空＝開通済み」で吸収)
         const wantDir = r.mineDir ? [r.mineDir.x, r.mineDir.z] : (() => { const hd = surveyHintDir(); return hd ? [hd.x, hd.z] : [1, 0]; })(); // キュー7 (cycle1443): 螺旋の出口方向を survey ヒントへ寄せる
         const v = chooseSpiralVariant({ y0: Math.floor(pos.y), targetY, wantDir });
         st = r.spiral = { ...createSpiral({ x: Math.floor(pos.x), z: Math.floor(pos.z), y: Math.floor(pos.y), targetY, chirality: v.chirality, phase: v.phase }), key: sKey }; try { rememberShaft(bot, r, st); } catch {}
       } else if (!ru2) st.k = lk;
     }
     const total = spiralStepsTotal(st);
+    if (st.k >= total && r.excWalk) { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // SPIRAL-SPEED-01 案B: 最終段への歩行中に完了へ落とさない (着地後の tick で通常完了させる)
     if (st.k >= total) { try { shaftNoteBottom(bot, r, st, st.targetY); } catch {} const h = spiralHeading(st, total); r.mineDir = { x: h[0], z: h[1] }; r.spiral = null; applyReSteer(); /* 到達: この tick は前方掘りへ落とす */ }
     else {
       for (const c of spiralDigCells(st, st.k + 1)) { // 頭上→足元の順 (順序がゲート成立の要)
@@ -4166,6 +4176,7 @@ function tickBranchMine(bot, owner, r, ctx) { if (typeof isOwnedGather === "func
       const dest = { x: step.x + 0.5, y: step.y, z: step.z + 0.5 };
       const tg = tunnelGateDest(bot, r, dest);
       if (!tg.dest && tg.action === "digging") { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } /* v0.5.326 §1: 身体が掘っている間は gate_hold にしない */ if (!tg.dest) { holdGateHeld(step); return; } // hold: k を進めない。SPIRAL-GATEHOLD-NOEXIT (cycle1421): 累計30秒で leg を畳む
+      if (r.excWalk) { r.target = { x: pos.x, y: pos.y, z: pos.z }; return; } // SPIRAL-SPEED-01 (v0.5.364) 案B: 前段への歩行中は掘削の先行のみ。移動の再発行と st.k の前進は着地後の tick で行う (excWalk を上書きしない)
       if (!r.tunnelPath) r.tunnelPath = [];
       r.tunnelPath.push({ x: pos.x, y: pos.y, z: pos.z }); if (r.tunnelPath.length > 400) r.tunnelPath.shift();
       if (typeof excavationMoveTo === "function") excavationMoveTo(bot, r, tg.dest, "branch_advance"); /* B1: 螺旋も身体が歩いて降りる */ else { try { bot.teleport(tg.dest); noteTunnelTp(r, "branch_advance"); try { bodies.followExcavation(bot, r, "branch_advance"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {} }
@@ -4582,6 +4593,9 @@ function deliverAmountToOwner(bot, owner, target, amount) {
   return giveUsedBreakdown(bc, oc, used); // GROUP-ALIAS-01: 実ID内訳のまま渡す
 }
 function doDeliver(bot, owner, r, m) {
+  // HUNT-NODROP-01 (v0.5.364): ドロップを持たない種別の狩猟は渡す物が無い (討伐の成立そのものが成果)。
+  // 0 個の移送を「失敗」にせず、納品は完了として扱う (拠点入庫の経路も同じ)。
+  if (m.huntLoot && m.order?.kind === "hunt" && typeof huntHasNoDrops === "function" && huntHasNoDrops(m.order.target)) { r.deliveredFlag = true; r.deliverFail = false; return; }
   if (m.order.returnTo === "home") { if (m.huntLoot && typeof depositHuntLoot === "function") return depositHuntLoot(bot, owner, r, m); execArrive(bot, owner, { act: "deposit" }, r.lastCtx || {}, null); if (r.justDeposited) { r.deliveredFlag = true; r.deliverFail = false; } return; }
   // O5-KURE-GIVE-01 (cyc2517): give の納品は要求個数だけに限定する (余剰・副産物はリゼに残る)
   if (m.order.give && m.order.target) {
@@ -11868,6 +11882,9 @@ function huntItemIds(entity) {
 function huntRecovered(m, step, counts) {
   if (step?.type !== "hunt_entity" || m.order.legsOnly) return null;
   const loot = m.huntLoot ??= { baseline: { ...counts }, ids: huntItemIds(step.target), kills: 0, sites: [] };
+  // HUNT-NODROP-01 (v0.5.364): ドロップを持たない種別 (村人・行商人) は回収では永遠に数えられず、
+  // 討伐できても回収レグが枯渇して中断になっていた。討伐数そのものを進捗とする (measure 側の min(kills) と一致)。
+  if (typeof huntHasNoDrops === "function" && huntHasNoDrops(step.target)) return loot.kills || 0;
   return loot.ids.reduce((n, id) => n + Math.max(0, (counts[id] || 0) - (loot.baseline[id] || 0)), 0);
 }
 
@@ -11885,6 +11902,7 @@ function noteHuntLootDeath(r, dead) {
 function tickHuntPickup(bot, owner, r, m, step, obs, scan, ctx) {
   const loot = m.huntLoot;
   if (step?.type !== "hunt_entity" || !loot?.deadline || obs.huntRecovered >= step.need) return false;
+  if (typeof huntHasNoDrops === "function" && huntHasNoDrops(step.target)) return false; // HUNT-NODROP-01 (v0.5.364): ドロップ無し種別に回収フェーズは無い (討伐数でステップが完了する)
   const sites = loot.sites.filter(s => s.dim === bot.dimension.id);
   const site = sites[sites.length - 1];
   const pos = bot.location;
