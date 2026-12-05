@@ -235,9 +235,11 @@ export const ORE_HOST_ROCKS = new Set(["minecraft:stone", "minecraft:deepslate",
 //   DEPTH_MIN=4 (C4 奥行き, D1 決定) / HOST_MIN=8 + HOST_SPREAD=3 (C6 絶対数方式, D2 決定)
 //   FLOOD_RATIO=0.5 (C5 帯水層, J1 決定) / TALL 系は C3 規模 (DESIGN §2.3 の Codex 案:
 //   高さ3の列が 2x3 のまとまり + 体積40以上。Claude 案の12本連結との校正は段階5)
+//   C1_MIN_DETERMINED=8 (C1 の最低証拠量, v0.5.370 で導入した暫定の校正値。
+//   DEFINITION.md の C1 へ校正値として追記済み。段階5で校正する)
 export const CAVE_CLASSIFY = {
   DEPTH_MIN: 4, HOST_MIN: 8, HOST_SPREAD: 3, FLOOD_RATIO: 0.5,
-  TALL_MIN: 3, TALL_CLUSTER_MIN: 6, CEIL_UP: 12,
+  TALL_MIN: 3, TALL_CLUSTER_MIN: 6, CEIL_UP: 12, C1_MIN_DETERMINED: 8,
 };
 const isCanopy = (id) => !!id && /(_leaves|_log|_wood)$/.test(id); // C1: 木・葉は天井に数えない
 const ARTIFICIAL_IDS = new Set(["minecraft:ladder", "minecraft:rail", "minecraft:golden_rail", "minecraft:detector_rail", "minecraft:activator_rail", "minecraft:web"]);
@@ -409,8 +411,16 @@ export function detectCaveClassified(observedAt, origin, { ignore = null, blocke
     comp.truncated = false; // 区画内の未取得は frontier の acquisition-incomplete が担う
     // --- C1〜C6 の3値評価 ---
     const determined = ceil + open;
-    const C1 = { v: "U", ceil, open, unknown: unknownCols, cols: comp.skyCols };
-    if (determined > 0 && unknownCols <= determined) { if (ceil * 2 > determined) C1.v = "T"; else if (open * 2 > determined) C1.v = "F"; }
+    const C1 = { v: "U", ceil, open, unknown: unknownCols, cols: comp.skyCols, determined };
+    // CALIB-C1 (v0.5.370, work-v369-analysis/ANALYSIS §5-F2): 集約は DEFINITION.md の
+    // 文面どおり「上方向を確定できた列 (ceil+open) のうち屋根列が過半」で判定する。
+    // 367〜369 の実装には定義に無い追加ゲート (unknown 列 ≤ 確定列) があり、確定列が
+    // 全列の半分に届かない空間は、確定列が全て天井でも C1=U のままだった (s369-a の
+    // 最良 run: ceil=4/open=0/unknown=83 で U)。未確定列は分母に入れない。ただし
+    // 確定列がごく少数でも T/F に倒すのは3値の趣旨 (「確認できなかった」を潰さない)
+    // に反するため、最低証拠量の下限を置く: 確定列が C1_MIN_DETERMINED (8、暫定の
+    // 校正値) 未満なら証拠不足として U のままにする。
+    if (determined >= CAVE_CLASSIFY.C1_MIN_DETERMINED) { if (ceil * 2 > determined) C1.v = "T"; else if (open * 2 > determined) C1.v = "F"; }
     const C2 = { v: hasOwnHistory ? "T" : "U" }; // 非 own セルだけで構成される区画であることは構造上確定。掘削履歴そのものが無い場合は「自己掘削でない」と推定しない
     const C3 = { v: "U", air: comp.air, tallCols: comp.tallCols, cluster: tallCluster, box: tallBox };
     if (comp.air >= CAVE.MIN_AIR) C3.v = (tallCluster >= CAVE_CLASSIFY.TALL_CLUSTER_MIN && ((tallBox[0] >= 2 && tallBox[1] >= 3) || (tallBox[0] >= 3 && tallBox[1] >= 2))) ? "T" : "F";

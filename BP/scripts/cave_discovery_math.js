@@ -25,7 +25,13 @@
 // → ±65° (斜率 tan65°≈2.14、同じ列に約3セル留まる) を加え、垂直光線を水平光線と
 // 交互に並べる (index 1=急上、3=急下)。partial で歩行が途中で切れても、最初の
 // 数本の中に上下方向が必ず含まれる。±35° は中間の斜めとして末尾に残す。
-export const CAVE_DISCOVERY_MIN_DIRECTIONS = [[0, 0], [0, -65], [-45, 0], [0, 65], [45, 0], [0, -35], [0, 35]];
+//
+// RECON-C1 (v0.5.370, work-v369-analysis/ANALYSIS §5-F1): 真上 (pitch -90) を
+// index 1 に追加する。-65° では到達点が自分の列からずれるため、立っている列
+// そのものの天井セルは 1 本も確定できなかった (s369-a: 天井証拠は 4 列分のみ)。
+// 真上なら自分の列の天井が 1 光線で確定する (鉛直光線は FOV の yaw 判定を
+// 素通りする: perception_math の FOV は水平成分が無い場合に true)。
+export const CAVE_DISCOVERY_MIN_DIRECTIONS = [[0, 0], [0, -90], [0, -65], [-45, 0], [0, 65], [45, 0], [0, -35], [0, 35]];
 
 // SUPPLY-02 (v0.5.369): 発見用光線の距離 (ANALYSIS §5-A3)。従来は全リクエスト
 // 共通の 24 で、1本の水平光線の完走に最大で読み24回×単価8 + DDA + 書き込みが
@@ -44,7 +50,79 @@ export const CAVE_DISCOVERY_DRIFT = 10;
 export const CAVE_DISCOVERY_SWEEP_MS = 20000;
 
 export function createCaveDiscoveryState() {
-  return { sweepAt: 0, x: null, y: null, z: null, sweeps: 0, evalPending: false, evalNotedAt: 0, evalSawActive: false };
+  return { sweepAt: 0, x: null, y: null, z: null, sweeps: 0, evalPending: false, evalNotedAt: 0, evalSawActive: false, reconKey: null, reconAttempts: 0, reconLastAt: 0, reconUntil: 0 };
+}
+
+// ===== RECON-C1 (v0.5.370): C1 不足時の偵察 (work-v369-analysis/ANALYSIS §5-F1) =====
+// 根拠: s369-a の最良 run では確定列が 87 列中 4 列しかなく、C1 が証拠の絶対量でも
+// 不足していた。天井セルは上向き光線がその列で止まった時にしか観測空間に入らず、
+// 空洞帯での見回しは 1 回だけだった。DEFINITION.md の判定不能時の振る舞いは
+// 「安全な場所から見に行く (偵察)」であり、分類が incomplete で不足に C1 が
+// 含まれる時に、その場 (接続口 = 現在の評価位置) で yaw を回しながら上向き光線を
+// 含むサンプルを優先つきで完走させる。偵察は既存の見回し (実回転) と発見サンプル
+// (優先つき) の基盤の上で行い、記録は正当な観測だけ (未観測を観測済みにはしない)。
+//
+// 方向セット: 真上 (-90) を先頭に、上向きを yaw ±45° にも配る。通常の下限より
+// 長いため shadowEffectiveDirections では全レベルでこのセットが勝つ。yaw の回転は
+// 見回し (look sweep) の実回転が担い、サンプルは姿勢ごとに相対方向で歩くため、
+// 一巡で周囲 8 方向の上向き到達点が得られる。
+export const CAVE_RECON_DIRECTIONS = [[0, -90], [0, -65], [-45, -65], [45, -65], [0, -35], [-45, 0], [0, 0], [45, 0], [0, 65], [0, 35]];
+// 発動の上限 (暴走防止): 同一区画 (同一性キー) ごとに最大 3 回まで、間隔は
+// 20 秒以上空ける。窓は 9 秒 (見回し一巡 約1.2 秒 + 優先サンプルの完走と、
+// SUPPLY-01 の評価保証の保険 6 秒を覆う長さ)。上限に達した区画では以後
+// 偵察しない (DEFINITION の「観測が増えない試行が 2〜3 回続いたら保留する」)。
+export const CAVE_RECON_MAX_ATTEMPTS = 3;
+export const CAVE_RECON_COOLDOWN_MS = 20000;
+export const CAVE_RECON_WINDOW_MS = 9000;
+
+// 区画の同一性キー: 最小隅 (全セルの最小 x/y/z) + 空気セル数。F5 の skip 間引きの
+// 拡張と、偵察の予算キーで共用する。セルを持たない区画は null (同一性なし)。
+export function caveCompartmentKey(comp) {
+  if (!comp || !Array.isArray(comp.cells) || !comp.cells.length) return null;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  for (const c of comp.cells) {
+    if (!c || !Number.isFinite(c.x) || !Number.isFinite(c.y) || !Number.isFinite(c.z)) continue;
+    if (c.x < minX) minX = c.x; if (c.y < minY) minY = c.y; if (c.z < minZ) minZ = c.z;
+  }
+  if (!Number.isFinite(minX)) return null;
+  return `${minX},${minY},${minZ}:${comp.cells.length}`;
+}
+
+// 偵察が要るか。分類が判定不能 (target=unknown) で不足に C1 が含まれ、同一区画の
+// 試行上限とクールダウンを満たす時だけ due。区画が変われば予算は新しい区画のもの
+// になる (attempts はキーごとに数える)。
+export function caveReconDue(state, comp, now) {
+  if (!state || !comp || !comp.labels || !finite(now)) return { due: false, why: "invalid" };
+  if (comp.labels.target !== "unknown") return { due: false, why: "not_unknown" };
+  if (!(comp.labels.missing || []).includes("C1")) return { due: false, why: "c1_not_missing" };
+  const key = caveCompartmentKey(comp);
+  if (key == null) return { due: false, why: "no_key" };
+  const attempts = key === state.reconKey ? (state.reconAttempts || 0) : 0;
+  if (attempts >= CAVE_RECON_MAX_ATTEMPTS) return { due: false, why: "exhausted", key, attempts };
+  if (attempts > 0 && now - (state.reconLastAt || 0) < CAVE_RECON_COOLDOWN_MS) return { due: false, why: "cooldown", key, attempts };
+  return { due: true, why: "c1_evidence", key, attempts };
+}
+
+// 偵察の開始を記録する (試行回数・時刻・窓)。キーが変われば回数は数え直し。
+export function noteCaveRecon(state, comp, now) {
+  if (!state || !finite(now)) return state;
+  const key = caveCompartmentKey(comp);
+  if (key == null) return state;
+  if (key !== state.reconKey) { state.reconKey = key; state.reconAttempts = 0; }
+  state.reconAttempts = (state.reconAttempts || 0) + 1;
+  state.reconLastAt = now;
+  state.reconUntil = now + CAVE_RECON_WINDOW_MS;
+  return state;
+}
+
+// 偵察の窓の中か (この間、発見サンプルは偵察用方向セットで歩く)。
+export function caveReconActive(state, now) {
+  return !!state && finite(now) && (state.reconUntil || 0) > now;
+}
+
+// この tick の発見サンプルに使う方向セット (偵察中は偵察用、それ以外は通常の下限)。
+export function caveDiscoveryDirections(state, now) {
+  return caveReconActive(state, now) ? CAVE_RECON_DIRECTIONS : CAVE_DISCOVERY_MIN_DIRECTIONS;
 }
 
 // ===== SUPPLY-01 (v0.5.368): 見回し節目での発見評価の保証 =====

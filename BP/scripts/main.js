@@ -9162,7 +9162,7 @@ import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCra
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
-import { createCaveDiscoveryState, discoverySweepDue, noteDiscoverySweep, caveReasonCategory, caveDetectFields, CAVE_DISCOVERY_MIN_DIRECTIONS, CAVE_DISCOVERY_RAY_DISTANCE, caveClassifyHeadline, caveClassifyFields, discoveryEvalReady, noteDiscoveryEvalPending, clearDiscoveryEval } from "./cave_discovery_math.js";
+import { createCaveDiscoveryState, discoverySweepDue, noteDiscoverySweep, caveReasonCategory, caveDetectFields, CAVE_DISCOVERY_MIN_DIRECTIONS, CAVE_DISCOVERY_RAY_DISTANCE, caveClassifyHeadline, caveClassifyFields, discoveryEvalReady, noteDiscoveryEvalPending, clearDiscoveryEval, caveCompartmentKey, caveReconDue, noteCaveRecon, caveDiscoveryDirections } from "./cave_discovery_math.js";
 const CAVE_PROP = "lize:cave_explore";
 function caveEnabled() { try { return world.getDynamicProperty(CAVE_PROP) !== false; } catch { return true; } }
 system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => { if (id !== "lize:cave") return; const on = !/off|0|false/i.test(String(message || "")); try { world.setDynamicProperty(CAVE_PROP, on); } catch {} console.warn(`[LIZE] cave explore ${on ? "ON" : "OFF"}`); }); // /scriptevent lize:cave on|off
@@ -9409,7 +9409,7 @@ function tickCaveDiscoverySweep(bot, r, now) {
     return false;
   }
   try { if (!caveEnabled()) return false; } catch { return false; }
-  if (typeof shadowObserve === "function") shadowObserve(bot, "cave-discovery", { legacyAccepted: true, minDirections: CAVE_DISCOVERY_MIN_DIRECTIONS, distance: CAVE_DISCOVERY_RAY_DISTANCE, priority: true }); // SUPPLY-02 (v0.5.369): 発見光線の距離短縮 (A3) と時間クレジットの優先配分 (A1)
+  if (typeof shadowObserve === "function") shadowObserve(bot, "cave-discovery", { legacyAccepted: true, minDirections: typeof caveDiscoveryDirections === "function" ? caveDiscoveryDirections(r.caveDisc, now) : CAVE_DISCOVERY_MIN_DIRECTIONS, distance: CAVE_DISCOVERY_RAY_DISTANCE, priority: true }); // SUPPLY-02 (v0.5.369): 発見光線の距離短縮 (A3) と時間クレジットの優先配分 (A1)。RECON-C1 (v0.5.370): 偵察の窓の間は方向セットが上向き中心の偵察用に切り替わる
   if (!r.caveDisc) r.caveDisc = createCaveDiscoveryState();
   const pos = bot.location;
   const due = discoverySweepDue(r.caveDisc, { now, x: pos.x, y: pos.y, z: pos.z });
@@ -9485,7 +9485,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   if (!observedAt) {
     // SUPPLY-01 (v0.5.368): 観測空間が無く評価に届かなかった回も数えられるようにする
     // (ANALYSIS §8-2: 早期 return の回が痕跡なしでは「評価していない」と区別できない)。
-    try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:discover_eval", { origin: "no_space", originCell: `${oCell.x},${oCell.y},${oCell.z}`, compartments: null, candidate: null, flat: null, forced: !!opts.force, deferred: !!opts.deferEntry, fp: 0 }); } catch {}
+    try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:discover_eval", { origin: "no_space", originCell: `${oCell.x},${oCell.y},${oCell.z}`, compartments: null, candidate: null, flat: null, forced: !!opts.force, deferred: !!opts.deferEntry, fp: 0, headOres: null, headCorner: null, otherOresMax: null }); } catch {}
     return null; // 観測空間が無い (shadow 無効) 間は、観測なしに洞窟とは言わない
   }
   r.caveScanAt = now;
@@ -9494,7 +9494,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // 分類器に材料を渡せないまま origin_unknown で空転した。
   let fpCells = 0;
   if (typeof noteFirstPersonCells === "function") { try { fpCells = noteFirstPersonCells(bot, r) || 0; } catch {} }
-  if (typeof shadowObserve === "function") shadowObserve(bot, "cave-session", { legacyAccepted: true, minDirections: CAVE_DISCOVERY_MIN_DIRECTIONS, distance: CAVE_DISCOVERY_RAY_DISTANCE, priority: true }); // SUPPLY-02 (v0.5.369): 探索フェーズの再評価も同じ供給に依存するため、発見用と同じ方向下限・距離・優先を持たせる (ANALYSIS §5-B3。従来は下限なしでレベル3では水平1本だけだった)
+  if (typeof shadowObserve === "function") shadowObserve(bot, "cave-session", { legacyAccepted: true, minDirections: typeof caveDiscoveryDirections === "function" ? caveDiscoveryDirections(r.caveDisc, now) : CAVE_DISCOVERY_MIN_DIRECTIONS, distance: CAVE_DISCOVERY_RAY_DISTANCE, priority: true }); // SUPPLY-02 (v0.5.369): 探索フェーズの再評価も同じ供給に依存するため、発見用と同じ方向下限・距離・優先を持たせる (ANALYSIS §5-B3。従来は下限なしでレベル3では水平1本だけだった)。RECON-C1 (v0.5.370): 偵察の窓の間はこちらも偵察用セットになる
   const found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) });
   // CAVE-DISCOVERY-01 (v0.5.366): 発見評価が実際に走った以上、坑道掘り attempt が積んだ
   // 戦略0 のゼロは「試してもいないのに尽きた」分なので消す (M3: ANALYSIS §7-4)。
@@ -9505,21 +9505,50 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // flat の結果は分類器が候補区画を返さなかった場合 (起点が空気でない等) の予備に回る。
   const classified = typeof detectCaveClassified === "function" ? detectCaveClassified(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) }) : null;
   const cand = classified ? caveSessionCandidate(classified) : null;
+  // VIS-02 (v0.5.370, work-v369-analysis/ANALYSIS §5-F5): headline 区画の同一性
+  // (最小隅 + air 数)。skip の間引き拡張と discover_eval の新フィールドで共用する。
+  const headKey = cand && typeof caveCompartmentKey === "function" ? caveCompartmentKey(cand) : null;
   // SUPPLY-01 (v0.5.368): 評価の可視化 (ANALYSIS §8-2)。検出まで届いた評価は、
   // 結果がどうあれ毎回 EV に残す (カテゴリ間引きで潰さない: 回数自体が証拠になる)。
   // 起点セルの観測状態と、分類器が見た区画数・候補の有無が、後から数えられる形。
+  // VIS-02 (v0.5.370): headline の ores と最小隅、headline 以外の区画の ores の
+  // 最大値も載せる (記録のみ・判定には使わない)。s369-a cave0 では「観測された
+  // 床鉄が帰属したか」が headline の skip が間引きで出ず判別不能だった。
   try {
     if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") {
       const oId = observedAt(oCell.x, oCell.y, oCell.z);
       const originState = oId == null ? "unknown" : (oId === "minecraft:air" || oId === "minecraft:cave_air" || oId === "minecraft:void_air" ? "air" : "solid");
-      eventLog.ev("cave:discover_eval", { origin: originState, originCell: `${oCell.x},${oCell.y},${oCell.z}`, compartments: classified && Array.isArray(classified.compartments) ? classified.compartments.length : null, candidate: cand ? (cand.labels && cand.labels.target) || null : null, flat: caveReasonCategory(found.why), forced: !!opts.force, deferred: !!opts.deferEntry, fp: fpCells });
+      let otherOresMax = null;
+      if (classified && Array.isArray(classified.compartments)) for (const c of classified.compartments) { if (c === cand || !Array.isArray(c.ores)) continue; if (otherOresMax == null || c.ores.length > otherOresMax) otherOresMax = c.ores.length; }
+      eventLog.ev("cave:discover_eval", { origin: originState, originCell: `${oCell.x},${oCell.y},${oCell.z}`, compartments: classified && Array.isArray(classified.compartments) ? classified.compartments.length : null, candidate: cand ? (cand.labels && cand.labels.target) || null : null, flat: caveReasonCategory(found.why), forced: !!opts.force, deferred: !!opts.deferEntry, fp: fpCells, headOres: cand && Array.isArray(cand.ores) ? cand.ores.length : null, headCorner: headKey, otherOresMax });
     }
   } catch {}
   if (cand && cand.labels.target !== "target") {
     // 対象でない区画が候補: 理由は分類器の根拠 (C1〜C6 の3値 + 多軸ラベル) で記録する。
     // 366 の理由カテゴリの語彙 (open_to_sky / small / narrow) は headline 側でそろえてある。
+    // VIS-02 (v0.5.370): 間引きはカテゴリ変化に加え、headline 区画の同一性が
+    // 変わった時にも出す (s369-a cave0: カテゴリが同じ incomplete のまま区画が
+    // 縦坑側から空洞側へ移っても数値が一度も記録されなかった)。
     const head = caveClassifyHeadline(cand);
-    if (r.caveSessLastWhy !== head.category) { r.caveSessLastWhy = head.category; caveLog(bot, "cave:skip", `session ${head.why} air=${cand.air} span=${cand.span.join("x")} sky=${cand.sky} ceil=${cand.skyCeil} unknown=${cand.skyUnknown}`, { ...caveDetectFields({ ...cand, why: head.why }), ...caveClassifyFields(cand) }); }
+    if (r.caveSessLastWhy !== head.category || (headKey != null && r.caveSessLastKey !== headKey)) { r.caveSessLastWhy = head.category; r.caveSessLastKey = headKey; caveLog(bot, "cave:skip", `session ${head.why} air=${cand.air} span=${cand.span.join("x")} sky=${cand.sky} ceil=${cand.skyCeil} unknown=${cand.skyUnknown}`, { ...caveDetectFields({ ...cand, why: head.why }), ...caveClassifyFields(cand) }); }
+    // RECON-C1 (v0.5.370, ANALYSIS §5-F1): 分類が判定不能で不足に C1 が含まれる
+    // 場合は、その場で天井証拠を取りに行く偵察を行う (DEFINITION の判定不能時の
+    // 振る舞い「安全な場所から見に行く」)。見回し (実回転) を開始し、評価待ちを
+    // 立てて見回し完了後の再評価を保証する。発見サンプルは偵察の窓の間、
+    // caveDiscoveryDirections が上向き中心の偵察用セットへ切り替える。試行上限と
+    // クールダウンは caveReconDue (区画ごと最大3回・20秒間隔) が担保する。
+    try {
+      if (typeof caveReconDue === "function" && typeof noteCaveRecon === "function") {
+        if (!r.caveDisc && typeof createCaveDiscoveryState === "function") r.caveDisc = createCaveDiscoveryState();
+        const due = r.caveDisc ? caveReconDue(r.caveDisc, cand, now) : { due: false };
+        if (due.due) {
+          noteCaveRecon(r.caveDisc, cand, now);
+          if (typeof noteDiscoveryEvalPending === "function") noteDiscoveryEvalPending(r.caveDisc, now);
+          try { if (!r.lookSweepState && typeof createLookSweepState === "function") r.lookSweepState = createLookSweepState(); if (r.lookSweepState && !r.lookSweepState.active && typeof startLookSweep === "function") { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(r.lookSweepState, now, by); } } catch {}
+          try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:discover_recon", { key: due.key, attempts: r.caveDisc.reconAttempts, missing: (cand.labels.missing || []).join("+") }); } catch {}
+        }
+      }
+    } catch {}
     return null;
   }
   const effFound = cand || found;
@@ -9531,7 +9560,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
     if (r.caveSessLastWhy !== cat) { r.caveSessLastWhy = cat; caveLog(bot, "cave:skip", `session ${found.why} air=${found.air} span=${found.span.join("x")} sky=${found.sky} ceil=${found.skyCeil} unknown=${found.skyUnknown}`, caveDetectFields(found)); }
     return null;
   }
-  r.caveSessLastWhy = null;
+  r.caveSessLastWhy = null; r.caveSessLastKey = null;
   // 完遂済みの洞窟 (世界記憶の枯渇印) の近くでは入り直さない
   try { const wm = wmemOf(bot); const known = wm?.knownCaves ? wm.knownCaves(dim.id) : []; const done = known.find((c) => c.ex === 1 && Math.hypot(c.x - Math.floor(pos.x), c.y - Math.floor(pos.y), c.z - Math.floor(pos.z)) <= 24); if (done) { caveLog(bot, "cave:skip", `known_exhausted at=${done.x},${done.y},${done.z}`, { reason: "known_exhausted" }); r.caveCoolUntil = now + 60000; return null; } } catch {}
   let hpPct = NaN; try { const h = bot.getComponent("minecraft:health"); hpPct = h.currentValue / h.effectiveMax; } catch {}
@@ -12875,7 +12904,7 @@ function persistBotShards(bot, base, writes, previous) { return writeBotShards({
 // v0.5.361 stage 2. Fixed-size adapter work on each decision, no terrain reads.
 const gatherSupervisor = new GatherSupervisor({ gapTicks: 40 });
 let gatherSerial = 0;
-const GATHER_EXECUTION_KEYS = ['oreSearch','oreRelocate','mineLeg','spiral','work','workChain','workHoldLeg','excWalk','tunnel','d2Anchor','cave','caveS','mineRelocTo','branchFace','mTargetLoc','mTargetEntity','mLock','returnLatch','tunnelExitHold','digUp','mineGain','mineDir','mineRelocAt','mineNoGainFor','mineRetry','mineNavigation','mineDepthShift','oreBranchOnly','tunnelPath','mTargetSince','mTargetType','mTargetKind','mTargetKey','mFound','resteerGuard','resteerHintCache','mStall','plainDigMission','plainDigFoldedFor','oreBudgetTask','oreBudgets','oreSearchTask','oreSearches','oreLegOwners','target','caveDisc','caveSessLastWhy','cavePendingAt'];
+const GATHER_EXECUTION_KEYS = ['oreSearch','oreRelocate','mineLeg','spiral','work','workChain','workHoldLeg','excWalk','tunnel','d2Anchor','cave','caveS','mineRelocTo','branchFace','mTargetLoc','mTargetEntity','mLock','returnLatch','tunnelExitHold','digUp','mineGain','mineDir','mineRelocAt','mineNoGainFor','mineRetry','mineNavigation','mineDepthShift','oreBranchOnly','tunnelPath','mTargetSince','mTargetType','mTargetKind','mTargetKey','mFound','resteerGuard','resteerHintCache','mStall','plainDigMission','plainDigFoldedFor','oreBudgetTask','oreBudgets','oreSearchTask','oreSearches','oreLegOwners','target','caveDisc','caveSessLastWhy','caveSessLastKey','cavePendingAt'];
 const GATHER_PENDING_KEYS = ['pendingAfterTool','pendingGearSet','pendingConditionOrder','pendingHuntResume','pendingHuntOrder','requestedTool','toolAppliedLegIdx','toolNeed'];
 function gatherIdentity(s) { return { orderId:s.orderId, taskId:s.taskId, legId:s.legId, epoch:s.epoch, dimension:s.dimension }; }
 function isOwnedGather(r, leg = null) {
