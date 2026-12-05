@@ -61,6 +61,48 @@ export function caveReasonCategory(why) {
   return head || "unknown";
 }
 
+// ===== CLASSIFY-01 (v0.5.367): 3値分類器の根拠を記録へ載せるための整形 =====
+// 分類器 (cave_explore の detectCaveClassified) が返した区画について、発見失敗の
+// headline (理由カテゴリ) と EV フィールドを作る。headline の語彙は従来の flat 検出と
+// そろえる (open_to_sky / small / narrow) ため、ベンチの理由集計が版をまたいで比較できる。
+// 分類固有の理由 (flooded / rock / depth / incomplete) は新しいカテゴリとして足す。
+export function caveClassifyHeadline(comp) {
+  if (!comp || !comp.labels || !comp.conditions) return { category: "unknown", why: "classify unknown" };
+  const { labels, conditions } = comp;
+  if (labels.target === "target") return { category: "ok", why: "ok" };
+  if (labels.target === "excluded") {
+    if (conditions.C1.v === "F") return { category: "open_to_sky", why: `open_to_sky open=${conditions.C1.open} ceil=${conditions.C1.ceil} unknown=${conditions.C1.unknown}` };
+    if (conditions.C5.v === "F") return { category: "flooded", why: `flooded water=${conditions.C5.water} ratio=${conditions.C5.ratio.toFixed(2)}` };
+    if (conditions.C3.v === "F") {
+      const narrow = Array.isArray(comp.span) && Math.min(comp.span[0], comp.span[1], comp.span[2]) < 5;
+      return narrow
+        ? { category: "narrow", why: `narrow span=${(comp.span || []).join("x")} tall=${conditions.C3.cluster}` }
+        : { category: "small", why: `small air=${comp.air} tall_cluster=${conditions.C3.cluster}` };
+    }
+    if (conditions.C6.v === "F") return { category: "rock", why: `rock host=0 boundary=${conditions.C6.boundary}` };
+    if (conditions.C4.v === "F") return { category: "depth", why: `depth depth=${conditions.C4.depth} min=4` };
+    return { category: "excluded", why: `classify excluded ${labels.reason || ""}`.trim() };
+  }
+  // 対象とも対象外とも言えない (判定不能): 材料不足は small、条件不足は incomplete として残す
+  if ((comp.air || 0) < 40) return { category: "small", why: `small air=${comp.air}` };
+  return { category: "incomplete", why: `incomplete missing=${(labels.missing || []).join("+")}` };
+}
+
+// 区画の分類内訳を EV フィールドへ (c1〜c6 は T/F/U、ラベルは多軸のまま)。
+export function caveClassifyFields(comp) {
+  if (!comp || !comp.labels || !comp.conditions) return { classify: null };
+  const cs = comp.conditions;
+  return {
+    classify: comp.labels.target,
+    clsReason: comp.labels.reason || null,
+    shape: comp.labels.shape, clsOrigin: comp.labels.origin, knowledge: comp.labels.knowledge,
+    missing: (comp.labels.missing || []).join("+") || null,
+    c1: cs.C1.v, c2: cs.C2.v, c3: cs.C3.v, c4: cs.C4.v, c5: cs.C5.v, c6: cs.C6.v,
+    depth: Number.isFinite(comp.depth) ? comp.depth : null,
+    host: comp.host != null ? comp.host : null,
+  };
+}
+
 // detectCave / detectCaveObserved の結果を EV のフィールドへ整形する。
 // 成功時 (why="ok") も失敗時も同じ形で残し、後から「どの述語で・材料がどれだけ
 // あって」落ちたかを追えるようにする。legacy 版に無い項目は null (分からない、であって 0 ではない)。

@@ -214,6 +214,246 @@ export function nextGoalObserved(state, found, pos, wantOre) {
   return { kind: "none" };
 }
 
+// ===== 分類器 第1弾 (v0.5.367): 区画分け + 鉱石の露出面の帰属 + 3値分類器 =====
+// 設計の正: brain_parts/solutions/ravine-support/DEFINITION.md (3層モデル・区画単位・
+// C1〜C6 の3値条件・多軸ラベル) と DESIGN.md §1〜§2・§7 (第1弾の範囲)。
+// 動機 (実測 s366-a): 発見の仕組み自体は動作したが、意図的洞窟は open_to_sky
+// (sky=152列) で棄却された。空洞の空気成分に Bot 自身の縦坑 (上空へ接続) が含まれ、
+// 空洞ごと「空が見える空間」に分類されていた。成分全体で空を数える限り、縦坑と
+// つながった洞窟は構造的に全て落ちる。→ 成分を接続口 (自分の掘削セル・他の区画との
+// 隣接) で区画に切り分け、空・規模・水・岩種の評価を区画ごとに行う。
+// 鉱石の帰属も同じ言葉で直す: 鉱石は「露出している面 (via の空気セル) が属する区画」
+// のものとする (365 修正1 の via を区画へ接続)。坑道脇の鉱石は坑道側の区画 (または
+// own 区画) に属し、洞窟区画の目標には入らない。
+// 適用はセッション経路のみ (J6 決定: legacy caveGate には適用しない)。渓谷の
+// 列プロファイルと降下は第2弾 (本弾では渓谷は分類して記録するだけ、の対象でもない:
+// 形状ラベルは cave / depression / other まで)。
+
+// C6 の対象岩種 (鉱石を含みうる岩種。露出した鉱石自体も証拠に数える)。
+export const ORE_HOST_ROCKS = new Set(["minecraft:stone", "minecraft:deepslate", "minecraft:andesite", "minecraft:diorite", "minecraft:granite", "minecraft:tuff"]);
+// 分類器の閾値 (決定済みの値だけを使う):
+//   DEPTH_MIN=4 (C4 奥行き, D1 決定) / HOST_MIN=8 + HOST_SPREAD=3 (C6 絶対数方式, D2 決定)
+//   FLOOD_RATIO=0.5 (C5 帯水層, J1 決定) / TALL 系は C3 規模 (DESIGN §2.3 の Codex 案:
+//   高さ3の列が 2x3 のまとまり + 体積40以上。Claude 案の12本連結との校正は段階5)
+export const CAVE_CLASSIFY = {
+  DEPTH_MIN: 4, HOST_MIN: 8, HOST_SPREAD: 3, FLOOD_RATIO: 0.5,
+  TALL_MIN: 3, TALL_CLUSTER_MIN: 6, CEIL_UP: 12,
+};
+const isCanopy = (id) => !!id && /(_leaves|_log|_wood)$/.test(id); // C1: 木・葉は天井に数えない
+const ARTIFICIAL_IDS = new Set(["minecraft:ladder", "minecraft:rail", "minecraft:golden_rail", "minecraft:detector_rail", "minecraft:activator_rail", "minecraft:web"]);
+const isArtificial = (id) => !!id && (ARTIFICIAL_IDS.has(id) || /(_planks|_fence|_fence_gate)$/.test(id));
+
+// 観測空間版の検出 + 区画分け + 3値分類。BFS 骨格は detectCaveObserved と同じで、
+// セル供給は observedAt のみ (実読みはしない)。追加で次を記録する:
+//   - 全空気セルの own 印 (ignore 集合) → 区画は非 own セルの連結成分として切り分ける
+//   - 空気セルに隣接する観測済み固体・液体セル (区画ごとの岩種・水の集計の材料)
+//   - 鉱石は via (露出元の空気セル) の属する区画へ帰属させる
+// 戻り値: { compartments: [区画...], originComp, originOwn, ownCells, truncated, ores, frontier }
+//   区画は detectCaveObserved の found と同じ形のフィールド (air/span/ores/frontier/
+//   water/lava/sky/skyCeil/skyUnknown/skyCols/cave/why) を持ち、そのまま完遂判定・
+//   目標選択・decideEnter に渡せる。加えて conditions (C1〜C6 の {v:'T'|'F'|'U', 根拠})
+//   と labels ({shape, origin, knowledge, missing, target, reason}) を持つ。
+export function detectCaveClassified(observedAt, origin, { ignore = null, blocked = null, scanMax = CAVE.SCAN_MAX, scanR = CAVE.SCAN_R, ownKnown = null } = {}) {
+  const o = { x: Math.floor(origin.x), y: Math.floor(origin.y), z: Math.floor(origin.z) };
+  const empty = { compartments: [], originComp: null, originOwn: false, ownCells: 0, truncated: false, ores: [], frontier: [] };
+  const startId = observedAt(o.x, o.y, o.z);
+  if (startId == null || !isAir(startId)) return empty;
+  const hasOwnHistory = ownKnown != null ? !!ownKnown : !!(ignore && ignore.size > 0);
+  const cells = new Map(); // key -> {x,y,z,own}
+  const seen = new Set([key(o.x, o.y, o.z)]); const q = [{ ...o }];
+  const ores = new Map(); const frMap = new Map();
+  const solidAdj = new Map(); // 固体セル key -> {x,y,z,typeId, air:Set(空気セル key)}
+  const waterAdj = new Map(); const lavaAdj = new Map();
+  const setFr = (c, state, reason) => {
+    const k = key(c.x, c.y, c.z); const prev = frMap.get(k);
+    const rank = { unvisited: 3, blocked: 2, "acquisition-incomplete": 1 };
+    if (!prev || rank[state] > rank[prev.state]) frMap.set(k, { x: c.x, y: c.y, z: c.z, state, reason: reason || null });
+  };
+  while (q.length && seen.size < scanMax) {
+    const c = q.shift();
+    const ck = key(c.x, c.y, c.z);
+    const own = !!(ignore && ignore.has(ck));
+    cells.set(ck, { x: c.x, y: c.y, z: c.z, own });
+    for (const [dx, dy, dz] of N6) {
+      const n = { x: c.x + dx, y: c.y + dy, z: c.z + dz }; const k = key(n.x, n.y, n.z);
+      if (seen.has(k)) continue;
+      if (Math.abs(n.x - o.x) > scanR || Math.abs(n.y - o.y) > scanR || Math.abs(n.z - o.z) > scanR) { if (!own) setFr(c, "acquisition-incomplete", "scan_range"); continue; }
+      const id = observedAt(n.x, n.y, n.z);
+      if (id == null) { const isBlocked = blocked && blocked.has(ck); if (!own) setFr(c, isBlocked ? "blocked" : "unvisited", isBlocked ? "marked_blocked" : "unobserved_neighbour"); continue; }
+      if (isAir(id)) { seen.add(k); q.push(n); continue; }
+      // 隣接する非空気セルは区画集計の材料として記録する (追加の読みはしない: BFS が既に読んだセルの再利用)
+      const adjMap = /lava/.test(id) ? lavaAdj : /water/.test(id) ? waterAdj : solidAdj;
+      let rec = adjMap.get(k); if (!rec) { rec = { x: n.x, y: n.y, z: n.z, typeId: id, air: new Set() }; adjMap.set(k, rec); }
+      rec.air.add(ck);
+      // 鉱石登録は 365 修正1 と同じ規則 (非 own の空気に露出しているものだけ、via 付き)
+      if (isOreId(id) && !own && !ores.has(k)) ores.set(k, { ...n, typeId: id, via: { x: c.x, y: c.y, z: c.z } });
+    }
+  }
+  const truncated = q.length > 0;
+  if (truncated) for (const c of q) if (!(ignore && ignore.has(key(c.x, c.y, c.z)))) setFr(c, "acquisition-incomplete", "scan_limit");
+  const frontierAll = [...frMap.values()];
+
+  // --- 区画分け: 非 own セルの連結成分。own セルは自前のグループに分ける ---
+  const compOf = new Map(); // 空気セル key -> 区画オブジェクト (自然区画のみ)
+  const groupOf = new Map(); // 空気セル key -> グループキー ("n<id>" 自然 / "o<id>" own)
+  const comps = [];
+  const ownGroups = [];
+  {
+    let nid = 0, oid = 0;
+    for (const [k, cell] of cells) {
+      if (groupOf.has(k)) continue;
+      const group = []; const gq = [cell]; groupOf.set(k, cell.own ? `o${oid}` : `n${nid}`);
+      while (gq.length) {
+        const c = gq.shift(); group.push(c);
+        for (const [dx, dy, dz] of N6) {
+          const nk = key(c.x + dx, c.y + dy, c.z + dz); if (groupOf.has(nk)) continue;
+          const nc = cells.get(nk); if (!nc || nc.own !== cell.own) continue;
+          groupOf.set(nk, cell.own ? `o${oid}` : `n${nid}`); gq.push(nc);
+        }
+      }
+      if (cell.own) { ownGroups.push(group); oid++; } else { const comp = { id: nid, cells: group }; comps.push(comp); for (const c of group) compOf.set(key(c.x, c.y, c.z), comp); nid++; }
+    }
+  }
+  const originKey = key(o.x, o.y, o.z);
+  const originCell = cells.get(originKey);
+  const originComp = originCell && !originCell.own ? compOf.get(originKey) : null;
+  const originGroup = groupOf.get(originKey) || null;
+
+  // --- 区画ごとの集計と分類 ---
+  for (const comp of comps) {
+    const cellSet = new Set(comp.cells.map((c) => key(c.x, c.y, c.z)));
+    comp.cellSet = cellSet;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    const portals = new Set(); const adjGroups = new Set();
+    for (const c of comp.cells) {
+      minX = Math.min(minX, c.x); maxX = Math.max(maxX, c.x); minY = Math.min(minY, c.y); maxY = Math.max(maxY, c.y); minZ = Math.min(minZ, c.z); maxZ = Math.max(maxZ, c.z);
+      for (const [dx, dy, dz] of N6) {
+        const nk = key(c.x + dx, c.y + dy, c.z + dz);
+        if (cellSet.has(nk)) continue;
+        if (cells.has(nk)) { portals.add(key(c.x, c.y, c.z)); const g = groupOf.get(nk); if (g) adjGroups.add(g); }
+      }
+    }
+    comp.span = [maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1];
+    comp.air = comp.cells.length;
+    comp.adjacentGroups = adjGroups;
+    comp.nearOrigin = comp === originComp || (originGroup != null && adjGroups.has(originGroup)) || comp.cells.some((c) => Math.abs(c.x - o.x) + Math.abs(c.y - o.y) + Math.abs(c.z - o.z) <= 1);
+    // 列の分類 (C1): 区画の列ごとに最上部セルから上を見て、天井の証拠/開けている証拠/不明を数える。
+    // 365 の列分類 (起点+6 より上のセルだけ) と違い、区画の全列を最上部から数える (J7 の広げる方向)。
+    const colYs = new Map();
+    for (const c of comp.cells) { const ck2 = `${c.x},${c.z}`; if (!colYs.has(ck2)) colYs.set(ck2, []); colYs.get(ck2).push(c.y); }
+    let ceil = 0, open = 0, unknownCols = 0; const tallCols = [];
+    for (const [ck2, ys] of colYs) {
+      ys.sort((a, b) => a - b);
+      let run = 1, maxRun = 1; for (let i = 1; i < ys.length; i++) { run = ys[i] === ys[i - 1] + 1 ? run + 1 : 1; maxRun = Math.max(maxRun, run); }
+      if (maxRun >= CAVE_CLASSIFY.TALL_MIN) { const [cx, cz] = ck2.split(",").map(Number); tallCols.push({ x: cx, z: cz }); }
+      const top = ys[ys.length - 1]; const [cx, cz] = ck2.split(",").map(Number);
+      // 列の判定: 最上部セルから上 12 を見る。非空気に当たれば天井の証拠 (木・葉は
+      // 天井に数えず「開けている」側)、12 セル全て観測済み空気でも開けている証拠。
+      // 上端が未観測で切れている列 (地表の空気の塊など) は、列内のどれかのセルで
+      // 「上 12 が全て観測済み空気」が成り立てば開けている証拠として数える。
+      let cls = null, sawUnknown = false;
+      for (let y = top + 1; y <= top + CAVE_CLASSIFY.CEIL_UP; y++) {
+        const id = observedAt(cx, y, cz);
+        if (id == null) { sawUnknown = true; continue; }
+        if (isAir(id)) continue;
+        cls = isCanopy(id) ? "open" : "ceil"; break;
+      }
+      if (cls == null && !sawUnknown) cls = "open";
+      if (cls == null) {
+        cls = "unknown";
+        for (const y0 of ys) { let allAir = true; for (let y = y0 + 1; y <= y0 + CAVE_CLASSIFY.CEIL_UP; y++) { const id = observedAt(cx, y, cz); if (id == null || !isAir(id)) { allAir = false; break; } } if (allAir) { cls = "open"; break; } }
+      }
+      if (cls === "ceil") ceil++; else if (cls === "open") open++; else unknownCols++;
+    }
+    comp.skyCeil = ceil; comp.sky = open; comp.skyUnknown = unknownCols; comp.skyCols = colYs.size;
+    // C3 の材料: 高さ3以上の列の最大の連結まとまり (水平4近傍) とその外接箱
+    let tallCluster = 0, tallBox = [0, 0];
+    {
+      const tset = new Set(tallCols.map((t) => `${t.x},${t.z}`)); const tseen = new Set();
+      for (const t of tallCols) {
+        const tk = `${t.x},${t.z}`; if (tseen.has(tk)) continue;
+        const cl = []; const cq = [t]; tseen.add(tk);
+        let mnx = t.x, mxx = t.x, mnz = t.z, mxz = t.z;
+        while (cq.length) { const c = cq.shift(); cl.push(c); mnx = Math.min(mnx, c.x); mxx = Math.max(mxx, c.x); mnz = Math.min(mnz, c.z); mxz = Math.max(mxz, c.z); for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const nk = `${c.x + dx},${c.z + dz}`; if (tset.has(nk) && !tseen.has(nk)) { tseen.add(nk); const [nx, nz] = nk.split(",").map(Number); cq.push({ x: nx, z: nz }); } } }
+        if (cl.length > tallCluster) { tallCluster = cl.length; tallBox = [mxx - mnx + 1, mxz - mnz + 1]; }
+      }
+    }
+    comp.tallCols = tallCols.length; comp.tallCluster = tallCluster; comp.tallBox = tallBox;
+    // C4 の材料: 接続口 (portal セル) から区画内をたどる経路距離の最大値
+    let depth = null;
+    {
+      const starts = comp.cells.filter((c) => portals.has(key(c.x, c.y, c.z)));
+      const startCells = starts.length ? starts : (cellSet.has(originKey) ? [originCell] : []);
+      if (startCells.length) {
+        const dist = new Map(); const dq = [];
+        for (const c of startCells) { dist.set(key(c.x, c.y, c.z), 0); dq.push(c); }
+        depth = 0;
+        while (dq.length) { const c = dq.shift(); const d = dist.get(key(c.x, c.y, c.z)); depth = Math.max(depth, d); for (const [dx, dy, dz] of N6) { const nk = key(c.x + dx, c.y + dy, c.z + dz); if (!cellSet.has(nk) || dist.has(nk)) continue; dist.set(nk, d + 1); dq.push(cells.get(nk)); } }
+      }
+    }
+    comp.depth = depth;
+    // C5/C6 の材料: 区画の空気に隣接する液体・固体セル (BFS の副産物)
+    const waterSet = new Set(), lavaSet = new Set(), hostMap = new Map(), boundarySet = new Set();
+    let artificial = false;
+    const absorb = (adj, fn) => { for (const rec of adj.values()) { for (const ak of rec.air) if (cellSet.has(ak)) { fn(rec); break; } } };
+    absorb(waterAdj, (rec) => waterSet.add(key(rec.x, rec.y, rec.z)));
+    absorb(lavaAdj, (rec) => lavaSet.add(key(rec.x, rec.y, rec.z)));
+    absorb(solidAdj, (rec) => { boundarySet.add(key(rec.x, rec.y, rec.z)); if (ORE_HOST_ROCKS.has(rec.typeId) || isOreId(rec.typeId)) hostMap.set(key(rec.x, rec.y, rec.z), rec); if (isArtificial(rec.typeId)) artificial = true; });
+    comp.water = waterSet.size; comp.lava = lavaSet.size;
+    const hostCells = [...hostMap.values()];
+    let spread = 0; for (const h of hostCells) for (const h2 of hostCells) spread = Math.max(spread, Math.hypot(h.x - h2.x, h.y - h2.y, h.z - h2.z));
+    comp.host = hostCells.length; comp.hostSpread = spread; comp.boundary = boundarySet.size; comp.artificial = artificial;
+    // 鉱石と frontier の帰属 (via / frontier セルの属する区画)
+    comp.ores = [...ores.values()].filter((ore) => cellSet.has(key(ore.via.x, ore.via.y, ore.via.z)));
+    comp.frontier = frontierAll.filter((f) => cellSet.has(key(f.x, f.y, f.z)));
+    comp.truncated = false; // 区画内の未取得は frontier の acquisition-incomplete が担う
+    // --- C1〜C6 の3値評価 ---
+    const determined = ceil + open;
+    const C1 = { v: "U", ceil, open, unknown: unknownCols, cols: comp.skyCols };
+    if (determined > 0 && unknownCols <= determined) { if (ceil * 2 > determined) C1.v = "T"; else if (open * 2 > determined) C1.v = "F"; }
+    const C2 = { v: hasOwnHistory ? "T" : "U" }; // 非 own セルだけで構成される区画であることは構造上確定。掘削履歴そのものが無い場合は「自己掘削でない」と推定しない
+    const C3 = { v: "U", air: comp.air, tallCols: comp.tallCols, cluster: tallCluster, box: tallBox };
+    if (comp.air >= CAVE.MIN_AIR) C3.v = (tallCluster >= CAVE_CLASSIFY.TALL_CLUSTER_MIN && ((tallBox[0] >= 2 && tallBox[1] >= 3) || (tallBox[0] >= 3 && tallBox[1] >= 2))) ? "T" : "F";
+    const C4 = { v: "U", depth };
+    if (depth != null) { if (depth >= CAVE_CLASSIFY.DEPTH_MIN) C4.v = "T"; else if (!truncated) C4.v = "F"; }
+    const ratio = comp.air + comp.water > 0 ? comp.water / (comp.air + comp.water) : 0;
+    const C5 = { v: ratio >= CAVE_CLASSIFY.FLOOD_RATIO ? "F" : "T", water: comp.water, ratio };
+    const C6 = { v: "U", host: comp.host, spread, boundary: comp.boundary };
+    if (comp.host >= CAVE_CLASSIFY.HOST_MIN && spread >= CAVE_CLASSIFY.HOST_SPREAD) C6.v = "T";
+    else if (comp.host === 0 && comp.boundary >= CAVE_CLASSIFY.HOST_MIN) C6.v = "F";
+    comp.conditions = { C1, C2, C3, C4, C5, C6 };
+    // --- 多軸ラベル ---
+    const conds = [C1, C2, C3, C4, C5, C6];
+    const missing = ["C1", "C2", "C3", "C4", "C5", "C6"].filter((n, i) => conds[i].v === "U");
+    let target = "unknown", reason = missing.length ? `incomplete:${missing.join("+")}` : null;
+    if (conds.every((c) => c.v === "T")) { target = "target"; reason = null; }
+    else if (conds.some((c) => c.v === "F")) {
+      target = "excluded";
+      reason = C5.v === "F" ? "flooded" : C1.v === "F" ? "open" : C3.v === "F" ? "scale" : C6.v === "F" ? "rock" : C4.v === "F" ? "depth" : "own";
+    }
+    const shape = C1.v === "T" ? "cave" : C1.v === "F" ? (C3.v === "T" ? "other" : "depression") : "unknown";
+    comp.labels = { shape, origin: artificial ? "artificial" : "unknown", knowledge: missing.length ? "incomplete" : "confirmed", missing, target, reason };
+    comp.cave = target === "target";
+    comp.why = comp.cave ? "ok" : `classify ${target}${reason ? ` ${reason}` : ""}`;
+  }
+  let ownCount = 0; for (const g of ownGroups) ownCount += g.length;
+  return { compartments: comps, originComp, originOwn: !!(originCell && originCell.own), ownCells: ownCount, truncated, ores: [...ores.values()], frontier: frontierAll };
+}
+
+// 分類結果から、指定セルを含む区画 → そのセルに隣接する区画 (空気の大きい順) の順で1つ選ぶ。
+// 探索フェーズが「入洞した区画」の view を取り直すために使う (鉱石・frontier を区画内に限る)。
+export function selectCompartment(classified, cell) {
+  if (!classified || !cell || !Array.isArray(classified.compartments)) return null;
+  const c = { x: Math.floor(cell.x), y: Math.floor(cell.y), z: Math.floor(cell.z) };
+  const ck = key(c.x, c.y, c.z);
+  for (const comp of classified.compartments) if (comp.cellSet && comp.cellSet.has(ck)) return comp;
+  let best = null;
+  for (const comp of classified.compartments) {
+    for (const cc of comp.cells) if (Math.abs(cc.x - c.x) + Math.abs(cc.y - c.y) + Math.abs(cc.z - c.z) === 1) { if (!best || comp.air > best.air) best = comp; break; }
+  }
+  return best;
+}
+
 // たいまつを作る量: 64 本まで。石炭 (無ければ木炭) 1 + 棒 1 で 4 本。棒は板材 2 で 4 本。
 export function torchCraftPlan(inv, goal = CAVE.TORCH_GOAL) {
   const have = inv.torch || 0; if (have >= goal) return { batches: 0, sticksBatches: 0, why: "enough" };

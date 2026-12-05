@@ -9156,11 +9156,11 @@ function tickAnimState(bot, r) {
 
 // CAVE-EXPLORE-01 + REACH-ASSIST-01 (v0.5.336): 洞窟に出たら探索する / 目標に届かない時の行動を一本化する。
 // 判断は cave_explore.js / reach_assist.js (純粋)。ここは見えているセルの読み取り・実行・記録だけ。記録は全部 noteFail の "cave:*" / "reach:*"。
-import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved } from "./cave_explore.js";
+import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment } from "./cave_explore.js";
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
-import { createCaveDiscoveryState, discoverySweepDue, noteDiscoverySweep, caveReasonCategory, caveDetectFields, CAVE_DISCOVERY_MIN_DIRECTIONS } from "./cave_discovery_math.js";
+import { createCaveDiscoveryState, discoverySweepDue, noteDiscoverySweep, caveReasonCategory, caveDetectFields, CAVE_DISCOVERY_MIN_DIRECTIONS, caveClassifyHeadline, caveClassifyFields } from "./cave_discovery_math.js";
 const CAVE_PROP = "lize:cave_explore";
 function caveEnabled() { try { return world.getDynamicProperty(CAVE_PROP) !== false; } catch { return true; } }
 system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => { if (id !== "lize:cave") return; const on = !/off|0|false/i.test(String(message || "")); try { world.setDynamicProperty(CAVE_PROP, on); } catch {} console.warn(`[LIZE] cave explore ${on ? "ON" : "OFF"}`); }); // /scriptevent lize:cave on|off
@@ -9388,6 +9388,20 @@ function tickCaveSession(bot, owner, r, step, ft) {
   if (!r.caveS || !r.cave) return caveSessionDiscover(bot, owner, r, step, now);
   return caveSessionExplore(bot, owner, r, step, now);
 }
+// CLASSIFY-01 (v0.5.367): 分類結果から「今回の発見判定の対象区画」を選ぶ。
+// 優先順: 起点に近い対象区画 → 起点を含む区画 → 起点に近い区画 (対象 > 判定不能 >
+// 対象外、同順位は空気の大きい順)。起点が自分の掘削セルの中 (縦坑の底など) にある
+// 場合は、接続口で隣接する自然区画が候補になる (縦坑自体は候補にしない)。
+function caveSessionCandidate(classified) {
+  if (!classified || !Array.isArray(classified.compartments)) return null;
+  const near = classified.compartments.filter((c) => c.nearOrigin);
+  const target = near.find((c) => c.labels && c.labels.target === "target");
+  if (target) return target;
+  if (classified.originComp) return classified.originComp;
+  if (!near.length) return null;
+  const rank = (c) => (c.labels.target === "unknown" ? 0 : 1);
+  return near.slice().sort((a, b) => (rank(a) - rank(b)) || (b.air - a.air))[0];
+}
 function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   const dim = bot.dimension, pos = bot.location;
   if (now - (r.caveScanAt || 0) < CAVE.RESCAN_MS || now < (r.caveCoolUntil || 0)) return null;
@@ -9399,7 +9413,21 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // CAVE-DISCOVERY-01 (v0.5.366): 発見評価が実際に走った以上、坑道掘り attempt が積んだ
   // 戦略0 のゼロは「試してもいないのに尽きた」分なので消す (M3: ANALYSIS §7-4)。
   try { r.gather?.active?.noteDiscoveryEvaluated(); } catch {}
-  if (!found.cave) {
+  // CLASSIFY-01 (v0.5.367): 区画分け + 3値分類器 (DEFINITION.md の C1〜C6) で発見判定する。
+  // flat な成分判定は、縦坑とつながった空洞を縦坑側の空可視性ごと open_to_sky に倒して
+  // いた (s366-a 実測: sky=152列で意図的洞窟が棄却)。分類器がある間は区画の判定が正で、
+  // flat の結果は分類器が候補区画を返さなかった場合 (起点が空気でない等) の予備に回る。
+  const classified = typeof detectCaveClassified === "function" ? detectCaveClassified(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) }) : null;
+  const cand = classified ? caveSessionCandidate(classified) : null;
+  if (cand && cand.labels.target !== "target") {
+    // 対象でない区画が候補: 理由は分類器の根拠 (C1〜C6 の3値 + 多軸ラベル) で記録する。
+    // 366 の理由カテゴリの語彙 (open_to_sky / small / narrow) は headline 側でそろえてある。
+    const head = caveClassifyHeadline(cand);
+    if (r.caveSessLastWhy !== head.category) { r.caveSessLastWhy = head.category; caveLog(bot, "cave:skip", `session ${head.why} air=${cand.air} span=${cand.span.join("x")} sky=${cand.sky} ceil=${cand.skyCeil} unknown=${cand.skyUnknown}`, { ...caveDetectFields({ ...cand, why: head.why }), ...caveClassifyFields(cand) }); }
+    return null;
+  }
+  const effFound = cand || found;
+  if (!effFound.cave) {
     // CAVE-DISCOVERY-01 (v0.5.366): 失敗を無言で捨てない (ANALYSIS §7-1)。どの述語で
     // 落ちたかと材料の実数を、理由カテゴリが変わったときだけ記録する (legacy の
     // caveLastWhy と同じ流儀)。これが無いと、以後の調整は全て盲目になる。
@@ -9415,12 +9443,12 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   let freeSlots = NaN; try { const c = invOf(bot); freeSlots = c.emptySlotsCount; } catch {}
   const torches = cavePrepTorches(bot);
   const want = caveWantOre(step);
-  caveLog(bot, "cave:found", `session at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${found.air} span=${found.span.join("x")} ores=${found.ores.length} frontier=${found.frontier.length}`, caveDetectFields(found));
-  const dec = decideEnter(found, { enabled: true, hostiles: visibleHostileCount(r), lavaNear: lava, hpPct, freeSlots, torches }, want);
+  caveLog(bot, "cave:found", `session at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${effFound.air} span=${effFound.span.join("x")} ores=${effFound.ores.length} frontier=${effFound.frontier.length}`, cand ? { ...caveDetectFields(effFound), ...caveClassifyFields(cand) } : caveDetectFields(effFound));
+  const dec = decideEnter(effFound, { enabled: true, hostiles: visibleHostileCount(r), lavaNear: lava, hpPct, freeSlots, torches }, want);
   if (!dec.enter) { caveLog(bot, "cave:skip", `session ${dec.why}`, { reason: caveReasonCategory(dec.why) }); r.caveCoolUntil = now + 60000; return null; }
   if (opts.deferEntry) { // CAVE-DISCOVERY-01 (v0.5.366): 作業中の発見は入洞しない。記録と保留印だけ残し、作業が空いた次の評価で入る (r.work 中の発見評価の解禁と対)
     r.cavePendingAt = now;
-    caveLog(bot, "cave:skip", `session entry_deferred_work air=${found.air} span=${found.span.join("x")}`, { reason: "entry_deferred_work", air: found.air, span: found.span.join("x") });
+    caveLog(bot, "cave:skip", `session entry_deferred_work air=${found.air} span=${found.span.join("x")}`, { reason: "entry_deferred_work", air: found.air, span: found.span.join("x") }); // 366 の配線リテラルを保持 (defer の印は flat 側の数値。区画の数値は直前の cave:found にある)
     return null;
   }
   r.cavePendingAt = null;
@@ -9450,7 +9478,13 @@ function caveSessionExplore(bot, owner, r, step, now) {
   if (caveOreStallTick(bot, r, now)) return { found: false, detail: { state: "unknown", via: "cave_skip" } };
   // 次の行き先 (再走査は間隔を空ける。ただし目標到達・消滅の直後は即)
   if (!st.goal || now - (cs.goalAt || 0) > 4000) {
-    const found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) });
+    let found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) });
+    // CLASSIFY-01 (v0.5.367): 探索の材料は入洞した区画の中だけに限る。鉱石の帰属は
+    // 露出面 (via) が属する区画で決まるため、自分の坑道の向こう側にある別区画の鉱石や
+    // frontier が目標・完遂判定に入らない (365 修正1 の via 限定を区画の言葉で再構成)。
+    // 区画が特定できない場合は flat な結果のまま進める (従来動作)。
+    const classifiedE = typeof detectCaveClassified === "function" ? detectCaveClassified(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) }) : null;
+    if (classifiedE) { const compE = selectCompartment(classifiedE, { x: Math.floor(st.entry.x), y: Math.floor(st.entry.y), z: Math.floor(st.entry.z) }) || selectCompartment(classifiedE, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }); if (compE) found = compE; }
     for (const o of found.ores) s.expose("candidate", `ore:${o.x},${o.y},${o.z}`);
     const comp = caveCompletion(found, want, st.skip);
     if (comp.done) { cs.phase = "return"; cs.doneWhy = comp.why; caveLog(bot, "cave:return", `start why=${comp.why} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
