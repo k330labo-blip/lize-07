@@ -18,7 +18,7 @@ export class GatherSession {
     Object.assign(this,{orderId,taskId,legId,epoch,dimension,item,need,emit,seenLimit});
     this.status='active'; this.strategy=0; this.zeros=[0,0,0]; this.attempts=0; this.sinceYield=0;
     this.ledger={have:null,highWater:null,yield:0,collected:0,exposure:0,advance:0};
-    this.seen=new Set(); this.best=new Map(); this.attempt=null; this.closed=new Set();
+    this.seen=new Set(); this.best=new Map(); this.attempt=null; this.closed=new Set(); this.episodeOpen=false;
     this.candidates=new Map(); this.requests=new Map(); this.failures=[]; this.cleanup=new Map();
     this.oreState=null;this.attachments={};this.memory=null;this.savedOrder=null;this.handoffSerial=0;this.terminal=null; this.transitions=new Map(); this.suspension=null; this.lastTick=null; this.lastObservation='UNKNOWN';
     this.ev('strategy',{from:null,to:0,reason:'start'});
@@ -57,7 +57,17 @@ export class GatherSession {
     const start=this.attempt.start;this.closed.add(token);if(this.closed.size>256)this.closed.delete(this.closed.values().next().value);
     this.attempt=null;this.attempts++;this.sinceYield=this.ledger.yield>start.yield?0:this.sinceYield+1;this.lastObservation=observation;
     const zero=this.ledger.yield===start.yield&&this.ledger.exposure===start.exposure&&this.ledger.advance===start.advance;
-    this.zeros[this.strategy]=zero?this.zeros[this.strategy]+1:0;
+    // EPISODE-HOLD-01 (v0.5.372, F3): while a cave episode is open on strategy 0,
+    // the episode owns the completion judgement (caveCompletion: frontier spent +
+    // ores taken), so the generic zero-attempt rotation must not retire the
+    // strategy mid-episode. In the s371-c run, goal #2 stood for ~3s before
+    // zeros[0] hit 3 (two of them piled up during the descent, before the
+    // episode even opened) and strategy_changed tore the episode down with its
+    // work never created. The main side mirrors r.cave into episodeOpen every
+    // tick (tickGatherSupervisor); the streak is preserved, not reset, so
+    // accounting resumes where it left off once the episode closes.
+    const episodeHeld=this.strategy===0&&this.episodeOpen===true;
+    this.zeros[this.strategy]=zero?(episodeHeld?this.zeros[this.strategy]:this.zeros[this.strategy]+1):0;
     if(this.sinceYield>REPORT_ATTEMPTS&&(this.sinceYield-1)%REPORT_ATTEMPTS===0)this.report('interim');
     if(this.zeros[this.strategy]>=ZERO_ATTEMPTS){
       this.ev('stalled',{zeros:[...this.zeros],ledger:{...this.ledger}});

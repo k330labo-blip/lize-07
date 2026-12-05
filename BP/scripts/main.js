@@ -1283,7 +1283,7 @@ function startWork(bot, r, target, opts = {}) {
     if (!opts.skipAccess && p && Math.hypot(target.x + 0.5 - p.x, target.y + 0.5 - (p.y + 1.6), target.z + 0.5 - p.z) <= 12) {
       const dim = bot.dimension;
       const blockAt = (x, y, z) => { try { const b = dim.getBlock({ x, y, z }); if (!b) return null; return { typeId: b.typeId, solid: solidOfTypeId(b.typeId), liquid: !!b.isLiquid }; } catch { return null; } };
-      const canBreak = (cell, block) => { try { if (isCropBlock(block.typeId)) { const bb = dim.getBlock(cell); let g = null; try { g = bb?.permutation?.getState("growth") ?? bb?.permutation?.getState("age"); } catch {} if (!isCropMature(block.typeId, g)) return false; } return canBreakForPath(bot, cell, { typeId: block.typeId, isLiquid: !!block.liquid }); } catch { return false; } }; // cycle1543 収穫A-F1 第2段: 未成熟作物を先掘り候補から除外
+      const canBreak = (cell, block) => { try { if (isCropBlock(block.typeId)) { const bb = dim.getBlock(cell); let g = null; try { g = bb?.permutation?.getState("growth") ?? bb?.permutation?.getState("age"); } catch {} if (!isCropMature(block.typeId, g)) return false; } if (isWorkBanned(r.workBan, cell, block.typeId, Date.now())) return false; return canBreakForPath(bot, cell, { typeId: block.typeId, isLiquid: !!block.liquid }); } catch { return false; } }; // cycle1543 収穫A-F1 第2段: 未成熟作物を先掘り候補から除外 // SUPPORT-RESTORE-01 (v0.5.372, F1): workBan 中のセルは先掘り候補にしない (hold枯渇の ban を詰まった対象側へ倒したため、その対象を選び直すと即座に同じ hold を繰り返す)
       const key = `${target.typeId}@${target.x},${target.y},${target.z}`;
       const chain = (r.workChain && r.workChain.key === key) ? (r.workChain.n || 0) : 0;
       const feetCell = { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) };
@@ -1292,12 +1292,14 @@ function startWork(bot, r, target, opts = {}) {
       if (res && res.kind === "dig_first" && res.cell && res.block) {
         r.workChain = { key, n: chain + 1 };
         r.work = { loc: { x: res.cell.x, y: res.cell.y, z: res.cell.z }, typeId: res.block.typeId, left: takeStashedLeft(r, res.cell, res.block.typeId, hardOf(res.block.typeId), Date.now()) ?? hardOf(res.block.typeId), main: { loc: { x: target.x, y: target.y, z: target.z }, typeId: target.typeId }, via: res.via || null, stand: accessStand, gateVia: opts.skipAccess ? "tunnel" : "work" }; // A06-03: 退避済み進捗があれば復元
+        try { eventLog.ev("work:start", { kind: "dig_first", cell: `${res.cell.x},${res.cell.y},${res.cell.z}`, typeId: res.block.typeId, main: `${target.x},${target.y},${target.z}`, via: res.via || null }); } catch {} // WORK-EVENT-01 (v0.5.372, F4): 作業生成の記録 (生成経路・対象・主対象)。s371-c では生成経路が記録に無く、支持セルへの差し替えが startWork 由来か swap 由来か判別できなかった
         return true;
       }
       if (res && res.kind === "work") r.workChain = { key, n: 0 };
     }
   } catch {}
   r.work = { loc: { x: target.x, y: target.y, z: target.z }, typeId: target.typeId, left: takeStashedLeft(r, target, target.typeId, hard, Date.now()) ?? hard, stand: accessStand, gateVia: opts.skipAccess ? "tunnel" : "work" }; // A06-03: 退避済み進捗があれば復元
+  try { eventLog.ev("work:start", { kind: "work", cell: `${target.x},${target.y},${target.z}`, typeId: target.typeId, main: null, via: opts.skipAccess ? "tunnel" : "work" }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
   return true;
 }
 // v0.4.56 (外部レビュー指摘3): 掘削の道具等級。バニラの必要等級に合わせ、足りない道具では掘らず理由つきで止まる
@@ -1346,6 +1348,7 @@ function swapWorkToOccluder(bot, r, w, gate) {
     try { const bb = bot.dimension.getBlock(cell); let g = null; try { g = bb?.permutation?.getState("growth") ?? bb?.permutation?.getState("age"); } catch {} if (!isCropMature(block.typeId, g)) return false; } catch { return false; }
   }
   try { if (!canBreakForPath(bot, cell, { typeId: block.typeId, isLiquid: !!block.liquid })) return false; } catch { return false; }
+  if (isWorkBanned(r.workBan, cell, block.typeId, Date.now())) return false; // SUPPORT-RESTORE-01 (v0.5.372, F1): ban 中セルへの差し替えはしない (startWork の canBreak と同じ規則)
   const main = w.main || { loc: { x: w.loc.x, y: w.loc.y, z: w.loc.z }, typeId: w.typeId };
   const key = `${main.typeId}@${main.loc.x},${main.loc.y},${main.loc.z}`;
   const chain = (r.workChain && r.workChain.key === key) ? (r.workChain.n || 0) : 0;
@@ -1353,6 +1356,7 @@ function swapWorkToOccluder(bot, r, w, gate) {
   r.workChain = { key, n: chain + 1 };
   stashWorkProgress(r, workHardOf, Date.now()); // A06-03 (cycle0224): 差替前の本対象の進捗を退避
   r.work = { loc: { x: cell.x, y: cell.y, z: cell.z }, typeId: block.typeId, left: takeStashedLeft(r, cell, block.typeId, workHardOf(block.typeId), Date.now()) ?? workHardOf(block.typeId), main, via: gate.why || "occluded", stand: w.stand || null, gateVia: w.gateVia || "work" };
+  try { eventLog.ev("work:start", { kind: "swap", cell: `${cell.x},${cell.y},${cell.z}`, typeId: block.typeId, main: `${main.loc.x},${main.loc.y},${main.loc.z}`, via: gate.why || "occluded" }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
   return true;
 }
 function workStandPoint(bot, loc) {
@@ -1383,8 +1387,33 @@ function noteWorkHold(bot, r, w, why) {
     if (wh.lastAt && now > wh.lastAt) wh.totalMs += Math.min(now - wh.lastAt, 2000); if (typeof stalledWoodApproach === "function" && stalledWoodApproach(bot, r, w, wh, now)) return false;
     wh.lastAt = now;
     if (!wh.noted) { wh.noted = true; noteFail(bot, "work:hold", new Error(key)); }
-    if (wh.totalMs > 30000) { noteFail(bot, "work:hold_exhausted", new Error(key)); if (typeof abandonWoodWork === "function" && abandonWoodWork(bot, r, w, "hold_exhausted")) return false; try { if (!r.workBan) r.workBan = createWorkBanState(); const bt = w.main || w; recordWorkBan(r.workBan, bt.loc || bt, bt.typeId, now); pruneWorkBans(r.workBan, now); } catch {} return false; } // cycle0832 F5: 枯渇時に主対象 (遮蔽セルでなく w.main) を60秒 ban
+    if (wh.totalMs > 30000) { noteFail(bot, "work:hold_exhausted", new Error(key)); r.lastWorkHoldExhausted = { cell: key.split("|")[0], main: w.main ? `${w.main.loc.x},${w.main.loc.y},${w.main.loc.z}` : key.split("|")[0], typeId: w.typeId, at: now }; if (typeof abandonWoodWork === "function" && abandonWoodWork(bot, r, w, "hold_exhausted")) return false; try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, w.loc || w, w.typeId, now); pruneWorkBans(r.workBan, now); } catch {} return false; } // SUPPORT-RESTORE-01 (v0.5.372, F1): 枯渇時の ban は主対象でなく実際に詰まった作業対象 (w 自身) へ倒す。cycle0832 F5 は主対象 (w.main) を ban したが、s371-c では詰まったのは差し替え先の石 (自分の支持セル) で、掘るべき鉱石まで 60 秒 ban され再選択が歪んだ。詰まった対象の再選出は startWork の canBreak と swapWorkToOccluder の workBan 照合で断つため、主対象を巻き込む必要はない (主対象自身が作業対象なら従来どおり主対象が ban される)。lastWorkHoldExhausted は洞窟側の停滞信号 (F2) の受け口
   } catch {}
+  return true;
+}
+// SUPPORT-RESTORE-01 (v0.5.372, F1, work-v371-collect/ANALYSIS §4-F1 案B): 差し替え
+// (startWork の dig_first / swapWorkToOccluder) で作業対象になったセルが、接近の
+// 結果として自分の支持セルになると、掘削ゲートは self_support で永久 hold し、
+// その手前の miningStand 拦截が「隣の立ち位置へ接近中」の形を取り続けて hold 分岐
+// (tunnel 再評価) にも届かない (s371-c goal #1: 立ち位置まで 0.58 のまま30秒不動で、
+// 枯渇の ban は掘るべき鉱石へ及んだ)。支持セルを掘る作業は意味を持たないため、
+// ゲートが self_support を返した時点で作業を主対象へ即座に戻す。戻し先は別の
+// セルなので同じ判定にはならず、本 run の実位置では鉱石が直接 dig 判定になる。
+// 同じ主対象への戻しが短時間に反復する場合 (差し替え→支持化のループ) は予算
+// (同一主対象 3 回 / 2 分) で止め、通常の hold 経路 (30 秒枯渇) へ落とす。
+const SUPPORT_RESTORE_MAX = 3, SUPPORT_RESTORE_WINDOW_MS = 120000;
+function restoreWorkToMain(bot, r, w, now) {
+  const main = w.main; if (!main || !main.loc) return false;
+  const mk = `${main.loc.x},${main.loc.y},${main.loc.z}`;
+  const sr = r.supportRestore;
+  const within = sr && sr.key === mk && now - sr.at < SUPPORT_RESTORE_WINDOW_MS;
+  if (within && sr.n >= SUPPORT_RESTORE_MAX) return false;
+  r.supportRestore = { key: mk, n: within ? sr.n + 1 : 1, at: now };
+  stashWorkProgress(r, workHardOf, now);
+  r.work = { loc: { x: main.loc.x, y: main.loc.y, z: main.loc.z }, typeId: main.typeId, left: takeStashedLeft(r, main.loc, main.typeId, workHardOf(main.typeId), now) ?? workHardOf(main.typeId), stand: w.stand || null, gateVia: w.gateVia || "work" };
+  r.workHoldLeg = null;
+  r.lastDigHold = { why: "self_support", loc: { ...w.loc }, at: now };
+  try { eventLog.ev("work:start", { kind: "restore_main", cell: mk, typeId: main.typeId, main: mk, via: "self_support", from: `${w.loc.x},${w.loc.y},${w.loc.z}` }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
   return true;
 }
 function tickWork(bot, owner, r, ctx) {
@@ -1444,7 +1473,8 @@ function tickWork(bot, owner, r, ctx) {
   try { if ((w.gateVia || "work") === "work" && lavaNear(bot.dimension, w.loc)) { r.lastLavaGuard = { ...w.loc, at: Date.now(), via: "work" }; r.lastDigHold = { why: "lava_adjacent", loc: { ...w.loc }, at: Date.now() }; try { if (!r.workBan) r.workBan = createWorkBanState(); const bt = w.main || w; recordWorkBan(r.workBan, bt.loc || bt, bt.typeId, Date.now(), 120000); pruneWorkBans(r.workBan, Date.now()); } catch {} noteFail(bot, "work:lava_adjacent", new Error(`${w.loc.x},${w.loc.y},${w.loc.z}`)); r.work = null; r.workHoldLeg = null; return false; } } catch {}
   let gate = null;
   try { gate = evaluateDig(digBlockAt(bot), eye, w.loc, { reach: WORK_REACH, feetCell: { x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) }, via: w.gateVia || "work" }); } catch { gate = { action: "hold", why: "gate_error" }; } // 要望バッチA GAP-1 (cycle0821): ゲート例外時は fail-closed (距離のみで掘らない)
-  if (gate?.action !== "dig" && gate?.action !== "dig_first" && w.gateVia !== "tunnel" && typeof resolveWoodHold === "function" && resolveWoodHold(bot, owner, r, w)) return true; if (gate?.action !== "dig" && w.gateVia !== "tunnel") { const stand = miningStand(bot, r, w); if (stand && dist(bot.location, stand) > 0.35) { r.target = stand; if (!noteWorkHold(bot, r, w, "approach")) { r.work = null; r.workHoldLeg = null; return false; } return true; } } if (!gate) { r.lastDigHold = { why: "gate_error", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "gate_error")) { r.work = null; r.workHoldLeg = null; return false; } return true; }
+  if (gate?.action === "hold" && gate.why === "self_support" && w.gateVia !== "tunnel" && w.main && (w.main.loc.x !== w.loc.x || w.main.loc.y !== w.loc.y || w.main.loc.z !== w.loc.z) && restoreWorkToMain(bot, r, w, Date.now())) return true; // SUPPORT-RESTORE-01 (v0.5.372, F1): 作業対象が自分の支持セルになったら主対象へ戻す (miningStand 拦截より手前で処理し、approach の形で永久化させない)
+  if (gate?.action !== "dig" && gate?.action !== "dig_first" && w.gateVia !== "tunnel" && typeof resolveWoodHold === "function" && resolveWoodHold(bot, owner, r, w)) return true; if (gate?.action !== "dig" && w.gateVia !== "tunnel") { const stand = miningStand(bot, r, w); if (stand && dist(bot.location, stand) > 0.35) { r.target = stand; r.lastDigHold = { why: "approach", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "approach")) { r.work = null; r.workHoldLeg = null; return false; } return true; } } if (!gate) { r.lastDigHold = { why: "gate_error", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "gate_error")) { r.work = null; r.workHoldLeg = null; return false; } return true; }
   else if (gate.action === "hold") {
     // cycle0922 キュー0残件: 1マス縦穴では横の立ち位置が無く、via=work の self_support が永久 hold になり
     // 出口のない停止になる (石層停止の残形、a01 実測で work/tunnel 不整合として確定)。
@@ -9386,9 +9416,18 @@ function caveOreStallTick(bot, r, now) {
   const os = cs.oreStall;
   if (!os || os.key !== gk) { cs.oreStall = { key: gk, at: now, best: d }; return false; }
   if (d < os.best - 0.5) { os.best = d; os.at = now; return false; }
-  if (now - os.at <= CAVE_ORE_STALL_MS) return false;
+  // ORE-HOLD-SIGNAL-01 (v0.5.372, F2): その鉱石を主対象とする作業が work:hold_exhausted
+  // (作業層の30秒) で畳まれた事実は、距離ベースの停滞時計 (60秒) より強い停滞信号
+  // なので、時計を即時満了として扱い即降格する。CAVE_ORE_STALL_MS の校正値自体は
+  // 据え置き (距離が縮まらない停滞の検出は従来どおり)。受け口は noteWorkHold が残す
+  // r.lastWorkHoldExhausted で、主対象キーの一致と、この目標の停滞観測開始以降の
+  // 発火だけを数える (別エピソード・別目標の古い記録では発火しない)。
+  const he = r.lastWorkHoldExhausted;
+  const holdFired = !!(he && he.main === gk && he.at >= os.at);
+  if (!holdFired && now - os.at <= CAVE_ORE_STALL_MS) return false;
+  if (holdFired) r.lastWorkHoldExhausted = null;
   st.skip[gk] = true;
-  caveLog(bot, "cave:skip", `session ore_stalled ${gk} ${Math.round((now - os.at) / 1000)}s`, { reason: "ore_stalled", cell: gk });
+  caveLog(bot, "cave:skip", `session ${holdFired ? "ore_hold_exhausted" : "ore_stalled"} ${gk} ${Math.round((now - os.at) / 1000)}s`, { reason: holdFired ? "ore_hold_exhausted" : "ore_stalled", cell: gk });
   if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now);
   st.goal = null; cs.oreStall = null;
   if (r.work) { const w = r.work, main = w.main || w, wl = main.loc || main; if (wl && wl.x === g.cell.x && wl.y === g.cell.y && wl.z === g.cell.z) { r.work = null; r.workHoldLeg = null; } }
@@ -9448,8 +9487,8 @@ function tickCaveSession(bot, owner, r, step, ft) {
   if (!step || step.type !== "gather_block" || !r.mineLeg) return null;
   const now = Date.now();
   const evalDue = tickCaveDiscoverySweep(bot, r, now); // CAVE-DISCOVERY-01 (v0.5.366): 節目の見回しと発見用観測の下限確保 (M1)。SUPPLY-01 (v0.5.368): 見回し完了で評価保証が立つと true
+  if (r.caveS && r.cave) caveOreStallTick(bot, r, now); // ORE-HOLD-SIGNAL-01 (v0.5.372, F2): 停滞時計は作業の有無に依らず評価する。hold 枯渇で作業が畳まれ r.work が消えた直後でも、鉱石目標への停滞信号を受けて降格できる (従来は r.work がある間だけの評価で、枯渇した作業の信号は洞窟側へ届かなかった)
   if (r.work) { // CAVE-YIELD-01 修正2 (v0.5.365): 作業中は洞窟セッションの判断はしないが、鉱石目標の停滞時計だけは評価する (s363-a a00: r.work がある間セッションが完全に沈黙し、到達不能な鉱石1個でエピソードが上限まで凍結した)
-    if (r.caveS && r.cave) caveOreStallTick(bot, r, Date.now());
     if (r.caveS && r.cave) return null;
     // CAVE-DISCOVERY-01 (v0.5.366): 発見評価は読み取り専用なので作業中も解禁する (M2)。
     // 入洞の実行 (移動の開始) は従来どおり作業の合間だけ: deferEntry で記録と保留印に留め、
@@ -9635,7 +9674,7 @@ function caveSessionExplore(bot, owner, r, step, now) {
     if (comp.done) { cs.phase = "return"; cs.doneWhy = comp.why; caveLog(bot, "cave:return", `start why=${comp.why} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
     const g = nextGoalObserved({ skip: st.skip, attempts: cs.attempts }, found, pos, want);
     const gk = g.cell ? `${g.kind}:${g.cell.x},${g.cell.y},${g.cell.z}` : g.kind;
-    if (gk !== cs.goalKey) caveLog(bot, "cave:goal", `session ${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`);
+    if (gk !== cs.goalKey) caveLog(bot, "cave:goal", `session ${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`, { ores: (found.ores || []).map((o) => `${o.x},${o.y},${o.z}`) }); // WORK-EVENT-01 (v0.5.372, F4): 再走査で得た ores 一覧 (座標) を目標変更時に残す。s371-c では再選択で近い鉱石が外れた理由が再走査結果の記録に無く判別できなかった
     st.goal = g.kind === "none" ? null : g; cs.goalKey = gk; cs.goalAt = now;
     if (g.kind === "none") { cs.phase = "return"; cs.doneWhy = "no_goal"; caveLog(bot, "cave:return", `start why=no_goal found=${st.found}`); return caveSessionReturn(bot, owner, r); }
   }
@@ -13039,6 +13078,7 @@ function tickGatherSupervisor(bot,owner,r,ctx) {
     g.active.leg=leg;leg.gatherOrderId=g.active.orderId;claimGatherState(bot,r,g.active);saveGather(bot,r);if(r.longtask)saveLongTask(bot,r);if(r.mission)persistMission(bot,r,true);
   }
   const s=g.active;if(!s)return;
+  s.episodeOpen=!!r.cave; // EPISODE-HOLD-01 (v0.5.372, F3): 洞窟エピソード開放中は戦略0の zero-attempt 回転をエピソード側の完遂判定へ譲る (gather_session closeAttempt が読む)
   if(s.terminal){if(endGatherOrder(bot,owner,r,s.terminal.route,s.terminal.reason)){g.active=null;saveGather(bot,r);}return;}
   if(s.dimension!==bot.dimension.id){s.dimension=bot.dimension.id;s.epoch++;s.attempt=null;s.lastValidation=null;suspendGather(bot,owner,r,'dimension','world_revalidated');saveGather(bot,r);}
   const known=ctx.x?.obs?ctx.x.obs.inv==='ok':ctx.x?.invOk===true;
