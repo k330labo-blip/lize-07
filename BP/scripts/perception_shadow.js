@@ -1,5 +1,5 @@
 import {createObservationAdapter,createAcquisitionBudget} from './observation_adapter.js';
-import {poseKey,cellKey,inView} from './perception_math.js';
+import {poseKey,cellKey,inView,isAir} from './perception_math.js';
 // Stage 1 never returns a decision to the planner. All hooks return legacy values.
 // Stage 3: spaceFor() is the first planner-facing read — the session cave
 // strategy consumes the observed space (and nothing else) for its decisions.
@@ -165,6 +165,31 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
     // This returns the working set only (cells carry OBSERVED/UNKNOWN state);
     // it never triggers new reads, so it adds no per-tick acquisition cost.
     spaceFor(bot,r,tick){if(!on)return null;const s=state(bot,r,tick);return s.adapter?.space||null;},
+    // SUPPLY-01 (v0.5.368): first-person records. The bot's own current cells
+    // and the cells its digging just exposed are facts the bot has firsthand
+    // (it is standing in them / it dug them), so they are written straight
+    // into the observed space WITHOUT going through the request queue or
+    // the acquisition budget. v367 measurement: cave-session requests mostly
+    // ended UNKNOWN / work-budget / observations=0 and even the bot's own
+    // cell never entered the space, so the cave classifier never received
+    // any input at all. The write set is tiny and caller-bounded (body
+    // cells + one dug cell and its neighbours), priced as plain space puts;
+    // it never reads the world itself — callers pass the typeIds they
+    // firsthandedly know. Returns the number of cells confirmed.
+    recordFirstPerson(bot,r,cells,tick){
+      if(!on||!Array.isArray(cells)||!cells.length)return 0;
+      const s=state(bot,r,tick),space=s.adapter?.space;if(!space)return 0;
+      const air=[],surfaces=[];
+      for(const c of cells){
+        if(!c||!Number.isFinite(c.x)||!Number.isFinite(c.y)||!Number.isFinite(c.z)||typeof c.typeId!=='string')continue;
+        const cell={x:Math.floor(c.x),y:Math.floor(c.y),z:Math.floor(c.z)};
+        if(isAir(c.typeId))air.push(cell);else surfaces.push({cell,typeId:c.typeId});
+      }
+      if(!air.length&&!surfaces.length)return 0;
+      const l=bot.location,eye={x:l.x,y:l.y+1.6,z:l.z};
+      const write=space.recordRay({air,surfaces,dimension:s.dimension,revision:s.revision??0,sampleTick:tick,at:clock(),source:'first-person',eye,protect:false,owner:'first-person',maxWrites:air.length+surfaces.length});
+      return write.confirmed||0;
+    },
     setEnabled(v){on=!!v;},
     isEnabled(){return on;},
     terrainChanged(bot,r,tick){if(!on)return;const s=state(bot,r,tick);s.revision=(s.revision||0)+1;for(const q of s.queue.values())q.request.revision=s.revision;},

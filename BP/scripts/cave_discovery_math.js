@@ -27,7 +27,50 @@ export const CAVE_DISCOVERY_DRIFT = 10;
 export const CAVE_DISCOVERY_SWEEP_MS = 20000;
 
 export function createCaveDiscoveryState() {
-  return { sweepAt: 0, x: null, y: null, z: null, sweeps: 0 };
+  return { sweepAt: 0, x: null, y: null, z: null, sweeps: 0, evalPending: false, evalNotedAt: 0, evalSawActive: false };
+}
+
+// ===== SUPPLY-01 (v0.5.368): 見回し節目での発見評価の保証 =====
+// 根拠: work-v367-analysis/ANALYSIS.md §4・§8-1。367 では分類器が正しく配布・
+// 実装されていたが、系列全体で候補区画を返した評価は一度も無かった。sweep の
+// 発火と発見評価は疎結合で、sweep #12 の呼び出しでは discover がリクエスト発行
+// まで進まず、Bot が空洞内にいた約11秒間は評価自体が一度も実行されなかった。
+// → 節目で見回しを始めたら「評価待ち」を立て、見回しの完了 (または対象発見に
+// よる中断) を観測した最初の機会に、RESCAN 間隔を飛ばしてでも評価を1回は
+// 実行する。完了がどうしても観測できない場合の保険として、待ちが
+// EVAL_FALLBACK_MS を超えたら材料のある範囲で評価する (無期限に保留しない)。
+export const CAVE_DISCOVERY_EVAL_FALLBACK_MS = 6000;
+
+// 節目で見回しを開始したことを、評価待ちとして記録する。既に待ちがある場合は
+// 先の見回しの完了を待つ (notedAt は上書きしない)。
+export function noteDiscoveryEvalPending(state, now) {
+  if (!state || !finite(now)) return state;
+  if (!state.evalPending) { state.evalPending = true; state.evalNotedAt = now; state.evalSawActive = false; }
+  return state;
+}
+
+// 評価待ちを畳む (評価を実行した / 洞窟エピソードや戦略変更で不要になった)。
+export function clearDiscoveryEval(state) {
+  if (!state) return state;
+  state.evalPending = false; state.evalNotedAt = 0; state.evalSawActive = false;
+  return state;
+}
+
+// 見回しの完了を観測できたか。obs は見回し状態の写し:
+//   { now, active, lastCompletedAt, lastFoundAt } (look_sweep_math の状態)。
+// 完了の形は3つ: 一巡して lastCompletedAt が進んだ / 対象が見つかり
+// lastFoundAt が進んで見回しが止まった / 開始したのを見た後に active でなくなった。
+// 見回しがまだ回っている間は ready にしない (観測を取り込んでから評価する)。
+export function discoveryEvalReady(state, obs) {
+  if (!state || !state.evalPending) return { ready: false, why: "none" };
+  if (!obs || !finite(obs.now)) return { ready: false, why: "invalid" };
+  if (obs.active) return { ready: false, why: "sweeping" };
+  const notedAt = state.evalNotedAt || 0;
+  if (finite(obs.lastCompletedAt) && obs.lastCompletedAt >= notedAt && obs.lastCompletedAt > 0) return { ready: true, why: "completed" };
+  if (finite(obs.lastFoundAt) && obs.lastFoundAt >= notedAt && obs.lastFoundAt > 0) return { ready: true, why: "found" };
+  if (state.evalSawActive) return { ready: true, why: "ended" };
+  if (obs.now - notedAt >= CAVE_DISCOVERY_EVAL_FALLBACK_MS) return { ready: true, why: "timeout" };
+  return { ready: false, why: "waiting" };
 }
 
 const finite = (v) => Number.isFinite(v);

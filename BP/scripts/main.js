@@ -1512,6 +1512,7 @@ function tickWork(bot, owner, r, ctx) {
   }
   r.lastBreak = { act: "BREAK", ok: true, reason: null, item: w.typeId, gained: gain && viaBody !== "done" ? gain[1] : 0, via: viaBody, at: Date.now() }; commitLastAction(r, r.lastBreak);
   rememberExposedVein(bot, r, w); if(typeof shadowTerrainChanged === "function") shadowTerrainChanged(bot,r);
+  try { if (typeof noteDugCellsFirstPerson === "function") noteDugCellsFirstPerson(bot, r, w.loc); } catch {} // SUPPLY-01 (v0.5.368): 掘ったセルと露出した面を一人称の記録として観測空間へ (リクエスト予算に依らず確実に入れる)
   try { if (isTrunkType(w.typeId)) { const mt = r.mission?.steps?.[r.mission?.currentStep]?.target ?? null;
     const mtTail = String(mt || "").split(":").pop();
     let al = null;
@@ -2076,6 +2077,7 @@ function breakForPath(bot, r, c, opts = {}) {
   const drop = viaBodyP === "done" ? null : pathBlockDrop(id);
   if (drop) { try { const cont = invOf(bot); const rest = cont ? cont.addItem(new ItemStack(drop[0], drop[1])) : new ItemStack(drop[0], drop[1]); if (rest) bot.dimension.spawnItem(rest, bot.location); } catch {} }
   try { r.lastBreak = { act: "BREAK", ok: true, reason: "PATH", item: id, gained: drop ? drop[1] : 0, at: Date.now() }; commitLastAction(r, r.lastBreak); } catch {}
+  try { if (typeof noteDugCellsFirstPerson === "function") noteDugCellsFirstPerson(bot, r, c); } catch {} // SUPPLY-01 (v0.5.368): 経路掘りでも、掘ったセルと露出した面を一人称の記録として観測空間へ
   return true;
 }
 const PATH_DIG_TICKS = (id) => /_leaves$|grass|snow|vine|fern/.test(id) ? 1 : /dirt|sand|gravel|clay|mud|podzol|mycelium/.test(id) ? 2 : /deepslate|obsidian/.test(id) ? 6 : 4; // 移動ループ (2tick) 何回ぶんで壊すか
@@ -9160,7 +9162,7 @@ import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCra
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
-import { createCaveDiscoveryState, discoverySweepDue, noteDiscoverySweep, caveReasonCategory, caveDetectFields, CAVE_DISCOVERY_MIN_DIRECTIONS, caveClassifyHeadline, caveClassifyFields } from "./cave_discovery_math.js";
+import { createCaveDiscoveryState, discoverySweepDue, noteDiscoverySweep, caveReasonCategory, caveDetectFields, CAVE_DISCOVERY_MIN_DIRECTIONS, caveClassifyHeadline, caveClassifyFields, discoveryEvalReady, noteDiscoveryEvalPending, clearDiscoveryEval } from "./cave_discovery_math.js";
 const CAVE_PROP = "lize:cave_explore";
 function caveEnabled() { try { return world.getDynamicProperty(CAVE_PROP) !== false; } catch { return true; } }
 system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => { if (id !== "lize:cave") return; const on = !/off|0|false/i.test(String(message || "")); try { world.setDynamicProperty(CAVE_PROP, on); } catch {} console.warn(`[LIZE] cave explore ${on ? "ON" : "OFF"}`); }); // /scriptevent lize:cave on|off
@@ -9319,6 +9321,40 @@ function caveObservedAt(bot, r) {
     return (x, y, z) => { const rec = space.read(dimId, { x, y, z }); return rec && rec.state === "OBSERVED" && typeof rec.typeId === "string" ? rec.typeId : null; };
   } catch { return null; }
 }
+// SUPPLY-01 (v0.5.368): 一人称の知識の確実な記録 (work-v367-analysis/ANALYSIS §8-3)。
+// 自分の現在セル (足元と頭上) は、本人がそこに立っているという一人称の事実であり、
+// 掘削で新しく露出したセル (掘ったセル + その6近傍の面) は、本人が掘ったという
+// 一人称の事実である。どちらも観測リクエストの成否 (work-budget / UNKNOWN) に
+// 依らず観測空間へ直接記録する (perception_shadow.recordFirstPerson)。読むのは
+// 対象セルそのものの typeId だけ: 自分の足元と、掘って空いたセルの壁面は正当な
+// 観測であり、視野外の空間を推測で埋めることはしない。戻り値: 記録できたセル数。
+function noteFirstPersonCells(bot, r, extra = []) {
+  try {
+    if (!perceptionShadow || typeof perceptionShadow.recordFirstPerson !== "function") return 0;
+    const dim = bot.dimension, pos = bot.location;
+    const fx = Math.floor(pos.x), fy = Math.floor(pos.y), fz = Math.floor(pos.z);
+    const targets = [{ x: fx, y: fy, z: fz }, { x: fx, y: fy + 1, z: fz }];
+    for (const c of extra) if (c && Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)) targets.push({ x: Math.floor(c.x), y: Math.floor(c.y), z: Math.floor(c.z) });
+    const cells = [];
+    for (const c of targets) {
+      let t = null;
+      try { t = dim.getBlock({ x: c.x, y: c.y, z: c.z })?.typeId; } catch {}
+      if (typeof t === "string") cells.push({ x: c.x, y: c.y, z: c.z, typeId: t });
+    }
+    if (!cells.length) return 0;
+    return perceptionShadow.recordFirstPerson(bot, r, cells, system.currentTick) || 0;
+  } catch { return 0; }
+}
+// 掘削の完了点から呼ぶ: 掘ったセル (今は空気か、植え直し等で戻った実セル) と、
+// 掘削で新しく露出した6近傍の面を一人称の記録として観測空間へ入れる。
+function noteDugCellsFirstPerson(bot, r, loc) {
+  if (!loc) return 0;
+  const extra = [{ x: loc.x, y: loc.y, z: loc.z },
+    { x: loc.x + 1, y: loc.y, z: loc.z }, { x: loc.x - 1, y: loc.y, z: loc.z },
+    { x: loc.x, y: loc.y + 1, z: loc.z }, { x: loc.x, y: loc.y - 1, z: loc.z },
+    { x: loc.x, y: loc.y, z: loc.z + 1 }, { x: loc.x, y: loc.y, z: loc.z - 1 }];
+  return noteFirstPersonCells(bot, r, extra);
+}
 const CAVE_ORE_STALL_MS = 60000; // CAVE-YIELD-01 修正2 (v0.5.365): 鉱石目標の停滞降格の校正値。frontier の試行回数ローテーションと同じ発想で、reachAssist の停滞系 (15s) や再走査 (4s) より十分大きく、エピソードが採取上限 (数千秒) まで凍結しない桁に置く
 // 洞窟セッションの鉱石目標の停滞を数え、上限を超えたら理由を残して外す。
 // 進捗 = 目標セルへの距離が 0.5 以上縮んだこと (回収は呼び出し側が st.goal を畳むため対象外)。
@@ -9352,16 +9388,38 @@ function caveOreStallTick(bot, r, now) {
 // 探索側が目標を持つため回さない。実行状態は r.caveDisc (GATHER_EXECUTION_KEYS 登録済み)。
 function tickCaveDiscoverySweep(bot, r, now) {
   const s = r.gather?.active;
-  if (!s || s.status !== "active" || s.strategy !== 0 || r.cave) return;
-  try { if (!caveEnabled()) return; } catch { return; }
+  if (!s || s.status !== "active" || s.strategy !== 0 || r.cave) {
+    // SUPPLY-01 (v0.5.368): 戦略が移った / エピソードが始まったら評価待ちは不要になる
+    if (r.caveDisc && r.caveDisc.evalPending && typeof clearDiscoveryEval === "function") clearDiscoveryEval(r.caveDisc);
+    return false;
+  }
+  try { if (!caveEnabled()) return false; } catch { return false; }
   if (typeof shadowObserve === "function") shadowObserve(bot, "cave-discovery", { legacyAccepted: true, minDirections: CAVE_DISCOVERY_MIN_DIRECTIONS });
   if (!r.caveDisc) r.caveDisc = createCaveDiscoveryState();
   const pos = bot.location;
   const due = discoverySweepDue(r.caveDisc, { now, x: pos.x, y: pos.y, z: pos.z });
-  if (!due.due) return;
-  noteDiscoverySweep(r.caveDisc, { now, x: pos.x, y: pos.y, z: pos.z });
-  try { if (!r.lookSweepState) r.lookSweepState = createLookSweepState(); if (!r.lookSweepState.active) { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(r.lookSweepState, now, by); } } catch {}
-  try { eventLog.ev("cave:discovery_sweep", { why: due.why, y: Math.floor(pos.y), sweeps: r.caveDisc.sweeps }); } catch {}
+  if (due.due) {
+    noteDiscoverySweep(r.caveDisc, { now, x: pos.x, y: pos.y, z: pos.z });
+    // SUPPLY-01 (v0.5.368): 節目で見回しを始めたら、完了後に発見評価を必ず1回は
+    // 実行するための評価待ちを立てる (ANALYSIS §8-1: sweep と discover の疎結合で
+    // 評価機会そのものが消えていた)。
+    if (typeof noteDiscoveryEvalPending === "function") noteDiscoveryEvalPending(r.caveDisc, now);
+    try { if (!r.lookSweepState) r.lookSweepState = createLookSweepState(); if (!r.lookSweepState.active) { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(r.lookSweepState, now, by); } } catch {}
+    try { eventLog.ev("cave:discovery_sweep", { why: due.why, y: Math.floor(pos.y), sweeps: r.caveDisc.sweeps }); } catch {}
+  }
+  // 評価待ちの消化: 見回しの完了 (一巡 / 対象発見で中断 / 開始後に終了) を観測した
+  // 最初の呼び出しで true を返し、呼び出し側が RESCAN を飛ばして評価を実行する。
+  if (r.caveDisc.evalPending && typeof discoveryEvalReady === "function") {
+    const ls = r.lookSweepState;
+    if (ls && ls.active) r.caveDisc.evalSawActive = true;
+    const ready = discoveryEvalReady(r.caveDisc, { now, active: !!(ls && ls.active), lastCompletedAt: ls ? ls.lastCompletedAt : 0, lastFoundAt: ls ? ls.lastFoundAt : 0 });
+    if (ready.ready) {
+      if (typeof clearDiscoveryEval === "function") clearDiscoveryEval(r.caveDisc);
+      try { eventLog.ev("cave:discovery_eval_due", { why: ready.why }); } catch {}
+      return true;
+    }
+  }
+  return false;
 }
 function tickCaveSession(bot, owner, r, step, ft) {
   const s = r.gather?.active;
@@ -9374,7 +9432,7 @@ function tickCaveSession(bot, owner, r, step, ft) {
   }
   if (!step || step.type !== "gather_block" || !r.mineLeg) return null;
   const now = Date.now();
-  tickCaveDiscoverySweep(bot, r, now); // CAVE-DISCOVERY-01 (v0.5.366): 節目の見回しと発見用観測の下限確保 (M1)
+  const evalDue = tickCaveDiscoverySweep(bot, r, now); // CAVE-DISCOVERY-01 (v0.5.366): 節目の見回しと発見用観測の下限確保 (M1)。SUPPLY-01 (v0.5.368): 見回し完了で評価保証が立つと true
   if (r.work) { // CAVE-YIELD-01 修正2 (v0.5.365): 作業中は洞窟セッションの判断はしないが、鉱石目標の停滞時計だけは評価する (s363-a a00: r.work がある間セッションが完全に沈黙し、到達不能な鉱石1個でエピソードが上限まで凍結した)
     if (r.caveS && r.cave) caveOreStallTick(bot, r, Date.now());
     if (r.caveS && r.cave) return null;
@@ -9382,10 +9440,10 @@ function tickCaveSession(bot, owner, r, step, ft) {
     // 入洞の実行 (移動の開始) は従来どおり作業の合間だけ: deferEntry で記録と保留印に留め、
     // 作業が空いた次の評価 (RESCAN 間隔) で通常どおり入る。全面撤廃ではなく安全な分離。
     if (!caveEnabled()) return null;
-    return caveSessionDiscover(bot, owner, r, step, now, { deferEntry: true });
+    return caveSessionDiscover(bot, owner, r, step, now, { deferEntry: true, force: !!evalDue });
   }
   if (!caveEnabled()) return null;
-  if (!r.caveS || !r.cave) return caveSessionDiscover(bot, owner, r, step, now);
+  if (!r.caveS || !r.cave) return caveSessionDiscover(bot, owner, r, step, now, evalDue ? { force: true } : undefined);
   return caveSessionExplore(bot, owner, r, step, now);
 }
 // CLASSIFY-01 (v0.5.367): 分類結果から「今回の発見判定の対象区画」を選ぶ。
@@ -9404,10 +9462,23 @@ function caveSessionCandidate(classified) {
 }
 function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   const dim = bot.dimension, pos = bot.location;
-  if (now - (r.caveScanAt || 0) < CAVE.RESCAN_MS || now < (r.caveCoolUntil || 0)) return null;
+  // SUPPLY-01 (v0.5.368): force (見回し完了後の評価保証) は RESCAN 間隔だけを飛ばす。
+  // caveCoolUntil (入洞判断の保留) は保証の対象外で従来どおり効く。
+  if ((!opts.force && now - (r.caveScanAt || 0) < CAVE.RESCAN_MS) || now < (r.caveCoolUntil || 0)) return null;
+  const oCell = { x: Math.floor(pos.x), y: Math.floor(pos.y + 0.5), z: Math.floor(pos.z) };
   const observedAt = caveObservedAt(bot, r);
-  if (!observedAt) return null; // 観測空間が無い (shadow 無効) 間は、観測なしに洞窟とは言わない
+  if (!observedAt) {
+    // SUPPLY-01 (v0.5.368): 観測空間が無く評価に届かなかった回も数えられるようにする
+    // (ANALYSIS §8-2: 早期 return の回が痕跡なしでは「評価していない」と区別できない)。
+    try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:discover_eval", { origin: "no_space", originCell: `${oCell.x},${oCell.y},${oCell.z}`, compartments: null, candidate: null, flat: null, forced: !!opts.force, deferred: !!opts.deferEntry, fp: 0 }); } catch {}
+    return null; // 観測空間が無い (shadow 無効) 間は、観測なしに洞窟とは言わない
+  }
   r.caveScanAt = now;
+  // SUPPLY-01 (v0.5.368): 検出の前に、自分の現在セルを一人称の事実として観測空間へ
+  // 確実に入れる (ANALYSIS §8-3)。367 系列では起点セルが観測空間に入らず、全評価が
+  // 分類器に材料を渡せないまま origin_unknown で空転した。
+  let fpCells = 0;
+  if (typeof noteFirstPersonCells === "function") { try { fpCells = noteFirstPersonCells(bot, r) || 0; } catch {} }
   if (typeof shadowObserve === "function") shadowObserve(bot, "cave-session", { legacyAccepted: true });
   const found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) });
   // CAVE-DISCOVERY-01 (v0.5.366): 発見評価が実際に走った以上、坑道掘り attempt が積んだ
@@ -9419,6 +9490,16 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // flat の結果は分類器が候補区画を返さなかった場合 (起点が空気でない等) の予備に回る。
   const classified = typeof detectCaveClassified === "function" ? detectCaveClassified(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) }) : null;
   const cand = classified ? caveSessionCandidate(classified) : null;
+  // SUPPLY-01 (v0.5.368): 評価の可視化 (ANALYSIS §8-2)。検出まで届いた評価は、
+  // 結果がどうあれ毎回 EV に残す (カテゴリ間引きで潰さない: 回数自体が証拠になる)。
+  // 起点セルの観測状態と、分類器が見た区画数・候補の有無が、後から数えられる形。
+  try {
+    if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") {
+      const oId = observedAt(oCell.x, oCell.y, oCell.z);
+      const originState = oId == null ? "unknown" : (oId === "minecraft:air" || oId === "minecraft:cave_air" || oId === "minecraft:void_air" ? "air" : "solid");
+      eventLog.ev("cave:discover_eval", { origin: originState, originCell: `${oCell.x},${oCell.y},${oCell.z}`, compartments: classified && Array.isArray(classified.compartments) ? classified.compartments.length : null, candidate: cand ? (cand.labels && cand.labels.target) || null : null, flat: caveReasonCategory(found.why), forced: !!opts.force, deferred: !!opts.deferEntry, fp: fpCells });
+    }
+  } catch {}
   if (cand && cand.labels.target !== "target") {
     // 対象でない区画が候補: 理由は分類器の根拠 (C1〜C6 の3値 + 多軸ラベル) で記録する。
     // 366 の理由カテゴリの語彙 (open_to_sky / small / narrow) は headline 側でそろえてある。
