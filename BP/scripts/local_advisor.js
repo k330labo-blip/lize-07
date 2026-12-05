@@ -58,10 +58,12 @@ const COMBINED_CHECKS = {
   "redstone+smelting": "自動式なら、かまどの出力の有無と、下のホッパーが信号で止まっていないかを別々に確認してください。",
 };
 
+// 話題 → 提案できる行動。対象を変える行動 (place_torch / tend_furnace) も含む (記号決定 2026-12-05)。
+// clear_path は話題だけでは決めず、「道が塞がっている」旨の相談の時だけ makeLocalAdvice 側で足す。
 const ACTION_BY_TOPIC = {
-  hostiles: "inspect_surroundings", lighting: "inspect_surroundings",
-  lava: "inspect_surroundings", navigation: "inspect_route", inventory: "inspect_inventory",
-  smelting: "inspect_workstation", farming: "inspect_workstation", redstone: "inspect_workstation",
+  hostiles: ["inspect_surroundings"], lighting: ["inspect_surroundings", "place_torch"],
+  lava: ["inspect_surroundings"], navigation: ["inspect_route"], inventory: ["inspect_inventory"],
+  smelting: ["inspect_workstation", "tend_furnace"], farming: ["inspect_workstation"], redstone: ["inspect_workstation"],
 };
 const FOLLOW_UP = /^(?:じゃあ|では|なら|それなら)[、,\s]*(?:どう(?:する|すればいい|したらいい)|次は|何を見ればいい)[?？。！!\s]*$/u;
 
@@ -148,7 +150,15 @@ export function makeLocalAdvice(question, ctx, state, priorTopics = []) {
     parts.unshift("頼まれた作業は保留中です。何が引っかかっているか、次の確認から始めましょう。");
   }
   const danger = ctx.danger ?? {};
-  const actionKinds = danger.safetyCount > 0 || danger.lavaNear === true || danger.ownerLavaNear === true ?
-    [] : [...new Set(topics.map((topic) => ACTION_BY_TOPIC[topic]))];
+  let actionKinds = [];
+  if (!(danger.safetyCount > 0 || danger.lavaNear === true || danger.ownerLavaNear === true)) {
+    actionKinds = [...new Set(topics.flatMap((topic) => ACTION_BY_TOPIC[topic]))];
+    // place_torch は松明の所持が観測で確認できた時だけ提案する (無い物を提案しない)
+    if (!(ctx.x?.obs?.inv === "ok" && Number.isInteger(ctx.x?.torchCount) && ctx.x.torchCount > 0)) {
+      actionKinds = actionKinds.filter((kind) => kind !== "place_torch");
+    }
+    // clear_path (掘る) は「道が塞がっている」相談の時だけ。対象の選定は実行時に観測したブロックに限る
+    if (topics.includes("navigation") && /塞|ふさが|通れない|通れな/u.test(normalized)) actionKinds.push("clear_path");
+  }
   return { topics, ranked, text: parts.join(" "), actionKinds };
 }

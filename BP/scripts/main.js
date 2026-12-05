@@ -8403,6 +8403,7 @@ system.afterEvents.scriptEventReceive.subscribe(({ id, message, sourceType }) =>
 const localAdvisorActionLabels = {
   inspect_surroundings: "周囲を確認", inspect_route: "経路を確認",
   inspect_inventory: "持ち物を確認", inspect_workstation: "装置や作業場所を確認",
+  place_torch: "松明を置く", tend_furnace: "かまどの手入れをする", clear_path: "道を塞ぐ物を取り除く",
 };
 
 function handleLocalAdvisor(player, bot, state, raw, now) {
@@ -8454,7 +8455,7 @@ function handleLocalAdvisor(player, bot, state, raw, now) {
 }
 
 // ---- v0.5.323: 行動案の実行 (所有者の明示確認・最新の観測での安全判断・既存タスクとの調停・身体の地表移動) ----
-import { ADVISOR_RUN, patrolPoints, summarizeSurroundings, diagnoseFurnace, diagnoseHopper, inventorySummary, advisorSafety, compassOf } from "./advisor_action.js";
+import { ADVISOR_RUN, patrolPoints, summarizeSurroundings, diagnoseFurnace, diagnoseHopper, inventorySummary, advisorSafety, compassOf, pickAdvisorFuel, tendFurnaceReport, pathBlockCandidates } from "./advisor_action.js";
 const ADVISOR_MOB_JP = { "minecraft:zombie": "ゾンビ", "minecraft:skeleton": "スケルトン", "minecraft:creeper": "クリーパー", "minecraft:spider": "クモ", "minecraft:enderman": "エンダーマン", "minecraft:witch": "ウィッチ", "minecraft:husk": "ハスク", "minecraft:drowned": "ドラウンド", "minecraft:stray": "ストレイ", "minecraft:phantom": "ファントム", "minecraft:slime": "スライム", "minecraft:pillager": "ピリジャー" };
 function advisorBusy(r) { return (r.mission && !r.mission.order?.initiative && !(r.mission.order?.legsOnly && r.longtask?.initiative) && (r.mission.status === "active" || r.mission.status === "suspended")) || (r.longtask && !r.longtask.initiative) || r.buildPlan || (r.sustain && r.sustain.phase !== "suspended") || r.pendingConditionOrder; }
 function r_cancelAdvisor(player, bot, state, raw) {
@@ -8537,6 +8538,72 @@ function tickAdvisorAction(bot, owner, r, ctx, scan) {
     if (Math.hypot(bot.location.x - stand.x, bot.location.y - stand.y, bot.location.z - stand.z) > 3.5 && now - st.since < ADVISOR_RUN.POINT_MS) { r.target = stand; r.moveAct = "follow"; return true; }
     let slots = []; try { const c = bot.dimension.getBlock(st.dev.loc)?.getComponent("minecraft:inventory")?.container; if (c) for (let i = 0; i < c.size; i++) { const it = c.getItem(i); slots.push(it ? { typeId: it.typeId, amount: it.amount, maxAmount: it.maxAmount, name: nameOfItem(it.typeId) } : null); } } catch {}
     return next(/hopper$/.test(st.dev.typeId) ? diagnoseHopper(slots) : diagnoseFurnace(st.dev.typeId, slots));
+  }
+  // ---- 対象を変える行動 (記号決定 2026-12-05): 実行は既存経路 (placeTorch / moveItems / breakForPath) のみ ----
+  if (kind === "place_torch") {
+    // 主人のそばまで歩き、自分の足元へ置く (設置の可否・材料・ロールバックは placeTorch が持つ)
+    const st = run.step ??= { since: now };
+    const dOwner = Math.hypot(bot.location.x - owner.location.x, bot.location.z - owner.location.z);
+    if (dOwner > ADVISOR_RUN.ARRIVE && now - st.since < ADVISOR_RUN.POINT_MS) { r.target = { x: owner.location.x, y: owner.location.y, z: owner.location.z }; r.moveAct = "follow"; return true; }
+    let ok = false; try { ok = placeTorch(bot, r, ctx); } catch {}
+    if (ok) return next("松明を置きました。明るさは目で確かめてください。");
+    const reason = r.lastPlace?.reason;
+    try { noteFail(bot, "advisor:place_torch_failed", new Error(String(reason || "unknown"))); } catch {}
+    return next(reason === "NOT_DARK" ? "ここは暗くないので、松明は置きませんでした。" :
+      reason === "NO_MATERIAL" ? "松明を持っていなかったので、置けませんでした。" :
+      reason === "NO_SUPPORT" ? "足元に置ける場所がなかったので、松明は置きませんでした。" : "松明を置けませんでした。");
+  }
+  if (kind === "tend_furnace") {
+    // 装置の確認と同じ探し方 (かまど系のみ。ホッパーは対象外) で近づき、物の移動は moveItems (世話と同じ受け渡し)
+    const st = run.step ??= (() => {
+      const dim = bot.dimension, o = owner.location; let best = null;
+      for (let x = -ADVISOR_RUN.SEARCH_R; x <= ADVISOR_RUN.SEARCH_R; x++) for (let y = -2; y <= 3; y++) for (let z = -ADVISOR_RUN.SEARCH_R; z <= ADVISOR_RUN.SEARCH_R; z++) {
+        let b = null; try { b = dim.getBlock({ x: Math.floor(o.x) + x, y: Math.floor(o.y) + y, z: Math.floor(o.z) + z }); } catch {}
+        if (!b || !/(^|:)(furnace|blast_furnace|smoker|lit_furnace|lit_blast_furnace|lit_smoker)$/.test(b.typeId)) continue;
+        const d = Math.hypot(x, y, z); if (!best || d < best.d) best = { d, loc: { ...b.location }, typeId: b.typeId };
+      }
+      return { dev: best, since: now };
+    })();
+    if (!st.dev) return next("あなたの近く（6ブロック以内）に、かまど・溶鉱炉・燻製器は見つかりませんでした。");
+    const stand = { x: st.dev.loc.x + 0.5, y: st.dev.loc.y, z: st.dev.loc.z + 0.5 };
+    if (Math.hypot(bot.location.x - stand.x, bot.location.y - stand.y, bot.location.z - stand.z) > 3.5 && now - st.since < ADVISOR_RUN.POINT_MS) { r.target = stand; r.moveAct = "follow"; return true; }
+    let cont = null; try { cont = bot.dimension.getBlock(st.dev.loc)?.getComponent("minecraft:inventory")?.container; } catch {}
+    if (!cont) return next("かまどの中身を読めなかったので、手入れはしませんでした。");
+    let inp = null, fuel = null, out = null;
+    try { inp = cont.getItem(0); fuel = cont.getItem(1); out = cont.getItem(2); } catch {}
+    let collected = null, fuelName = null, fuelMoved = 0;
+    if (out) { const n = moveItems(cont, invOf(bot), out.typeId, out.amount); if (n > 0) collected = { name: nameOfItem(out.typeId), n }; }
+    if (inp && !fuel) { const fid = pickAdvisorFuel(countsOf(invOf(bot))); if (fid) { fuelMoved = moveItems(invOf(bot), cont, fid, 8); if (fuelMoved > 0) fuelName = nameOfItem(fid); } }
+    if (collected || fuelMoved > 0) { try { noteFail(bot, "advisor:tend_furnace", new Error(`${st.dev.typeId} collected=${collected?.n || 0} fuel=${fuelMoved}`)); } catch {} }
+    return next(tendFurnaceReport(st.dev.typeId, { collected, fuelName, fuelMoved, hadInput: !!inp }));
+  }
+  if (kind === "clear_path") {
+    // 主人の4近傍で観測した自然ブロックだけを対象にし、破壊は経路掘りの既存ゲート (breakForPath) に任せる。
+    // 人工物・入れ物・岩盤・溶岩のそばは canBreakForPath / breakForPath が従来どおり弾く。
+    const st = run.step ??= (() => {
+      const o = owner.location;
+      const cells = pathBlockCandidates({ x: Math.floor(o.x), y: Math.floor(o.y), z: Math.floor(o.z) });
+      let best = null;
+      for (const c of cells) {
+        let b = null; try { b = bot.dimension.getBlock(c); } catch {}
+        if (!b) continue;
+        let okk = false; try { okk = canBreakForPath(bot, c, b); } catch {}
+        if (!okk) continue;
+        const d = Math.hypot(bot.location.x - (c.x + 0.5), bot.location.z - (c.z + 0.5));
+        if (!best || d < best.d) best = { cell: c, typeId: b.typeId, d };
+      }
+      return { tgt: best, since: now };
+    })();
+    if (!st.tgt) return next("あなたの周りで、道を塞いでいる自然のブロックは見つかりませんでした。人工物や入れ物は壊しません。");
+    const c = st.tgt.cell;
+    let cur = null; try { cur = bot.dimension.getBlock(c)?.typeId ?? null; } catch {}
+    if (cur === "minecraft:air") { try { noteFail(bot, "advisor:clear_path", new Error(st.tgt.typeId)); } catch {} return next(`${nameOfItem(st.tgt.typeId)}を取り除きました。道が通れます。`); }
+    const center = { x: c.x + 0.5, y: c.y + 0.5, z: c.z + 0.5 };
+    const eye = { x: bot.location.x, y: bot.location.y + 1.6, z: bot.location.z };
+    if (Math.hypot(eye.x - center.x, eye.y - center.y, eye.z - center.z) > 3.4 && now - st.since < ADVISOR_RUN.POINT_MS) { r.target = center; r.moveAct = "follow"; return true; }
+    try { breakForPath(bot, r, c, { via: "path" }); } catch {}
+    if (now - st.since > ADVISOR_RUN.POINT_MS * 2) return next("取り除こうとしましたが、届かないか、壊せない物でした。");
+    return true;
   }
   return next(null);
 }
@@ -9075,7 +9142,8 @@ function tickAnimState(bot, r) {
 
 // CAVE-EXPLORE-01 + REACH-ASSIST-01 (v0.5.336): 洞窟に出たら探索する / 目標に届かない時の行動を一本化する。
 // 判断は cave_explore.js / reach_assist.js (純粋)。ここは見えているセルの読み取り・実行・記録だけ。記録は全部 noteFail の "cave:*" / "reach:*"。
-import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId } from "./cave_explore.js";
+import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved } from "./cave_explore.js";
+import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 const CAVE_PROP = "lize:cave_explore";
 function caveEnabled() { try { return world.getDynamicProperty(CAVE_PROP) !== false; } catch { return true; } }
@@ -9128,7 +9196,7 @@ function reachAssist(bot, owner, r, target, tag, needsAccess = false) {
   r.reachWatch = null; return "give_up";
 }
 // mineFoundGate の手前の判断。null = 従来の判断へ渡す / ft = これを使う (MINE-FOUND-GATE を迂回)
-function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "function" && isOwnedGather(r) && step?.target === r.gather.active.item) return null;
+function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "function" && isOwnedGather(r) && step?.target === r.gather.active.item) return tickCaveSession(bot, owner, r, step, ft);
   if (step && step.type === "gather_block" && !r.mineLeg && !r.work && ft && ft.found && ft.kind === "block" && /_log$|_stem$|_wood$/.test(String(ft.typeId || ""))) { const ra = reachAssist(bot, owner, r, ft.loc, "wood"); return ra === "working" ? ft : null; } // v0.5.343 §5: 原木にも届かない時の手当て (葉の上から降りる) をつなぐ
   if (!step || step.type !== "gather_block" || !r.mineLeg || r.work) return null; if (r.oreBranchOnly && !r.cave || (typeof caveSurveySpent === "function" && caveSurveySpent(bot, r))) return null;
   const now = Date.now(), dim = bot.dimension, cellAt = typeof shadowCaveProvider === "function"?shadowCaveProvider(bot,caveCellAt(dim)):caveCellAt(dim), want = caveWantOre(step);
@@ -9140,7 +9208,7 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
     r.caveScanAt = now;
     const found = detectCave(cellAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) }); // v0.5.340: 自分で掘った竪穴・坑道は洞窟に数えない (338 micro std: 自分の螺旋 span=4x26x5 を洞窟と判定して探索・帰還に時間を使った)
     if(typeof shadowObserve === "function") shadowObserve(bot,"cave-bfs",{legacyAccepted:found.cave,legacyFrontier:found.frontier?.length??0}); if (!found.cave) { if (found.air >= CAVE.MIN_AIR / 2 && (r.caveLastWhy !== String(found.why).split(" ")[0])) { r.caveLastWhy = String(found.why).split(" ")[0]; /* v0.5.343: 理由の種類が変わった時だけ記録 (数値違いで毎回出ていた) */ caveLog(bot, "cave:skip", `not_cave ${found.why}`); } return null; }
-    let hostiles = 0; try { hostiles = dim.getEntities({ location: pos, maxDistance: 16, families: ["monster"] }).length; } catch {}
+    let hostiles = 0; try { hostiles = visibleHostileCount(r); } catch {}
     let hpPct = NaN; try { const h = bot.getComponent("minecraft:health"); hpPct = h.currentValue / h.effectiveMax; } catch {}
     let lava = false; try { lava = !!lavaNear(dim, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }); } catch {}
     let freeSlots = NaN; try { const c = invOf(bot); freeSlots = c.emptySlotsCount; } catch {}
@@ -9191,6 +9259,146 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
     else if (res.status === "unavailable" || res.reason === "climb_budget") { st.skip[gk] = true; caveLog(bot, "cave:skip", `walk_unavailable ${res.reason || ""}`); st.goal = null; }
   }
   return { found: false, detail: { state: "unknown", via: "cave_walk" } };
+}
+
+// 点9 (段階3): 入洞判定の敵数は、壁越しの getEntities 計数ではなく、同一 tick の
+// 走査 (buildContext が r.scan に置く) で LOS を通過した敵だけを数える。
+// 見えていない敵の存在・数は判断に使わない (知覚原則)。
+function visibleHostileCount(r) { try { const sc = r.scan; if (!sc) return 0; return sc.hostiles.filter((e) => sc.losIds.has(e.id)).length; } catch { return 0; } }
+
+// ===== 段階3: 採取セッションの洞窟戦略 =====
+// GatherSession の戦略0 (洞窟) をここで動かす。legacy の caveGate との違い:
+//   - セル供給は観測空間だけ (detectCaveObserved)。直読みはしない (点1)
+//   - 終了は時計・範囲ではなく frontier 枯渇 + 露出鉱石の取り尽くし (caveCompletion)
+//   - 帰路は検証済み経由点グラフ (cave_route_math)。点は到着した時だけ消える
+//   - 入口は世界記憶 (world_memory の caves) へ残し、完遂したら枯渇印を付ける
+//   - 進捗はセッション台帳へ流す (鉱石の初観測=expose / frontier 到達=arrive / 回収=arrive+attempt)
+// 実行状態は r.caveS (GATHER_EXECUTION_KEYS 登録済み: suspend で掃除され、再開後は発見からやり直す)。
+function caveObservedAt(bot, r) {
+  try {
+    if (!perceptionShadow || typeof perceptionShadow.spaceFor !== "function") return null;
+    const space = perceptionShadow.spaceFor(bot, r, system.currentTick);
+    if (!space) return null;
+    const dimId = bot.dimension.id;
+    return (x, y, z) => { const rec = space.read(dimId, { x, y, z }); return rec && rec.state === "OBSERVED" && typeof rec.typeId === "string" ? rec.typeId : null; };
+  } catch { return null; }
+}
+function tickCaveSession(bot, owner, r, step, ft) {
+  const s = r.gather?.active;
+  if (!s || s.status !== "active") { r.caveS = null; return null; }
+  if (!r.cave) r.caveS = null; // suspend 等で洞窟が掃除されたら実行状態も捨てる
+  if (s.strategy !== 0) {
+    // 戦略が移っていても、開いている洞窟からはまず出る (帰還可能性の保持)
+    if (r.caveS && r.cave) { if (!r.caveS.doneWhy) r.caveS.doneWhy = "strategy_changed"; return caveSessionReturn(bot, owner, r); }
+    return null;
+  }
+  if (!step || step.type !== "gather_block" || !r.mineLeg || r.work) return null;
+  if (!caveEnabled()) return null;
+  const now = Date.now();
+  if (!r.caveS || !r.cave) return caveSessionDiscover(bot, owner, r, step, now);
+  return caveSessionExplore(bot, owner, r, step, now);
+}
+function caveSessionDiscover(bot, owner, r, step, now) {
+  const dim = bot.dimension, pos = bot.location;
+  if (now - (r.caveScanAt || 0) < CAVE.RESCAN_MS || now < (r.caveCoolUntil || 0)) return null;
+  const observedAt = caveObservedAt(bot, r);
+  if (!observedAt) return null; // 観測空間が無い (shadow 無効) 間は、観測なしに洞窟とは言わない
+  r.caveScanAt = now;
+  if (typeof shadowObserve === "function") shadowObserve(bot, "cave-session", { legacyAccepted: true });
+  const found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) });
+  if (!found.cave) return null;
+  // 完遂済みの洞窟 (世界記憶の枯渇印) の近くでは入り直さない
+  try { const wm = wmemOf(bot); const known = wm?.knownCaves ? wm.knownCaves(dim.id) : []; const done = known.find((c) => c.ex === 1 && Math.hypot(c.x - Math.floor(pos.x), c.y - Math.floor(pos.y), c.z - Math.floor(pos.z)) <= 24); if (done) { caveLog(bot, "cave:skip", `known_exhausted at=${done.x},${done.y},${done.z}`); r.caveCoolUntil = now + 60000; return null; } } catch {}
+  let hpPct = NaN; try { const h = bot.getComponent("minecraft:health"); hpPct = h.currentValue / h.effectiveMax; } catch {}
+  let lava = false; try { lava = !!lavaNear(dim, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }); } catch {}
+  let freeSlots = NaN; try { const c = invOf(bot); freeSlots = c.emptySlotsCount; } catch {}
+  const torches = cavePrepTorches(bot);
+  const want = caveWantOre(step);
+  caveLog(bot, "cave:found", `session at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${found.air} span=${found.span.join("x")} ores=${found.ores.length} frontier=${found.frontier.length}`);
+  const dec = decideEnter(found, { enabled: true, hostiles: visibleHostileCount(r), lavaNear: lava, hpPct, freeSlots, torches }, want);
+  if (!dec.enter) { caveLog(bot, "cave:skip", `session ${dec.why}`); r.caveCoolUntil = now + 60000; return null; }
+  const entry = { x: pos.x, y: pos.y, z: pos.z };
+  r.cave = { entry, startedAt: now, lastFindAt: null, shallow: dec.shallow, path: [], visited: new Set(), visitedXZ: new Set(), skip: {}, goal: null, torchDist: 0, found: 0, mission: r.mission?.id ?? null, session: true };
+  r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null };
+  try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(entry, dim.id, { source: "event" }); } catch {}
+  caveLog(bot, "cave:enter", `session ${dec.why} shallow=${dec.shallow} torches=${torches}`);
+  cavePlaceTorch(bot, r, "entry");
+  try { if (owner && (!r.caveSayAt || now - r.caveSayAt > 120000)) { r.caveSayAt = now; say(owner, bot, "洞窟を見つけたので、中を探してみます", true); } } catch {}
+  return caveSessionExplore(bot, owner, r, step, now);
+}
+function caveSessionExplore(bot, owner, r, step, now) {
+  const s = r.gather.active, cs = r.caveS, st = r.cave, dim = bot.dimension, pos = bot.location;
+  if (st.mission !== (r.mission?.id ?? null)) { cs.phase = "return"; if (!cs.doneWhy) cs.doneWhy = "mission_changed"; }
+  if (cs.phase === "return") return caveSessionReturn(bot, owner, r);
+  const want = caveWantOre(step);
+  // 通った道の記録 (乾いて立てるセルだけを経由点にする) と たいまつ
+  const feet = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+  try { if (dryStandOk(dim, feet.x, feet.y, feet.z) && caveNoteStep(cs.route, pos)) { st.torchDist += 2; st.visited.add(`${feet.x},${feet.y},${feet.z}`); st.visitedXZ.add(`${feet.x},${feet.z}`); } } catch {}
+  if (st.torchDist >= CAVE.TORCH_EVERY) { st.torchDist = 0; cavePlaceTorch(bot, r, `path#${cs.route.path.length}`); }
+  const observedAt = caveObservedAt(bot, r);
+  if (!observedAt) return null; // 観測空間が消えたら、この tick は従来判断へ渡す
+  // 取れた鉱石を数える (観測空間で対象が鉱石でなくなったら 1 件)
+  if (st.goal && st.goal.kind === "ore") { const id = observedAt(st.goal.cell.x, st.goal.cell.y, st.goal.cell.z); if (id != null && !isOreId(id)) { st.found++; st.lastFindAt = now; const k = `${st.goal.cell.x},${st.goal.cell.y},${st.goal.cell.z}`; caveLog(bot, "cave:collect", `${st.goal.typeId} at=${k} total=${st.found}`); s.arrive("cave-ore", k); gatherAttempt(bot, r, `cave:ore:${k}`, "cave", "observed"); st.goal = null; } }
+  // 次の行き先 (再走査は間隔を空ける。ただし目標到達・消滅の直後は即)
+  if (!st.goal || now - (cs.goalAt || 0) > 4000) {
+    const found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) });
+    for (const o of found.ores) s.expose("candidate", `ore:${o.x},${o.y},${o.z}`);
+    const comp = caveCompletion(found, want, st.skip);
+    if (comp.done) { cs.phase = "return"; cs.doneWhy = comp.why; caveLog(bot, "cave:return", `start why=${comp.why} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
+    const g = nextGoalObserved({ skip: st.skip, attempts: cs.attempts }, found, pos, want);
+    const gk = g.cell ? `${g.kind}:${g.cell.x},${g.cell.y},${g.cell.z}` : g.kind;
+    if (gk !== cs.goalKey) caveLog(bot, "cave:goal", `session ${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`);
+    st.goal = g.kind === "none" ? null : g; cs.goalKey = gk; cs.goalAt = now;
+    if (g.kind === "none") { cs.phase = "return"; cs.doneWhy = "no_goal"; caveLog(bot, "cave:return", `start why=no_goal found=${st.found}`); return caveSessionReturn(bot, owner, r); }
+  }
+  const g = st.goal; const gk = `${g.cell.x},${g.cell.y},${g.cell.z}`;
+  // 行き先の安全確認は観測済みセルだけで行う: 観測済みの溶岩・液体には入らない
+  if (g.kind === "frontier") { const atGoal = observedAt(g.cell.x, g.cell.y, g.cell.z), below = observedAt(g.cell.x, g.cell.y - 1, g.cell.z); if ((atGoal && /lava/.test(atGoal)) || (below && /lava/.test(below))) { cs.blocked[gk] = "lava"; caveLog(bot, "cave:skip", `session goal_lava ${gk}`); st.goal = null; return { found: false, detail: { state: "unknown", via: "cave_skip" } }; } }
+  const ra = reachAssist(bot, owner, r, g.cell, `cave_${g.kind}`);
+  if (ra === "give_up") {
+    if (g.kind === "ore") { st.skip[gk] = true; if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now); }
+    else cs.blocked[gk] = "unreachable";
+    caveLog(bot, "cave:skip", `session goal_unreachable ${g.kind} ${gk}`);
+    st.goal = null; return { found: false, detail: { state: "unknown", via: "cave_skip" } };
+  }
+  if (g.kind === "ore") return { found: true, kind: "block", loc: g.cell, typeId: g.typeId, detail: { state: "present", via: "cave" } }; // via は呼び出し側の契約: "cave_" で始まる via は移動駆動として目標上書きが捨てられるため、鉱石目標は legacy と同じ "cave" を使う
+  if (ra !== "working") {
+    const res = bodies.walkTo(bot, r, { x: g.cell.x + 0.5, y: g.cell.y, z: g.cell.z + 0.5 }, { now: system.currentTick });
+    if (res.status === "arrived") { st.visited.add(gk); st.visitedXZ.add(`${g.cell.x},${g.cell.z}`); cs.attempts[gk] = (cs.attempts[gk] || 0) + 1; caveLog(bot, "cave:frontier_reached", `session ${gk} tries=${cs.attempts[gk]}`); s.arrive("cave-frontier", gk); gatherAttempt(bot, r, `cave:frontier:${gk}:${cs.attempts[gk]}`, "cave", "observed"); st.goal = null; cs.goalAt = 0; }
+    else if (res.status === "unavailable" || res.reason === "climb_budget") { cs.blocked[gk] = res.reason || res.status; caveLog(bot, "cave:skip", `session walk_unavailable ${res.reason || ""} ${gk}`); st.goal = null; }
+  }
+  return { found: false, detail: { state: "unknown", via: "cave_walk" } };
+}
+function caveSessionReturn(bot, owner, r) {
+  const s = r.gather?.active, cs = r.caveS, st = r.cave, dim = bot.dimension, pos = bot.location, now = Date.now();
+  if (!cs || !st) { r.cave = null; r.caveS = null; return null; }
+  const feet = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+  try { if (dryStandOk(dim, feet.x, feet.y, feet.z)) caveNoteStep(cs.route, pos); } catch {}
+  const nxt = caveNextReturn(cs.route);
+  if (nxt.done) {
+    caveLog(bot, "cave:return", `session done why=${cs.doneWhy || ""} found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s`);
+    if (cs.doneWhy === "exhausted" || cs.doneWhy === "blocked_remain") { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, dim.id, st.found || 0); } catch {} }
+    const why = cs.doneWhy;
+    r.cave = null; r.caveS = null; r.caveCoolUntil = now + 30000;
+    if (s && s.status === "active" && s.strategy === 0 && (why === "exhausted" || why === "blocked_remain")) { if (s.exhaustStrategy(why)) s.relocateRequested = true; }
+    return null;
+  }
+  if (nxt.blocked) {
+    // 使える帰路の辺が残っていない: 受け手を残して安全に止める (静止経路は作らない)
+    caveLog(bot, "cave:return", "session blocked: no usable route edge");
+    if (s && s.status === "active") suspendGather(bot, owner, r, "safety", "safe");
+    return { found: false, detail: { state: "unknown", via: "cave_return_blocked" } };
+  }
+  const wp = nxt.goal, wk = caveRouteKey(wp);
+  if (cs.wpKey !== wk) { cs.wpKey = wk; cs.wpAt = now; }
+  const res = bodies.walkTo(bot, r, { x: wp.x + 0.5, y: wp.y, z: wp.z + 0.5 }, { now: system.currentTick });
+  if (res.status === "arrived") { caveArriveReturn(cs.route, wp); cs.wpKey = null; }
+  else if (res.status === "unavailable" || res.reason === "climb_budget" || now - (cs.wpAt || now) > 20000) {
+    // 上り辺は reachAssist (掘る・積む) を先に試す。それでも進めなければ辺に失敗印を付け、別経路を探させる
+    const ra = nxt.edge && nxt.edge.kind === "climb" ? reachAssist(bot, owner, r, wp, "cave_return") : "give_up";
+    if (ra !== "working") { caveFailReturnEdge(cs.route, res.reason || res.status || "stall"); caveLog(bot, "cave:return", `session edge_failed ${wk} ${res.reason || res.status || "stall"}`); cs.wpKey = null; }
+  }
+  return { found: false, detail: { state: "unknown", via: "cave_return" } };
 }
 
 // v0.5.338 (329 残件 §3・§1形A・§4): 記録に基づく液体まわりの是正。
@@ -12421,7 +12629,7 @@ function persistBotShards(bot, base, writes, previous) { return writeBotShards({
 // v0.5.361 stage 2. Fixed-size adapter work on each decision, no terrain reads.
 const gatherSupervisor = new GatherSupervisor({ gapTicks: 40 });
 let gatherSerial = 0;
-const GATHER_EXECUTION_KEYS = ['oreSearch','oreRelocate','mineLeg','spiral','work','workChain','workHoldLeg','excWalk','tunnel','d2Anchor','cave','mineRelocTo','branchFace','mTargetLoc','mTargetEntity','mLock','returnLatch','tunnelExitHold','digUp','mineGain','mineDir','mineRelocAt','mineNoGainFor','mineRetry','mineNavigation','mineDepthShift','oreBranchOnly','tunnelPath','mTargetSince','mTargetType','mTargetKind','mTargetKey','mFound','resteerGuard','resteerHintCache','mStall','plainDigMission','plainDigFoldedFor','oreBudgetTask','oreBudgets','oreSearchTask','oreSearches','oreLegOwners','target'];
+const GATHER_EXECUTION_KEYS = ['oreSearch','oreRelocate','mineLeg','spiral','work','workChain','workHoldLeg','excWalk','tunnel','d2Anchor','cave','caveS','mineRelocTo','branchFace','mTargetLoc','mTargetEntity','mLock','returnLatch','tunnelExitHold','digUp','mineGain','mineDir','mineRelocAt','mineNoGainFor','mineRetry','mineNavigation','mineDepthShift','oreBranchOnly','tunnelPath','mTargetSince','mTargetType','mTargetKind','mTargetKey','mFound','resteerGuard','resteerHintCache','mStall','plainDigMission','plainDigFoldedFor','oreBudgetTask','oreBudgets','oreSearchTask','oreSearches','oreLegOwners','target'];
 const GATHER_PENDING_KEYS = ['pendingAfterTool','pendingGearSet','pendingConditionOrder','pendingHuntResume','pendingHuntOrder','requestedTool','toolAppliedLegIdx','toolNeed'];
 function gatherIdentity(s) { return { orderId:s.orderId, taskId:s.taskId, legId:s.legId, epoch:s.epoch, dimension:s.dimension }; }
 function isOwnedGather(r, leg = null) {

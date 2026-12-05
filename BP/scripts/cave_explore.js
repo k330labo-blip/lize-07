@@ -114,6 +114,90 @@ export function notePath(path, pos) {
   if (!last || Math.hypot(pos.x - last.x, pos.y - last.y, pos.z - last.z) >= 2) path.push({ x: pos.x, y: pos.y, z: pos.z });
   return path;
 }
+// ===== 段階3: 観測空間経由の洞窟検出 (点1 の供給置換) =====
+// detectCave と同じ BFS 骨格だが、セル供給は「観測済みの空間」だけに限る。
+//   observedAt(x,y,z): OBSERVED なセルは typeId、そうでなければ null を返す。
+//   UNKNOWN は「無い」ではなく「分からない」: BFS は観測済み空気だけをたどり、
+//   frontier は「観測済み空気に隣接する UNKNOWN」で作る (段階0 §1 の書き直し)。
+//   走査上限で打ち切った場合は、未処理セルを acquisition-incomplete として残し、
+//   枯渇 (exhausted) とは絶対に言わない。
+//   frontier の各要素: {x,y,z,state:'unvisited'|'blocked'|'acquisition-incomplete',reason}
+export function detectCaveObserved(observedAt, origin, { ignore = null, blocked = null, scanMax = CAVE.SCAN_MAX, scanR = CAVE.SCAN_R } = {}) {
+  const o = { x: Math.floor(origin.x), y: Math.floor(origin.y), z: Math.floor(origin.z) };
+  const empty = { cave: false, why: "origin_unknown", air: 0, span: [0, 0, 0], ores: [], lava: 0, water: 0, sky: 0, frontier: [], truncated: false, exhausted: false };
+  const startId = observedAt(o.x, o.y, o.z);
+  if (startId == null || !isAir(startId)) return empty;
+  const seen = new Set([key(o.x, o.y, o.z)]); const q = [o];
+  let air = 0, lava = 0, water = 0, sky = 0;
+  const ores = new Map(); const frMap = new Map();
+  let minX = o.x, maxX = o.x, minY = o.y, maxY = o.y, minZ = o.z, maxZ = o.z;
+  const setFr = (c, state, reason) => {
+    const k = key(c.x, c.y, c.z); const prev = frMap.get(k);
+    const rank = { unvisited: 3, blocked: 2, "acquisition-incomplete": 1 };
+    if (!prev || rank[state] > rank[prev.state]) frMap.set(k, { x: c.x, y: c.y, z: c.z, state, reason: reason || null });
+  };
+  while (q.length && seen.size < scanMax) {
+    const c = q.shift();
+    const own = ignore && ignore.has(key(c.x, c.y, c.z));
+    if (!own) { air++; minX = Math.min(minX, c.x); maxX = Math.max(maxX, c.x); minY = Math.min(minY, c.y); maxY = Math.max(maxY, c.y); minZ = Math.min(minZ, c.z); maxZ = Math.max(maxZ, c.z); }
+    for (const [dx, dy, dz] of N6) {
+      const n = { x: c.x + dx, y: c.y + dy, z: c.z + dz }; const k = key(n.x, n.y, n.z);
+      if (seen.has(k)) continue;
+      if (Math.abs(n.x - o.x) > scanR || Math.abs(n.y - o.y) > scanR || Math.abs(n.z - o.z) > scanR) { if (!own) setFr(c, "acquisition-incomplete", "scan_range"); continue; }
+      const id = observedAt(n.x, n.y, n.z);
+      if (id == null) { const isBlocked = blocked && blocked.has(key(c.x, c.y, c.z)); if (!own) setFr(c, isBlocked ? "blocked" : "unvisited", isBlocked ? "marked_blocked" : "unobserved_neighbour"); continue; }
+      if (isAir(id)) { seen.add(k); q.push(n); continue; }
+      if (/lava/.test(id)) lava++; else if (/water/.test(id)) water++;
+      if (isOreId(id) && !ores.has(k)) ores.set(k, { ...n, typeId: id });
+    }
+    if (!own && c.y > o.y + 6) { let open = true; for (let y = c.y + 1; y <= c.y + 12; y++) { const id = observedAt(c.x, y, c.z); if (id == null || !isAir(id)) { open = false; break; } } if (open) sky++; }
+  }
+  const truncated = q.length > 0;
+  if (truncated) for (const c of q) setFr(c, "acquisition-incomplete", "scan_limit");
+  const frontier = [...frMap.values()];
+  const spans = [maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1];
+  const wide = spans.filter((s) => s >= CAVE.MIN_SPAN).length;
+  let why = "ok", cave = true;
+  if (air < CAVE.MIN_AIR) { cave = false; why = `small air=${air}`; }
+  else if (wide < 2) { cave = false; why = `narrow span=${spans.join("x")}`; }
+  else if (sky > 8) { cave = false; why = `open_to_sky sky=${sky}`; }
+  const exhausted = !truncated && frontier.every((f) => f.state === "blocked");
+  return { cave, why, air, span: spans, ores: [...ores.values()], lava, water, sky, frontier, truncated, exhausted };
+}
+
+// 洞窟の終了判定 (段階3): 時計と範囲ではなく「frontier 枯渇 + 露出鉱石の取り尽くし」。
+//   役立つ鉱石が残る / 未到達 frontier が残る / 取得が不完全な frontier が残る → 続行。
+//   frontier が blocked だけ → blocked_remain (理由つきで使い切り)。
+//   frontier が空 → exhausted。
+export function caveCompletion(found, wantOre, skip = {}) {
+  if (!found) return { done: false, why: "no_scan" };
+  const useful = (found.ores || []).filter((o) => wantOre(o.typeId) && !skip[key(o.x, o.y, o.z)]);
+  if (useful.length) return { done: false, why: "ores_remain", ores: useful.length };
+  const fr = found.frontier || [];
+  const unvisited = fr.filter((f) => f.state === "unvisited").length;
+  const incomplete = fr.filter((f) => f.state === "acquisition-incomplete").length;
+  if (unvisited || incomplete) return { done: false, why: "frontier_remain", unvisited, incomplete };
+  if (fr.length) return { done: true, why: "blocked_remain", blocked: fr.length };
+  if (found.truncated) return { done: false, why: "scan_truncated" };
+  return { done: true, why: "exhausted" };
+}
+
+// 観測空間版の次の行き先: 役立つ鉱石 (近い順) → frontier (試行回数が少ない順 → 近い順)。
+// 範囲制限は無い (段階3で廃止)。blocked な frontier は候補にしない (理由は呼び出し側の
+// blocked 記録に残る)。試行回数で回すことで、観測が進まない frontier 1 点への固着を防ぐ。
+export function nextGoalObserved(state, found, pos, wantOre) {
+  const skip = state.skip || {};
+  const attempts = state.attempts || {};
+  const ores = (found.ores || []).filter((o) => wantOre(o.typeId) && !skip[key(o.x, o.y, o.z)])
+    .map((o) => ({ ...o, d: Math.hypot(o.x + 0.5 - pos.x, o.y + 0.5 - pos.y, o.z + 0.5 - pos.z) })).sort((a, b) => a.d - b.d);
+  if (ores.length) return { kind: "ore", cell: { x: ores[0].x, y: ores[0].y, z: ores[0].z }, typeId: ores[0].typeId, d: ores[0].d };
+  const fr = (found.frontier || []).filter((c) => c.state !== "blocked" && !skip[key(c.x, c.y, c.z)])
+    .map((c) => ({ ...c, d: Math.hypot(c.x + 0.5 - pos.x, c.y + 0.5 - pos.y, c.z + 0.5 - pos.z), tries: attempts[key(c.x, c.y, c.z)] || 0 }))
+    .sort((a, b) => (a.tries - b.tries) || (a.d - b.d));
+  if (fr.length) return { kind: "frontier", cell: { x: fr[0].x, y: fr[0].y, z: fr[0].z }, state: fr[0].state, d: fr[0].d };
+  return { kind: "none" };
+}
+
 // たいまつを作る量: 64 本まで。石炭 (無ければ木炭) 1 + 棒 1 で 4 本。棒は板材 2 で 4 本。
 export function torchCraftPlan(inv, goal = CAVE.TORCH_GOAL) {
   const have = inv.torch || 0; if (have >= goal) return { batches: 0, sticksBatches: 0, why: "enough" };

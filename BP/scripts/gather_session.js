@@ -1,5 +1,9 @@
 // Stage 2: a session owns the order, observations and progress. No Minecraft API.
-export const GATHER_VERSION = 1;
+// Stage 3: the strategy rotation gains the cave strategy at the head
+// (cave -> relocate -> branchmine, INTEGRATED_DESIGN §2.5). GATHER_VERSION 2;
+// v1 snapshots are migrated on restore (old 0=branchmine -> 2, old 1=relocate -> 1).
+export const GATHER_VERSION = 2;
+export const STRATEGIES = ['cave', 'relocate', 'branchmine'];
 export const ZERO_ATTEMPTS = 3; // Design value; calibration belongs to stage 5.
 export const REPORT_ATTEMPTS = 6; // Design value, not a deadline.
 export function ownsGatherLeg(leg, requiredLevel) {
@@ -12,7 +16,7 @@ export class GatherSession {
   constructor({orderId, taskId, legId, epoch=1, dimension, item, need, emit=()=>{}, seenLimit=256}) {
     if (![orderId,taskId,legId,dimension,item].every(v=>typeof v==='string'&&v)) throw Error('incomplete gather identity');
     Object.assign(this,{orderId,taskId,legId,epoch,dimension,item,need,emit,seenLimit});
-    this.status='active'; this.strategy=0; this.zeros=[0,0]; this.attempts=0; this.sinceYield=0;
+    this.status='active'; this.strategy=0; this.zeros=[0,0,0]; this.attempts=0; this.sinceYield=0;
     this.ledger={have:null,highWater:null,yield:0,collected:0,exposure:0,advance:0};
     this.seen=new Set(); this.best=new Map(); this.attempt=null; this.closed=new Set();
     this.candidates=new Map(); this.requests=new Map(); this.failures=[]; this.cleanup=new Map();
@@ -57,9 +61,18 @@ export class GatherSession {
     if(this.sinceYield>REPORT_ATTEMPTS&&(this.sinceYield-1)%REPORT_ATTEMPTS===0)this.report('interim');
     if(this.zeros[this.strategy]>=ZERO_ATTEMPTS){
       this.ev('stalled',{zeros:[...this.zeros],ledger:{...this.ledger}});
-      if(this.strategy===0){this.strategy=1;this.ev('strategy',{from:0,to:1,reason:'zero_attempts',ledger:{...this.ledger}});}
+      if(this.strategy<STRATEGIES.length-1){const from=this.strategy;this.strategy++;this.ev('strategy',{from,to:this.strategy,reason:'zero_attempts',ledger:{...this.ledger}});}
       else {this.status='suspended';this.suspension={reason:'all_strategies_stalled',resumeCondition:'owner_instruction',automatic:false,snapshot:{...this.ledger}};this.report('all_strategies_stalled');}
     }
+    return true;
+  }
+  // A strategy that is *used up* (e.g. the cave is exhausted) advances without
+  // counting as a stall: the zero streak belongs to no-progress, not to completion.
+  exhaustStrategy(reason='exhausted') {
+    if(this.status!=='active')return false;
+    if(this.strategy>=STRATEGIES.length-1)return false;
+    const from=this.strategy;this.strategy++;this.attempt=null;
+    this.ev('strategy',{from,to:this.strategy,reason,ledger:{...this.ledger}});
     return true;
   }
   report(reason) { this.ev('report',{reason,tried:this.zeros.map((zero,strategy)=>({strategy,zero})),lastObservation:this.lastObservation,cause:reason==='interim'?'no_recent_yield':'no_observed_progress',yield:this.ledger.yield,remaining:this.ledger.have===null?null:Math.max(0,this.need-this.ledger.have)}); }
@@ -68,7 +81,13 @@ export class GatherSession {
     return {v:GATHER_VERSION,...Object.fromEntries(['orderId','taskId','legId','epoch','dimension','item','need','seenLimit','status','strategy','zeros','attempts','sinceYield','ledger','attempt','terminal','suspension','lastObservation','memory','savedOrder','handoffSerial','oreState','attachments'].map(k=>[k,copy(this[k])])),seen:[...this.seen],best:[...this.best],closed:[...this.closed],candidates:copy([...this.candidates]),requests:copy([...this.requests]),failures:this.failures.slice(-32),transitions:[...this.transitions].map(([k,v])=>[k,{record:v.record,done:[...v.done]}])};
   }
   static restore(raw,emit=()=>{}) {
+    if(raw?.v===1){
+      // v1 -> v2: strategy 0 was branchmine (now 2), 1 was relocate (now 1);
+      // zeros [branch, relocate] -> [cave=0, relocate, branch].
+      raw={...raw,v:GATHER_VERSION,strategy:raw.strategy===0?2:1,zeros:[0,raw.zeros?.[1]||0,raw.zeros?.[0]||0]};
+    }
     if(raw?.v!==GATHER_VERSION||!['active','suspended','ended'].includes(raw.status)||raw.status==='suspended'&&(!raw.suspension?.reason||!raw.suspension?.resumeCondition||!raw.suspension?.snapshot))return null;
+    if(!Array.isArray(raw.zeros)||raw.zeros.length!==STRATEGIES.length||!Number.isInteger(raw.strategy)||raw.strategy<0||raw.strategy>=STRATEGIES.length)return null;
     try {const s=new GatherSession({...raw,emit:()=>{}});raw=JSON.parse(JSON.stringify(raw),decode);Object.assign(s,raw,{emit,cleanup:new Map(),seen:new Set(raw.seen),best:new Map(raw.best),closed:new Set(raw.closed),candidates:new Map(raw.candidates),requests:new Map(raw.requests),transitions:new Map((raw.transitions||[]).map(([k,v])=>[k,{record:v.record,done:new Set(v.done)}])),lastTick:null});return s;}catch{return null;}
   }
 }

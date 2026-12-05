@@ -73,6 +73,7 @@ const DEFAULTS = {
   maxDanger: 256,           // 危険地点上限 (弱いものから削除)
   maxBeds: 64,              // 既知ベッド上限
   maxWorkstations: 128,     // 既知設備上限
+  maxCaves: 64,             // 既知洞窟上限 (段階3: 入口単位)
   dangerHalfLifeMs: 30 * 60 * 1000, // 危険の重みが半減する時間 (30分)
   dangerMinWeight: 0.05,    // これ未満まで減衰した危険は忘れる
   familiarityPerVisit: 8,   // 1回の訪問で上がる親密度
@@ -117,6 +118,8 @@ function emptyData() {
     // beds / workstations: { "o:10,64,20": { t: 最終確認ms, k: 種類(設備のみ), os, oa, lg? } } (danger の各スポットも os/oa を持つ)
     beds: {},
     workstations: {},
+    // caves (段階3): { "o:10,64,20": { t: 最終訪問ms, v: 訪問回数, ex: 1=frontier枯渇まで探索済み, o: 回収した鉱石数, os, oa } } キーは入口セル
+    caves: {},
   };
 }
 
@@ -164,9 +167,10 @@ export function createWorldMemory(adapter, options = {}) {
       if (Array.isArray(parsed.danger)) d.danger = parsed.danger;
       if (parsed.beds && typeof parsed.beds === "object") d.beds = parsed.beds;
       if (parsed.workstations && typeof parsed.workstations === "object") d.workstations = parsed.workstations;
+      if (parsed.caves && typeof parsed.caves === "object") d.caves = parsed.caves;
       data = d;
       // source 旧表記を2文字コードへ受動正規化（冪等・未知値は欠落化）
-      for (const m of [data.containers, data.beds, data.workstations]) for (const k of Object.keys(m)) { if (m[k]?.s !== undefined) { const n = normSource(m[k].s); if (n) m[k].s = n; else delete m[k].s; } }
+      for (const m of [data.containers, data.beds, data.workstations, data.caves]) for (const k of Object.keys(m)) { if (m[k]?.s !== undefined) { const n = normSource(m[k].s); if (n) m[k].s = n; else delete m[k].s; } }
       for (const sp of data.danger) { if (sp?.s !== undefined) { const n = normSource(sp.s); if (n) sp.s = n; else delete sp.s; } }
       // 0-P (v2移行): 観測根拠のない旧レコードを確定情報として移行しない。
       // parsed.v < 2 のときだけ発動する (v2 の ds は「ゲート通過した直接観測」の
@@ -186,7 +190,7 @@ export function createWorldMemory(adapter, options = {}) {
           if (!Number.isFinite(rec.oa)) { rec.oa = oaFb; migrated = true; }
         }
       };
-      for (const m of [data.containers, data.beds, data.workstations]) for (const k of Object.keys(m)) migrateRec(m[k]);
+      for (const m of [data.containers, data.beds, data.workstations, data.caves]) for (const k of Object.keys(m)) migrateRec(m[k]);
       for (const sp of data.danger) migrateRec(sp);
       if (migrated) dirty = true;
     } catch { /* 壊れた保存データは空から始める */ }
@@ -225,6 +229,7 @@ export function createWorldMemory(adapter, options = {}) {
     pruneMapByAge(data.containers, opt.maxContainers);
     pruneMapByAge(data.beds, opt.maxBeds);
     pruneMapByAge(data.workstations, opt.maxWorkstations);
+    pruneMapByAge(data.caves, opt.maxCaves);
     pruneDanger();
   }
 
@@ -247,6 +252,7 @@ export function createWorldMemory(adapter, options = {}) {
       () => pruneMapByAge(data.containers, Math.max(8, Math.floor(Object.keys(data.containers).length / 2))),
       () => { data.danger = []; },
       () => pruneMapByAge(data.visited, 16),
+      () => pruneMapByAge(data.caves, 8),
       () => pruneMapByAge(data.containers, 8),
     ];
     for (const step of shrink) {
@@ -495,6 +501,57 @@ export function createWorldMemory(adapter, options = {}) {
     return false;
   }
 
+  // ---------- 洞窟 (段階3) ----------
+  // 入洞は実体験イベント (source=ev, os=ob)。枯渇印は「frontier 枯渇 + 露出鉱石の
+  // 取り尽くし」を完遂した時にだけ付く。再配置の候補選定と再入洞判定の材料。
+  function recordCave(pos, dim = DEFAULT_DIM, opts = {}) {
+    const key = posKey(dim, pos);
+    const prev = data.caves[key];
+    const at = now();
+    data.caves[key] = {
+      t: at,
+      ...obsFields(opts, prev, at),
+      s: resolveSource(opts.source, prev?.s) || "ev",
+      v: (prev?.v || 0) + 1,
+      ex: opts.exhausted ? 1 : (prev?.ex || 0),
+      o: (prev?.o || 0) + (Number.isFinite(opts.oresTaken) && opts.oresTaken > 0 ? Math.floor(opts.oresTaken) : 0),
+    };
+    pruneMapByAge(data.caves, opt.maxCaves);
+    dirty = true;
+    return key;
+  }
+
+  function markCaveExhausted(pos, dim = DEFAULT_DIM, oresTaken = 0) {
+    const key = posKey(dim, pos);
+    const prev = data.caves[key];
+    if (!prev) { recordCave(pos, dim, { exhausted: true, oresTaken }); return key; }
+    prev.ex = 1;
+    prev.o = (prev.o || 0) + (Number.isFinite(oresTaken) && oresTaken > 0 ? Math.floor(oresTaken) : 0);
+    prev.t = now();
+    dirty = true;
+    return key;
+  }
+
+  function getCave(pos, dim = DEFAULT_DIM) {
+    const rec = data.caves[posKey(dim, pos)];
+    return rec ? withState({ ...rec }) : null;
+  }
+
+  function knownCaves(dim = null, opts = {}) {
+    return Object.entries(data.caves)
+      .map(([k, rec]) => withState({ ...parsePosKey(k), ...rec }))
+      .filter((c) => !dim || c.dim === dim)
+      .filter((c) => opts.verifiedOnly !== true || isConfirmed(c))
+      .sort((a, b) => b.t - a.t);
+  }
+
+  function nearestCave(pos, dim = DEFAULT_DIM, opts = {}) {
+    const fs = [];
+    if (opts.excludeExhausted) fs.push((rec) => !rec.ex);
+    if (opts.excludeUnverified) fs.push((rec) => isConfirmed(rec));
+    return nearest(data.caves, pos, dim, fs.length ? (rec) => fs.every((f) => f(rec)) : null);
+  }
+
   // ---------- 保存 ----------
   function save() {
     pruneCounts();
@@ -511,6 +568,7 @@ export function createWorldMemory(adapter, options = {}) {
       danger: data.danger.length,
       beds: Object.keys(data.beds).length,
       workstations: Object.keys(data.workstations).length,
+      caves: Object.keys(data.caves).length,
       bytes: utf8Bytes(serialize()),
       maxBytes: opt.maxBytes,
       dirty,
@@ -529,6 +587,9 @@ export function createWorldMemory(adapter, options = {}) {
     forgetBed: (pos, dim) => forgetPlace("beds", pos, dim),
     forgetWorkstation: (pos, dim) => forgetPlace("workstations", pos, dim),
     forgetContainer,
+    // 洞窟 (段階3)
+    recordCave, markCaveExhausted, getCave, knownCaves, nearestCave,
+    forgetCave: (pos, dim) => forgetPlace("caves", pos, dim),
     obsState: (rec, o) => obsStateOf(rec, { now: now(), ...(o || {}) }), // 0-P: 状態導出の公開
     // 保存 / 診断
     save, stats, serialize,

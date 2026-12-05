@@ -1,6 +1,8 @@
 import {createObservationAdapter,createAcquisitionBudget} from './observation_adapter.js';
 import {poseKey,cellKey,inView} from './perception_math.js';
 // Stage 1 never returns a decision to the planner. All hooks return legacy values.
+// Stage 3: spaceFor() is the first planner-facing read — the session cave
+// strategy consumes the observed space (and nothing else) for its decisions.
 // v0.5.359 cost discipline (358 hung BDS: full re-walk + full frontier scan
 // per queued request per tick while the bot moved):
 // - one shared work budget prices reads + DDA steps + writes + frontier visits
@@ -145,6 +147,10 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
   }
   return {
     enqueue,budget,states,
+    // Stage 3: the cave strategy reads the accumulated observed space directly.
+    // This returns the working set only (cells carry OBSERVED/UNKNOWN state);
+    // it never triggers new reads, so it adds no per-tick acquisition cost.
+    spaceFor(bot,r,tick){if(!on)return null;const s=state(bot,r,tick);return s.adapter?.space||null;},
     setEnabled(v){on=!!v;},
     isEnabled(){return on;},
     terrainChanged(bot,r,tick){if(!on)return;const s=state(bot,r,tick);s.revision=(s.revision||0)+1;for(const q of s.queue.values())q.request.revision=s.revision;},

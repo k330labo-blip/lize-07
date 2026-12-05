@@ -59,6 +59,44 @@ export function advisorSafety(ctx) {
   return null;
 }
 
+// ---- 対象を変える行動 (記号決定 2026-12-05) の純粋部分 ----
+// 実行そのものは main.js の tickAdvisorAction が既存経路 (placeTorch / moveItems / breakForPath) で行う。
+// ここには対象の選定候補と報告文の組み立てだけを置く (副作用なし)。
+
+export function furnaceLabel(kind) {
+  return kind.includes("blast") ? "溶鉱炉" : kind.includes("smoker") ? "燻製器" : "かまど";
+}
+
+// かまどへ入れる燃料の優先順 (手持ちの数 counts から最初に見つかった物)。
+// 燃料として惜しくない物を先にし、原木は材料として温存するため入れない。
+export const ADVISOR_FUELS = ["minecraft:coal", "minecraft:charcoal", "minecraft:coal_block", "minecraft:dried_kelp_block"];
+export function pickAdvisorFuel(counts) {
+  if (!counts) return null;
+  for (const id of ADVISOR_FUELS) if ((counts[id] || 0) > 0) return id;
+  return Object.keys(counts).find((id) => id.endsWith("_planks") && counts[id] > 0) || null;
+}
+
+// かまどの手入れ (tend_furnace) の結果を文にする。moved は実際に動いた個数 (0 は「しなかった」)。
+export function tendFurnaceReport(kind, { collected, fuelName, fuelMoved, hadInput }) {
+  const label = furnaceLabel(kind);
+  const parts = [];
+  if (collected) parts.push(`焼き上がりの${collected.name}を${collected.n}個取り出しました`);
+  if (fuelMoved > 0 && fuelName) parts.push(`燃料に${fuelName}を${fuelMoved}個入れました`);
+  if (!parts.length) {
+    if (!hadInput) return `${label}には焼く物が入っていないので、手入れはしませんでした。`;
+    return `${label}は、燃料入れも取り出しも必要ありませんでした。`;
+  }
+  return `${label}: ${parts.join("。")}。`;
+}
+
+// 道を塞ぐ物の候補セル: 主人の足元セルの4近傍 (足の高さ→頭の高さの順)。
+// 実際に壊してよいかは main.js 側の canBreakForPath / breakForPath のゲートが決める (ここは候補の列挙だけ)。
+export function pathBlockCandidates(center) {
+  const cells = [];
+  for (const dy of [0, 1]) for (const [dx, dz] of [[0, -1], [1, 0], [0, 1], [-1, 0]]) cells.push({ x: center.x + dx, y: center.y + dy, z: center.z + dz });
+  return cells;
+}
+
 // v0.5.325 (323 ベンチ備考: 溶岩リングで溶岩が報告に出ない): 溶岩を「主人から見てどの方角か」で表す。
 //   旧形は身体の足元近く (lavaNear) にある時だけ記録していたため、巡回点が溶岩の向こうで届かないと一度も記録されなかった。
 export function compassOf(from, to) {
