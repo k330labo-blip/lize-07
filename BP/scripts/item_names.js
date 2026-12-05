@@ -141,6 +141,8 @@ const EXTRA = {
   minecart: "マインカート", chest_minecart: "チェスト付きマインカート", hopper_minecart: "ホッパー付きマインカート", tnt_minecart: "TNT付きマインカート",
   rail: "レール", powered_rail: "パワードレール", detector_rail: "ディテクターレール", activator_rail: "アクティベーターレール",
   potion: "ポーション", splash_potion: "スプラッシュポーション", lingering_potion: "残留ポーション", glass_bottle: "ガラス瓶",
+  // HUNT-VILLAGER-01: 現行IDの村人も表示名は「村人」(辞書の正は villager)
+  villager_v2: "村人",
 };
 for (const [k, v] of Object.entries(EXTRA)) MAP.set(k, v);
 

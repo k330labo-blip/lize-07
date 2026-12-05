@@ -7,6 +7,22 @@
 //     (HUNT-SUBST-01 の種別照合・汎用形の回帰ガードを維持する)。
 // 純粋関数のみ。例外は投げない。
 
+// HUNT-VILLAGER-01: 村人は旧ID "minecraft:villager" と現行ID "minecraft:villager_v2" の
+// 2つの typeId を持つ (辞書・注文の正は "villager")。種別照合では同一種として扱う。
+// ゾンビ村人 (minecraft:zombie_villager) は別種であり、ここには含めない。
+const HUNT_TYPE_VARIANTS = [["minecraft:villager", "minecraft:villager_v2"]];
+function normHuntTypeId(id) { return typeof id === "string" && id ? (id.includes(":") ? id : "minecraft:" + id) : null; }
+/** 狩猟の種別照合 (名前空間の補完と世代IDの等価を含む)。 */
+export function huntTypeMatches(target, typeId) {
+  try {
+    const a = normHuntTypeId(target), b = normHuntTypeId(typeId);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    for (const g of HUNT_TYPE_VARIANTS) if (g.includes(a) && g.includes(b)) return true;
+    return false;
+  } catch { return false; }
+}
+
 /**
  * 死亡実体を現行 hunt ステップの進捗として数えてよいか。
  * @param {string|null|undefined} stepTarget hunt_entity ステップの target
@@ -16,7 +32,7 @@
 export function huntKillCounts(stepTarget, deadTypeId, deadHostile) {
   try {
     if (!deadTypeId || typeof deadTypeId !== "string") return false;
-    if (stepTarget && stepTarget !== "hostile") return stepTarget === deadTypeId;
+    if (stepTarget && stepTarget !== "hostile") return huntTypeMatches(stepTarget, deadTypeId);
     return !!deadHostile;
   } catch { return false; }
 }
@@ -63,9 +79,8 @@ export function nearestEntityOfType(entities, typeId, selfPos) {
   try {
     if (!Array.isArray(entities) || !typeId || !selfPos) return null;
     let best = null, bestD = Infinity;
-    const want = String(typeId).includes(":") ? String(typeId) : "minecraft:" + typeId; // S304-004 (v0.5.312): 素の "cow" でも一致させる
     for (const e of entities) {
-      if (!e || (e.typeId !== typeId && e.typeId !== want) || !e.location) continue;
+      if (!e || !huntTypeMatches(typeId, e.typeId) || !e.location) continue; // S304-004 (v0.5.312): 素の "cow" でも一致させる / HUNT-VILLAGER-01: 世代ID (villager_v2) も同一種として一致させる
       const dx = e.location.x - selfPos.x, dy = e.location.y - selfPos.y, dz = e.location.z - selfPos.z;
       const d = dx * dx + dy * dy + dz * dz;
       if (d < bestD) { bestD = d; best = e; }
