@@ -66,6 +66,19 @@ export class GatherSession {
     }
     return true;
   }
+  // CAVE-DISCOVERY-01 (v0.5.366): cave discovery was actually evaluated, so a
+  // zero streak the digging machinery piled onto strategy 0 does not stand:
+  // the cave budget is spent by the cave strategy's own execution (episodes,
+  // cave attempts), not by branchmine attempts that closed while discovery
+  // had not run with any material (s364-b M3: zeros hit 3 during the descent
+  // and strategy 0 rotated away ~68s after the bot reached the cavity).
+  // Returns the wiped streak (0 = nothing to wipe / not applicable).
+  noteDiscoveryEvaluated() {
+    if(this.status!=='active'||this.strategy!==0||this.zeros[0]<=0)return 0;
+    const wiped=this.zeros[0];this.zeros[0]=0;
+    this.ev('discovery',{zerosReset:wiped});
+    return wiped;
+  }
   // A strategy that is *used up* (e.g. the cave is exhausted) advances without
   // counting as a stall: the zero streak belongs to no-progress, not to completion.
   exhaustStrategy(reason='exhausted') {

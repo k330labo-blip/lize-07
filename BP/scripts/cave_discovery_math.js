@@ -1,0 +1,81 @@
+// cave_discovery_math.js — CAVE-DISCOVERY-01 (v0.5.366): 地下で洞窟の「発見」が
+// 成立するための純粋核 (タイミング・記録フィールドの整形だけを担い、実読み取りはしない)。
+//
+// 根拠: work-cave-trigger/ANALYSIS.md (ベンチ s364-b / v0.5.364 の実測)。
+//   M1: 地下では観測空間の蓄積が進まない (適応レベル3 = 前方の光線1本では、
+//       1 run の新規空気は 268〜532 セルで、空洞の約4,200セルに届かない)。
+//       → 降下の節目で見回し (実回転) を行い、発見専用の観測要求には適応レベルに
+//         依らない方向の下限を持たせる (perception_shadow の minDirections)。
+//   M2: r.work がある間は発見評価が走らなかった → main.js 側で評価だけ解禁した。
+//   M3: 戦略0 のゼロ予算が坑道掘り attempt で消費された → gather_session の
+//       noteDiscoveryEvaluated が「評価が走った」ことをもってゼロを消す。
+//   可視化: 発見失敗は理由カテゴリと材料の実数を EV へ残す (caveDetectFields)。
+//       従来は caveSessionDiscover が無言で null を返し、どの述語で落ちたか
+//       ログから追えなかった。cave:skip の EV に理由フィールドが無かった件も同じ。
+
+// 発見専用リクエストの方向の下限 ([yawOffsetDeg, pitchDeg]。perception_shadow の
+// SHADOW_ADAPT_LEVELS と同じ形式)。レベル1 の5方向 (前・左右45°・上下35°) を
+// 下限とし、レベル2/3 (3方向/1方向) でもこの十字は確保する。FOV 120° の内側に
+// 収まる範囲だけを使う (範囲外の光線は adapter が fov-or-distance で捨てる)。
+export const CAVE_DISCOVERY_MIN_DIRECTIONS = [[0, 0], [-45, 0], [45, 0], [0, -35], [0, 35]];
+
+// 見回しの節目 (校正値)。段の完了に相当する動きを「高さの低下・水平移動・時間」で近似する:
+//   DROP: 螺旋1段 (1〜2段分) 沈むごとに1回。DRIFT: 坑道を掘り進む水平移動。
+//   SWEEP_MS: 動きが無くてもこの間隔では必ず1回 (見回し自体は約1.2秒で終わる)。
+export const CAVE_DISCOVERY_DROP = 3;
+export const CAVE_DISCOVERY_DRIFT = 10;
+export const CAVE_DISCOVERY_SWEEP_MS = 20000;
+
+export function createCaveDiscoveryState() {
+  return { sweepAt: 0, x: null, y: null, z: null, sweeps: 0 };
+}
+
+const finite = (v) => Number.isFinite(v);
+
+// 見回しが要るか。obs: { now, x, y, z } (作業者の現在位置と時刻)。
+// 初回 (基準点が無い) は必ず due。未知の入力では発火側へ倒さない。
+export function discoverySweepDue(state, obs) {
+  if (!state || !obs || !finite(obs.now) || !finite(obs.x) || !finite(obs.y) || !finite(obs.z)) return { due: false, why: "invalid" };
+  if (!finite(state.y) || !finite(state.x) || !finite(state.z)) return { due: true, why: "first" };
+  if (state.y - obs.y >= CAVE_DISCOVERY_DROP) return { due: true, why: "drop" };
+  if (Math.hypot(obs.x - state.x, obs.z - state.z) >= CAVE_DISCOVERY_DRIFT) return { due: true, why: "drift" };
+  if (obs.now - (state.sweepAt || 0) >= CAVE_DISCOVERY_SWEEP_MS) return { due: true, why: "interval" };
+  return { due: false, why: "recent" };
+}
+
+export function noteDiscoverySweep(state, obs) {
+  if (!state || !obs) return state;
+  if (finite(obs.now)) state.sweepAt = obs.now;
+  if (finite(obs.x)) state.x = obs.x;
+  if (finite(obs.y)) state.y = obs.y;
+  if (finite(obs.z)) state.z = obs.z;
+  state.sweeps = (state.sweeps || 0) + 1;
+  return state;
+}
+
+// 失敗理由のカテゴリ: why 文字列の先頭トークン ("small air=40" -> "small",
+// "hp=55%" -> "hp", "origin_unknown" -> "origin_unknown")。カテゴリが変わった
+// ときだけ記録する間引き (legacy の caveLastWhy と同じ流儀) の比較キーに使う。
+export function caveReasonCategory(why) {
+  const head = String(why == null ? "" : why).split(/[\s=]/)[0];
+  return head || "unknown";
+}
+
+// detectCave / detectCaveObserved の結果を EV のフィールドへ整形する。
+// 成功時 (why="ok") も失敗時も同じ形で残し、後から「どの述語で・材料がどれだけ
+// あって」落ちたかを追えるようにする。legacy 版に無い項目は null (分からない、であって 0 ではない)。
+export function caveDetectFields(found) {
+  if (!found) return { reason: "no_scan", why: "", air: 0, span: "", sky: 0, skyCeil: null, skyUnknown: null, skyCols: null, ores: 0, frontier: 0 };
+  return {
+    reason: caveReasonCategory(found.why),
+    why: String(found.why == null ? "" : found.why),
+    air: Number.isFinite(found.air) ? found.air : 0,
+    span: Array.isArray(found.span) ? found.span.join("x") : "",
+    sky: Number.isFinite(found.sky) ? found.sky : 0,
+    skyCeil: Number.isFinite(found.skyCeil) ? found.skyCeil : null,
+    skyUnknown: Number.isFinite(found.skyUnknown) ? found.skyUnknown : null,
+    skyCols: Number.isFinite(found.skyCols) ? found.skyCols : null,
+    ores: Array.isArray(found.ores) ? found.ores.length : 0,
+    frontier: Array.isArray(found.frontier) ? found.frontier.length : 0,
+  };
+}

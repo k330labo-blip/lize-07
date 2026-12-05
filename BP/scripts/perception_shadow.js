@@ -33,6 +33,17 @@ export const SHADOW_ADAPT_LEVELS=[
 export const SHADOW_ADAPT_UP_MS_PER_TICK=1;
 export const SHADOW_ADAPT_DOWN_MS_PER_TICK=0.35;
 export const SHADOW_ADAPT_DOWN_WINDOWS=3;
+// CAVE-DISCOVERY-01 (v0.5.366): a request may carry a direction floor
+// (minDirections, same [yawOffset,pitch] shape as the level sets). When the
+// current adapt level offers fewer directions than the floor, the floor set
+// is used for that request instead, so discovery keeps a minimum ray
+// cross-section even at level 3 (forward ray only). Sampling still obeys the
+// shared work budget, the reserve gate and the wall-time credit: the floor
+// widens each sample, it does not add samples or ticks.
+export function shadowEffectiveDirections(level,minDirections){
+  const lvl=SHADOW_ADAPT_LEVELS[Math.max(0,Math.min(SHADOW_ADAPT_LEVELS.length-1,level|0))]||SHADOW_ADAPT_LEVELS[0];
+  return (Array.isArray(minDirections)&&minDirections.length>lvl.directions.length)?minDirections:lvl.directions;
+}
 export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled=true}={}){
   const budget=createAcquisitionBudget(),states=new Map(),legacyCosts=new Map();
   let on=!!enabled,costAcc={providerReads:0,ddaSteps:0,cellWrites:0,frontierVisits:0,workUnits:0,ms:0},costWindowStart=null;
@@ -64,14 +75,14 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
     if(angleDelta(p.actualYaw,last.yaw)>=SHADOW_POSE_ANGLE_DEG||angleDelta(p.actualPitch,last.pitch)>=SHADOW_POSE_ANGLE_DEG)return true;
     return false;
   }
-  function enqueue(bot,r,producer,{point=null,legacyAccepted=false,legacyFrontier=null,legacyYawProvided=true,revision=null}={},tick=0){
+  function enqueue(bot,r,producer,{point=null,legacyAccepted=false,legacyFrontier=null,legacyYawProvided=true,revision=null,minDirections=null}={},tick=0){
     if(!on)return null;
     const s=state(bot,r,tick);revision=revision??s.revision??0;const localKey=`${producer}:view`;
     let q=s.queue.get(localKey);
-    if(q){q.legacyAccepted=legacyAccepted;q.legacyFrontier=legacyFrontier;q.point=point;q.legacyYawProvided=legacyYawProvided;q.request.revision=revision;q.decisionPose=pose(bot,q.request.requestId,tick);return q.request.requestId;}
+    if(q){q.legacyAccepted=legacyAccepted;q.legacyFrontier=legacyFrontier;q.point=point;q.legacyYawProvided=legacyYawProvided;if(minDirections)q.minDirections=minDirections;q.request.revision=revision;q.decisionPose=pose(bot,q.request.requestId,tick);return q.request.requestId;}
     const gs=s.r.gather?.active;const request=s.adapter.request({...s.context,gatherIdentity:gs?{orderId:gs.orderId,epoch:gs.epoch,dimension:gs.dimension}:null,localKey,producer,revision,target:{kind:'exploration-direction',basis:'current-eye'},distance:24},tick);
     if(!request){emit('perception:shadow_diff',{...s.context,producer,legacyAccepted,newState:'UNKNOWN',reason:'queue-full'});return null;}
-    q={request,decisionPose:pose(bot,request.requestId,tick),legacyAccepted,legacyFrontier,legacyYawProvided,point,lastResult:null,poseKey:null,addedTick:tick,sampledPose:null,sampledRevision:null,lastSampleTick:-Infinity,diffSig:null,dirLevel:null};s.queue.set(localKey,q);return request.requestId;
+    q={request,decisionPose:pose(bot,request.requestId,tick),legacyAccepted,legacyFrontier,legacyYawProvided,point,lastResult:null,poseKey:null,addedTick:tick,sampledPose:null,sampledRevision:null,lastSampleTick:-Infinity,diffSig:null,dirLevel:null,dirSig:null,minDirections:minDirections||null};s.queue.set(localKey,q);return request.requestId;
   }
   function processEntry(s,bot,key,q,tick){
     let req=q.request,p=pose(bot,req.requestId,tick);
@@ -79,11 +90,14 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
     if(tick-req.createdTick>=100 && !changed && req.status!=='complete'){
       const recovered=s.adapter.recover(req.requestId,tick);if(recovered){q.request=req=recovered;p=pose(bot,req.requestId,tick);q.lastResult=null;q.sampledPose=null;changed=true;}
     }
-    if(changed||q.dirLevel!==level){
-      req.directions=SHADOW_ADAPT_LEVELS[level].directions.map(([offset,pitch])=>({yaw:p.actualYaw+offset,pitch}));
-      if(q.dirLevel!==level){const reqObj=s.adapter.requests.get(req.requestId);if(reqObj)reqObj.pose=null;}
-      q.dirLevel=level;
+    const effDirs=shadowEffectiveDirections(level,q.minDirections);
+    const dirSig=effDirs===SHADOW_ADAPT_LEVELS[level].directions?`L${level}`:'F';
+    if(changed||q.dirSig!==dirSig){
+      req.directions=effDirs.map(([offset,pitch])=>({yaw:p.actualYaw+offset,pitch}));
+      if(q.dirSig!==dirSig){const reqObj=s.adapter.requests.get(req.requestId);if(reqObj)reqObj.pose=null;}
+      q.dirSig=dirSig;
     }
+    q.dirLevel=level;
     q.poseKey=poseKey(p);
     let result=null;
     const applied=s.adapter.applyPose(req.requestId,p,s.context);
