@@ -124,11 +124,11 @@ export function notePath(path, pos) {
 //   frontier の各要素: {x,y,z,state:'unvisited'|'blocked'|'acquisition-incomplete',reason}
 export function detectCaveObserved(observedAt, origin, { ignore = null, blocked = null, scanMax = CAVE.SCAN_MAX, scanR = CAVE.SCAN_R } = {}) {
   const o = { x: Math.floor(origin.x), y: Math.floor(origin.y), z: Math.floor(origin.z) };
-  const empty = { cave: false, why: "origin_unknown", air: 0, span: [0, 0, 0], ores: [], lava: 0, water: 0, sky: 0, frontier: [], truncated: false, exhausted: false };
+  const empty = { cave: false, why: "origin_unknown", air: 0, span: [0, 0, 0], ores: [], lava: 0, water: 0, sky: 0, skyCeil: 0, skyUnknown: 0, skyCols: 0, frontier: [], truncated: false, exhausted: false };
   const startId = observedAt(o.x, o.y, o.z);
   if (startId == null || !isAir(startId)) return empty;
   const seen = new Set([key(o.x, o.y, o.z)]); const q = [o];
-  let air = 0, lava = 0, water = 0, sky = 0;
+  let air = 0, lava = 0, water = 0, sky = 0, skyCeil = 0, skyUnknown = 0, skyCols = 0;
   const ores = new Map(); const frMap = new Map();
   let minX = o.x, maxX = o.x, minY = o.y, maxY = o.y, minZ = o.z, maxZ = o.z;
   const setFr = (c, state, reason) => {
@@ -148,9 +148,22 @@ export function detectCaveObserved(observedAt, origin, { ignore = null, blocked 
       if (id == null) { const isBlocked = blocked && blocked.has(key(c.x, c.y, c.z)); if (!own) setFr(c, isBlocked ? "blocked" : "unvisited", isBlocked ? "marked_blocked" : "unobserved_neighbour"); continue; }
       if (isAir(id)) { seen.add(k); q.push(n); continue; }
       if (/lava/.test(id)) lava++; else if (/water/.test(id)) water++;
-      if (isOreId(id) && !ores.has(k)) ores.set(k, { ...n, typeId: id });
+      // CAVE-YIELD-01 修正1 (v0.5.365): 鉱石の登録は「洞窟側 (非 own) の空気に露出している」場合だけ。
+      // 自分の坑道・階段セル (own) に隣接するだけの鉱石は坑道掘り leg の機会集合に属し、洞窟の完遂条件
+      // (統合設計 §2.4「観測済みの露出鉱石の取り尽くし」) には数えない。s363-a a00: 坑道脇の岩盤内の
+      // 石炭が洞窟の目標に選ばれ、エピソード全体を塞いだ。via は露出している空気セル (到達可能性の材料)。
+      if (isOreId(id) && !own && !ores.has(k)) ores.set(k, { ...n, typeId: id, via: { x: c.x, y: c.y, z: c.z } });
     }
-    if (!own && c.y > o.y + 6) { let open = true; for (let y = c.y + 1; y <= c.y + 12; y++) { const id = observedAt(c.x, y, c.z); if (id == null || !isAir(id)) { open = false; break; } } if (open) sky++; }
+    if (!own && c.y > o.y + 6) {
+      // 列の分類 (CAVE-YIELD-01 修正4, v0.5.365): 上 12 セルが全て観測済み空気 = 開けている証拠 (sky) /
+      // 観測済み非空気を含む = 天井の証拠 (skyCeil) / 非空気は無いが未観測を含む = 不明 (skyUnknown)。
+      // 従来は未観測を「開けていない」側へ倒していたため、地表では上空が未観測なだけで open_to_sky が
+      // 効かず、浅い窪みが洞窟として通った (s363-a a03)。不明は「開けていない」ではなく「分からない」。
+      skyCols++;
+      let ceil = false, unknown = false;
+      for (let y = c.y + 1; y <= c.y + 12; y++) { const id = observedAt(c.x, y, c.z); if (id == null) { unknown = true; continue; } if (!isAir(id)) { ceil = true; break; } }
+      if (ceil) skyCeil++; else if (unknown) skyUnknown++; else sky++;
+    }
   }
   const truncated = q.length > 0;
   if (truncated) for (const c of q) setFr(c, "acquisition-incomplete", "scan_limit");
@@ -161,8 +174,11 @@ export function detectCaveObserved(observedAt, origin, { ignore = null, blocked 
   if (air < CAVE.MIN_AIR) { cave = false; why = `small air=${air}`; }
   else if (wide < 2) { cave = false; why = `narrow span=${spans.join("x")}`; }
   else if (sky > 8) { cave = false; why = `open_to_sky sky=${sky}`; }
+  // CAVE-YIELD-01 修正4 (v0.5.365): 天井の証拠が列の過半に無く、不明が「開けている証拠」を上回るなら
+  // 入洞の根拠不足として棄却する (「洞窟が無い」とは言わない。UNKNOWN ≠ ABSENT)。
+  else if (skyUnknown > sky && skyCeil * 2 < skyCols) { cave = false; why = `sky_unknown unknown=${skyUnknown} open=${sky} ceil=${skyCeil} cols=${skyCols}`; }
   const exhausted = !truncated && frontier.every((f) => f.state === "blocked");
-  return { cave, why, air, span: spans, ores: [...ores.values()], lava, water, sky, frontier, truncated, exhausted };
+  return { cave, why, air, span: spans, ores: [...ores.values()], lava, water, sky, skyCeil, skyUnknown, skyCols, frontier, truncated, exhausted };
 }
 
 // 洞窟の終了判定 (段階3): 時計と範囲ではなく「frontier 枯渇 + 露出鉱石の取り尽くし」。

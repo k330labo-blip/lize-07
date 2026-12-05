@@ -6165,7 +6165,7 @@ system.runInterval(() => { tickEventSummary();
     const { ctx, scan } = buildContext(bot, p); tickGatherSupervisor(bot, p, r, ctx); if(typeof shadowObserve === "function") shadowObserve(bot,"decision-view",{legacyAccepted:true});
     r.lastCtx = ctx;
     // TAKEBAN-RELEASE-MISSIONGATED-01 (cyc2391 A13 確定, cyc2406 統合): 早期解除は従来 tickMission の active ゲート内にしか無く、ミッション外で付いた ban は在庫が空いても最大60秒残った。本体ループの常時経路 (buildContext 直後・在庫は同一 ctx) へ移設し、ミッション有無に無関係に評価する。条件 (inv 読めて満杯でない) は従来どおり。
-    try { if (r.takeBan) { pruneTakeBans(r.takeBan, Date.now()); if (ctx?.inv && !ctx.inv.full) clearAllTakeBans(r.takeBan); } } catch {}
+    try { if (r.takeBan) { pruneTakeBans(r.takeBan, Date.now()); if (ctx?.inv && !ctx.inv.full) clearAllTakeBans(r.takeBan); } } catch {} try { tickWorkStallWatchdog(bot, p, r); } catch {} // WORK-STALL-WATCHDOG-01 (v0.5.365): 掘削作業の無音固着も常時経路で見張る (ミッション有無に無関係)
     try { tickEndgoalShadow(bot, r, ctx); } catch {} // ENDGOAL W-A C1 (cyc2363): shadow 駆動 (オンライン経路)
     const { move, speech } = decide(ctx);
     if (speech) {
@@ -9159,6 +9159,7 @@ function tickAnimState(bot, r) {
 import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved } from "./cave_explore.js";
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
+import { noteWorkProgress } from "./work_stall_math.js";
 const CAVE_PROP = "lize:cave_explore";
 function caveEnabled() { try { return world.getDynamicProperty(CAVE_PROP) !== false; } catch { return true; } }
 system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => { if (id !== "lize:cave") return; const on = !/off|0|false/i.test(String(message || "")); try { world.setDynamicProperty(CAVE_PROP, on); } catch {} console.warn(`[LIZE] cave explore ${on ? "ON" : "OFF"}`); }); // /scriptevent lize:cave on|off
@@ -9280,6 +9281,26 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
 // 見えていない敵の存在・数は判断に使わない (知覚原則)。
 function visibleHostileCount(r) { try { const sc = r.scan; if (!sc) return 0; return sc.hostiles.filter((e) => sc.losIds.has(e.id)).length; } catch { return 0; } }
 
+// WORK-STALL-WATCHDOG-01 (v0.5.365): 掘削作業 (r.work) の無音固着への番犬。
+// s363-a a00 では草ブロック1個・left=1 の作業が 200 秒超、完了も失敗もせず、失敗記録すら
+// 出なかった。固着の機構自体は未確認のため、ここでは機構を推測せず「同一作業が上限まで
+// 進捗ゼロ (残量不変・移動なし)」の検出と解放だけを行う (純粋核は work_stall_math.js)。
+// 解放: 理由を記録し、主対象を作業 ban (既定60秒) へ載せて r.work を畳む。受け手
+// (ミッション/セッション側) は次の判断で通常どおり選び直す。本体ループの常時経路から呼ばれる。
+function tickWorkStallWatchdog(bot, owner, r) {
+  const w = r.work;
+  if (!w || !w.loc) { r.workWatch = null; return; }
+  const key = `${w.loc.x},${w.loc.y},${w.loc.z}:${w.typeId}`;
+  const res = noteWorkProgress(r.workWatch, { key, left: w.left, x: bot.location.x, y: bot.location.y, z: bot.location.z }, Date.now());
+  r.workWatch = res.state;
+  if (!res.stalled) return;
+  const now = Date.now();
+  noteFail(bot, "work:stall_watchdog", new Error(`${key} left=${w.left} stalled=${Math.round((now - (res.state?.progressAt || now)) / 1000)}s`));
+  r.lastBreak = { act: "BREAK", ok: false, reason: "WORK_STALLED", item: w.typeId, at: now }; commitLastAction(r, r.lastBreak);
+  try { if (!r.workBan) r.workBan = createWorkBanState(); const bt = w.main || w; recordWorkBan(r.workBan, bt.loc || bt, bt.typeId, now); pruneWorkBans(r.workBan, now); } catch {}
+  r.work = null; r.workHoldLeg = null; r.workWatch = null;
+}
+
 // ===== 段階3: 採取セッションの洞窟戦略 =====
 // GatherSession の戦略0 (洞窟) をここで動かす。legacy の caveGate との違い:
 //   - セル供給は観測空間だけ (detectCaveObserved)。直読みはしない (点1)
@@ -9297,6 +9318,30 @@ function caveObservedAt(bot, r) {
     return (x, y, z) => { const rec = space.read(dimId, { x, y, z }); return rec && rec.state === "OBSERVED" && typeof rec.typeId === "string" ? rec.typeId : null; };
   } catch { return null; }
 }
+const CAVE_ORE_STALL_MS = 60000; // CAVE-YIELD-01 修正2 (v0.5.365): 鉱石目標の停滞降格の校正値。frontier の試行回数ローテーションと同じ発想で、reachAssist の停滞系 (15s) や再走査 (4s) より十分大きく、エピソードが採取上限 (数千秒) まで凍結しない桁に置く
+// 洞窟セッションの鉱石目標の停滞を数え、上限を超えたら理由を残して外す。
+// 進捗 = 目標セルへの距離が 0.5 以上縮んだこと (回収は呼び出し側が st.goal を畳むため対象外)。
+// 外した鉱石は st.skip へ入れ (完遂判定では理由付き除外として扱われる)、rejectCaveOre で
+// 作業 ban (300秒) も載せる。作業中の対象がその鉱石そのものなら作業も畳み、セッションが
+// 次の判断 (再走査・完遂判定・帰還) へ進めるようにする。戻り値: 降格したら true。
+function caveOreStallTick(bot, r, now) {
+  const cs = r.caveS, st = r.cave;
+  if (!cs || !st) return false;
+  if (cs.phase === "return") { cs.oreStall = null; return false; }
+  if (!st.goal || st.goal.kind !== "ore" || !st.goal.cell) { cs.oreStall = null; return false; }
+  const g = st.goal, gk = `${g.cell.x},${g.cell.y},${g.cell.z}`, pos = bot.location;
+  const d = Math.hypot(g.cell.x + 0.5 - pos.x, g.cell.y + 0.5 - pos.y, g.cell.z + 0.5 - pos.z);
+  const os = cs.oreStall;
+  if (!os || os.key !== gk) { cs.oreStall = { key: gk, at: now, best: d }; return false; }
+  if (d < os.best - 0.5) { os.best = d; os.at = now; return false; }
+  if (now - os.at <= CAVE_ORE_STALL_MS) return false;
+  st.skip[gk] = true;
+  caveLog(bot, "cave:skip", `session ore_stalled ${gk} ${Math.round((now - os.at) / 1000)}s`);
+  if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now);
+  st.goal = null; cs.oreStall = null;
+  if (r.work) { const w = r.work, main = w.main || w, wl = main.loc || main; if (wl && wl.x === g.cell.x && wl.y === g.cell.y && wl.z === g.cell.z) { r.work = null; r.workHoldLeg = null; } }
+  return true;
+}
 function tickCaveSession(bot, owner, r, step, ft) {
   const s = r.gather?.active;
   if (!s || s.status !== "active") { r.caveS = null; return null; }
@@ -9306,7 +9351,11 @@ function tickCaveSession(bot, owner, r, step, ft) {
     if (r.caveS && r.cave) { if (!r.caveS.doneWhy) r.caveS.doneWhy = "strategy_changed"; return caveSessionReturn(bot, owner, r); }
     return null;
   }
-  if (!step || step.type !== "gather_block" || !r.mineLeg || r.work) return null;
+  if (!step || step.type !== "gather_block" || !r.mineLeg) return null;
+  if (r.work) { // CAVE-YIELD-01 修正2 (v0.5.365): 作業中は洞窟セッションの判断はしないが、鉱石目標の停滞時計だけは評価する (s363-a a00: r.work がある間セッションが完全に沈黙し、到達不能な鉱石1個でエピソードが上限まで凍結した)
+    if (r.caveS && r.cave) caveOreStallTick(bot, r, Date.now());
+    return null;
+  }
   if (!caveEnabled()) return null;
   const now = Date.now();
   if (!r.caveS || !r.cave) return caveSessionDiscover(bot, owner, r, step, now);
@@ -9333,7 +9382,7 @@ function caveSessionDiscover(bot, owner, r, step, now) {
   if (!dec.enter) { caveLog(bot, "cave:skip", `session ${dec.why}`); r.caveCoolUntil = now + 60000; return null; }
   const entry = { x: pos.x, y: pos.y, z: pos.z };
   r.cave = { entry, startedAt: now, lastFindAt: null, shallow: dec.shallow, path: [], visited: new Set(), visitedXZ: new Set(), skip: {}, goal: null, torchDist: 0, found: 0, mission: r.mission?.id ?? null, session: true };
-  r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null };
+  r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null, oreStall: null };
   try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(entry, dim.id, { source: "event" }); } catch {}
   caveLog(bot, "cave:enter", `session ${dec.why} shallow=${dec.shallow} torches=${torches}`);
   cavePlaceTorch(bot, r, "entry");
@@ -9353,6 +9402,8 @@ function caveSessionExplore(bot, owner, r, step, now) {
   if (!observedAt) return null; // 観測空間が消えたら、この tick は従来判断へ渡す
   // 取れた鉱石を数える (観測空間で対象が鉱石でなくなったら 1 件)
   if (st.goal && st.goal.kind === "ore") { const id = observedAt(st.goal.cell.x, st.goal.cell.y, st.goal.cell.z); if (id != null && !isOreId(id)) { st.found++; st.lastFindAt = now; const k = `${st.goal.cell.x},${st.goal.cell.y},${st.goal.cell.z}`; caveLog(bot, "cave:collect", `${st.goal.typeId} at=${k} total=${st.found}`); s.arrive("cave-ore", k); gatherAttempt(bot, r, `cave:ore:${k}`, "cave", "observed"); st.goal = null; } }
+  // CAVE-YIELD-01 修正2 (v0.5.365): 鉱石目標の停滞降格。固着した目標を外し、再走査・完遂判定へ進める
+  if (caveOreStallTick(bot, r, now)) return { found: false, detail: { state: "unknown", via: "cave_skip" } };
   // 次の行き先 (再走査は間隔を空ける。ただし目標到達・消滅の直後は即)
   if (!st.goal || now - (cs.goalAt || 0) > 4000) {
     const found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) });
@@ -9389,8 +9440,11 @@ function caveSessionReturn(bot, owner, r) {
   const feet = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
   try { if (dryStandOk(dim, feet.x, feet.y, feet.z)) caveNoteStep(cs.route, pos); } catch {}
   const nxt = caveNextReturn(cs.route);
-  if (nxt.done) {
-    caveLog(bot, "cave:return", `session done why=${cs.doneWhy || ""} found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s`);
+  // CAVE-YIELD-01 修正5 (v0.5.365): 入口から十分近い (水平・垂直とも 2 以内) なら帰還は成立している。
+  // 入口脇の1段登り失敗だけで blocked → 安全停止に倒さない (s363-a a03: 入口から水平0・垂直1で blocked になった)
+  const nearEntry = Math.abs(feet.x - Math.floor(st.entry.x)) <= 2 && Math.abs(feet.y - Math.floor(st.entry.y)) <= 2 && Math.abs(feet.z - Math.floor(st.entry.z)) <= 2;
+  if (nxt.done || nearEntry) {
+    caveLog(bot, "cave:return", `session done why=${cs.doneWhy || ""} found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s${nearEntry && !nxt.done ? " near_entry=1" : ""}`);
     if (cs.doneWhy === "exhausted" || cs.doneWhy === "blocked_remain") { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, dim.id, st.found || 0); } catch {} }
     const why = cs.doneWhy;
     r.cave = null; r.caveS = null; r.caveCoolUntil = now + 30000;
