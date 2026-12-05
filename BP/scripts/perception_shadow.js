@@ -1,5 +1,5 @@
 import {createObservationAdapter,createAcquisitionBudget} from './observation_adapter.js';
-import {poseKey,cellKey,inView,isAir} from './perception_math.js';
+import {poseKeyNoPitch,cellKey,inView,isAir} from './perception_math.js';
 // Stage 1 never returns a decision to the planner. All hooks return legacy values.
 // Stage 3: spaceFor() is the first planner-facing read — the session cave
 // strategy consumes the observed space (and nothing else) for its decisions.
@@ -24,6 +24,15 @@ export const SHADOW_TIME_TARGET_MS_PER_TICK=1;
 export const SHADOW_TIME_ACCRUAL_MS_PER_TICK=1;
 export const SHADOW_TIME_CREDIT_CAP_MS=8;
 export const SHADOW_TIME_SLICE_MS=4;
+// SUPPLY-02 (v0.5.369, work-v368-analysis/ANALYSIS §5-A1): a priority request
+// (cave discovery / cave session) is guaranteed a minimum wall-time slice of
+// its own, measured from when its processing starts — even when the shared
+// credit is exhausted (slice 0). v368 measurement: 79% of cost windows had
+// timeSliceMs=0 and discovery samples ended work-budget partial with zero
+// cells walked, so the vertical rays in the direction floor never fired.
+// The guarantee is bounded (one slice per priority entry per tick) and the
+// adapt level still rises if the pump's average cost grows.
+export const SHADOW_PRIORITY_SLICE_MS=SHADOW_TIME_SLICE_MS;
 export const SHADOW_ADAPT_LEVELS=[
   {heartbeat:40,maxRequests:2,frontierVisits:256,workLimit:4096,directions:[[-45,-35],[-45,0],[-45,35],[0,-35],[0,0],[0,35],[45,-35],[45,0],[45,35]]},
   {heartbeat:80,maxRequests:1,frontierVisits:128,workLimit:2048,directions:[[0,0],[-45,0],[45,0],[0,-35],[0,35]]},
@@ -72,21 +81,36 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
     if(tick-q.lastSampleTick>=heartbeat)return true;
     const e=p.actualEye;
     if(Math.floor(e.x)!==last.cellX||Math.floor(e.y)!==last.cellY||Math.floor(e.z)!==last.cellZ)return true;
-    if(angleDelta(p.actualYaw,last.yaw)>=SHADOW_POSE_ANGLE_DEG||angleDelta(p.actualPitch,last.pitch)>=SHADOW_POSE_ANGLE_DEG)return true;
+    // SUPPLY-02 (v0.5.369, ANALYSIS §5-A2): pitch is NOT a material change for
+    // shadow requests. Their rays are built from the direction set (absolute
+    // pitches off the current yaw); the bot's actual pitch never enters the
+    // geometry, and the FOV gate is yaw-only. Counting pitch here made every
+    // look-sweep pitch step (±30°) look like a fresh pose, resetting partial
+    // samples before their later rays (the vertical ones) could walk.
+    if(angleDelta(p.actualYaw,last.yaw)>=SHADOW_POSE_ANGLE_DEG)return true;
     return false;
   }
-  function enqueue(bot,r,producer,{point=null,legacyAccepted=false,legacyFrontier=null,legacyYawProvided=true,revision=null,minDirections=null}={},tick=0){
+  function enqueue(bot,r,producer,{point=null,legacyAccepted=false,legacyFrontier=null,legacyYawProvided=true,revision=null,minDirections=null,distance=null,priority=false}={},tick=0){
     if(!on)return null;
     const s=state(bot,r,tick);revision=revision??s.revision??0;const localKey=`${producer}:view`;
     let q=s.queue.get(localKey);
-    if(q){q.legacyAccepted=legacyAccepted;q.legacyFrontier=legacyFrontier;q.point=point;q.legacyYawProvided=legacyYawProvided;if(minDirections)q.minDirections=minDirections;q.request.revision=revision;q.decisionPose=pose(bot,q.request.requestId,tick);return q.request.requestId;}
-    const gs=s.r.gather?.active;const request=s.adapter.request({...s.context,gatherIdentity:gs?{orderId:gs.orderId,epoch:gs.epoch,dimension:gs.dimension}:null,localKey,producer,revision,target:{kind:'exploration-direction',basis:'current-eye'},distance:24},tick);
+    if(q){q.legacyAccepted=legacyAccepted;q.legacyFrontier=legacyFrontier;q.point=point;q.legacyYawProvided=legacyYawProvided;if(minDirections)q.minDirections=minDirections;if(priority)q.priority=true;q.request.revision=revision;q.decisionPose=pose(bot,q.request.requestId,tick);
+      // SUPPLY-02 (v0.5.369): a shorter discovery distance applies to the
+      // already-queued request too — set it and force a pose re-application
+      // so the rays are rebuilt at the new reach.
+      if(distance!=null&&q.request.distance!==distance){q.request.distance=distance;const reqObj=s.adapter.requests.get(q.request.requestId);if(reqObj){reqObj.distance=distance;reqObj.needsPose=true;}}
+      return q.request.requestId;}
+    const gs=s.r.gather?.active;const request=s.adapter.request({...s.context,gatherIdentity:gs?{orderId:gs.orderId,epoch:gs.epoch,dimension:gs.dimension}:null,localKey,producer,revision,target:{kind:'exploration-direction',basis:'current-eye'},distance:distance??24},tick);
     if(!request){emit('perception:shadow_diff',{...s.context,producer,legacyAccepted,newState:'UNKNOWN',reason:'queue-full'});return null;}
-    q={request,decisionPose:pose(bot,request.requestId,tick),legacyAccepted,legacyFrontier,legacyYawProvided,point,lastResult:null,poseKey:null,addedTick:tick,sampledPose:null,sampledRevision:null,lastSampleTick:-Infinity,diffSig:null,dirLevel:null,dirSig:null,minDirections:minDirections||null};s.queue.set(localKey,q);return request.requestId;
+    q={request,decisionPose:pose(bot,request.requestId,tick),legacyAccepted,legacyFrontier,legacyYawProvided,point,lastResult:null,poseKey:null,addedTick:tick,sampledPose:null,sampledRevision:null,lastSampleTick:-Infinity,diffSig:null,dirLevel:null,dirSig:null,minDirections:minDirections||null,priority:!!priority};s.queue.set(localKey,q);return request.requestId;
   }
   function processEntry(s,bot,key,q,tick){
     let req=q.request,p=pose(bot,req.requestId,tick);
-    let changed=q.poseKey!==poseKey(p)||req.poseRevision!==req.revision;
+    // SUPPLY-02 (v0.5.369): shadow requests are exploration-direction, whose
+    // pose identity excludes pitch (see materialChange) — a pitch-only move
+    // must not look like a new pose here either, or applyPose would rebuild
+    // the rays and reset the walk.
+    let changed=q.poseKey!==poseKeyNoPitch(p)||req.poseRevision!==req.revision;
     if(tick-req.createdTick>=100 && !changed && req.status!=='complete'){
       const recovered=s.adapter.recover(req.requestId,tick);if(recovered){q.request=req=recovered;p=pose(bot,req.requestId,tick);q.lastResult=null;q.sampledPose=null;changed=true;}
     }
@@ -98,7 +122,7 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
       q.dirSig=dirSig;
     }
     q.dirLevel=level;
-    q.poseKey=poseKey(p);
+    q.poseKey=poseKeyNoPitch(p);
     let result=null;
     const applied=s.adapter.applyPose(req.requestId,p,s.context);
     if(applied)budget.consume(SHADOW_APPLY_POSE_UNITS); // price the ray rebuild into the tick budget
@@ -106,7 +130,7 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
       result=s.adapter.sample(req.requestId,{context:s.context,actualPose:p,tick,decisionId:tick,provider:()=>null});
       if(result&&result!==q.lastResult){emit('perception:shadow_diff',{...s.context,requestId:req.requestId,producer:req.producer,legacyAccepted:q.legacyAccepted,newState:'UNKNOWN',reason:'yaw-or-pose-unknown'});q.lastResult=result;}
     }else{
-      q.poseKey=poseKey(p);
+      q.poseKey=poseKeyNoPitch(p);
       result=s.adapter.sample(req.requestId,{context:s.context,actualPose:p,tick,decisionId:tick,provider:(x,y,z)=>bot.dimension.getBlock({x,y,z})?.typeId??null});
       if(result&&s.adapter.acceptResult(result,s.context)&&result!==q.lastResult){
         q.lastResult=result;
@@ -216,24 +240,49 @@ export function createPerceptionShadow({emit=()=>{},clock=()=>Date.now(),enabled
         for(const id of states.keys())if(!live.has(id))states.delete(id);
         const offset=entries.length?tick%entries.length:0;
         for(const {bot,r} of [...entries.slice(offset),...entries.slice(0,offset)]){
-          if(slice<=0)continue;
           const s=state(bot,r,tick);
+          const items=[...s.queue.entries()];
+          const hasPriority=items.some(([,q])=>q.priority);
+          // SUPPLY-02 (v0.5.369, ANALYSIS §5-A1): with the shared slice
+          // exhausted, ordinary work still waits for a fresh tick — but a bot
+          // with a queued priority request (cave discovery / cave session) is
+          // still visited, so the priority entries below get their chance.
+          if(slice<=0&&!hasPriority)continue;
           // Material-change gate + per-tick quota: shadow work is spread over
           // ticks instead of being repaid in full on every pose change.
-          const items=[...s.queue.entries()];
+          // SUPPLY-02: priority entries are ordered first (their partials
+          // first of all) and the quota counts entries actually processed,
+          // so a non-material entry no longer eats the tick's only slot.
           const start=items.length?s.rr%items.length:0;
           const rotated=[...items.slice(start),...items.slice(0,start)];
-          const chosen=[...rotated.filter(([,q])=>q.lastResult?.status==='partial'),...rotated.filter(([,q])=>q.lastResult?.status!=='partial')].slice(0,SHADOW_ADAPT_LEVELS[level].maxRequests);
-          s.rr+=Math.max(1,chosen.length);
-          for(const [key,q] of chosen){
+          const byPartial=list=>[...list.filter(([,q])=>q.lastResult?.status==='partial'),...list.filter(([,q])=>q.lastResult?.status!=='partial')];
+          const ordered=[...byPartial(rotated.filter(([,q])=>q.priority)),...byPartial(rotated.filter(([,q])=>!q.priority))];
+          let processed=0;
+          for(const [key,q] of ordered){
+            if(processed>=SHADOW_ADAPT_LEVELS[level].maxRequests)break;
+            if(slice<=0&&!q.priority)continue;
             const p=pose(bot,q.request.requestId,tick);
             if(q.dirLevel===level&&!materialChange(q,p,tick,SHADOW_ADAPT_LEVELS[level].heartbeat))continue;
             // Reserve gate: new acquisitions wait for a fresh tick instead of
             // stacking a full re-walk onto an already-spent tick budget.
-            if(q.lastResult?.status!=='partial'&&budget.unitsLeft()<SHADOW_TICK_RESERVE_UNITS)continue;
-            processEntry(s,bot,key,q,tick);
+            // Priority entries are exempt (the shared unit cap still bounds
+            // them): the reserve is part of what starved discovery in v368.
+            if(!q.priority&&q.lastResult?.status!=='partial'&&budget.unitsLeft()<SHADOW_TICK_RESERVE_UNITS)continue;
+            if(q.priority){
+              // Guaranteed minimum slice for this entry, measured from the
+              // moment its processing starts (not from the pump start, which
+              // other bots / frontier work may already have consumed).
+              const pStart=clock();
+              budget.setTimeGate(()=>clock()-pStart<SHADOW_PRIORITY_SLICE_MS);
+              try{processEntry(s,bot,key,q,tick);}finally{budget.setTimeGate(hasTime);}
+            }else processEntry(s,bot,key,q,tick);
+            processed++;
           }
-          advanceFrontier(s,tick,hasTime);
+          s.rr+=Math.max(1,processed);
+          // SUPPLY-02: while a priority sample is unfinished (partial), the
+          // frontier scan — the pump's other large consumer — yields to it.
+          const priorityPending=items.some(([,q])=>q.priority&&q.lastResult?.status==='partial');
+          if(!priorityPending)advanceFrontier(s,tick,hasTime);
         }
       }finally{
         budget.setTimeGate(null);

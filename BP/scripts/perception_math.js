@@ -8,6 +8,13 @@ export function validPose(p) {
   return !!p && ['x','y','z'].every(k=>Number.isFinite(p.actualEye?.[k])) && Number.isFinite(p.actualYaw) && Number.isFinite(p.actualPitch) && Number.isFinite(p.appliedTick);
 }
 export function poseKey(p) { return JSON.stringify([p.actualEye?.x,p.actualEye?.y,p.actualEye?.z,p.actualYaw,p.actualPitch]); }
+// SUPPLY-02 (v0.5.369, work-v368-analysis/ANALYSIS §5-A2): exploration-direction
+// requests build their rays from the direction set (absolute pitches), never
+// from the bot's actual pitch, so a pitch-only pose change cannot change the
+// sample geometry. For those requests the pose identity excludes pitch:
+// otherwise the look sweep's pitch steps (±30°) reset every in-flight sample
+// (rayIndex back to 0) and partial continuation never accumulates.
+export function poseKeyNoPitch(p) { return JSON.stringify([p.actualEye?.x,p.actualEye?.y,p.actualEye?.z,p.actualYaw]); }
 export function inView(p, target) {
   if (!validPose(p)) return false;
   const e=p.actualEye, dx=target.x-e.x,dy=target.y-e.y,dz=target.z-e.z;

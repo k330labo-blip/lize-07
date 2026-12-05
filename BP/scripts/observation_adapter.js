@@ -1,5 +1,5 @@
 import {occlusionClass} from './observability.js';
-import {cellKey,validPose,poseKey,inView,rayCells,direction,isAir,downstreamState} from './perception_math.js';
+import {cellKey,validPose,poseKey,poseKeyNoPitch,inView,rayCells,direction,isAir,downstreamState} from './perception_math.js';
 import {createObservedSpace} from './observed_space_math.js';
 export const NON_EMERGENCY_READS_PER_TICK=256;
 export const OBSERVATION_TIMEOUT_TICKS=100;
@@ -50,6 +50,10 @@ export function createAcquisitionBudget(limit=NON_EMERGENCY_READS_PER_TICK,workL
 }
 export function createObservationAdapter({budget=createAcquisitionBudget(),space=createObservedSpace(),emit=()=>{},clock=()=>Date.now(),onRecord=()=>{}}={}){
   const requests=new Map(),generated=new WeakSet();let serial=0;
+  // SUPPLY-02 (v0.5.369): exploration-direction rays are built from the
+  // direction set, not the bot's actual pitch — pose identity for those
+  // requests ignores pitch so look-sweep pitch steps cannot reset a sample.
+  const pKey=(r,p)=>r?.target?.kind==='exploration-direction'?poseKeyNoPitch(p):poseKey(p);
   function result(r,status,tick,cost,reason){
     const pending=r.rays?.slice(r.rayIndex).map((ray,i)=>({ray:r.rayIndex+i,nextCell:ray.cells[i===0?r.cellIndex:0]||null,anchor:ray.lastAir||r.pose?.actualEye}))||[{reason:'pose-not-applied'}];
     const out={requestId:r.requestId,taskId:r.taskId,legId:r.legId,epoch:r.epoch,dimension:r.dimension,producer:r.producer,poseTick:r.pose?.appliedTick??null,sampleTick:tick,revision:r.revision,status,state:downstreamState({status}),reason:reason||null,observations:r.observations.slice(),unprocessed:pending,cost};
@@ -78,13 +82,35 @@ export function createObservationAdapter({budget=createAcquisitionBudget(),space
     applyPose(id,pose,context){
       const r=requests.get(id);
       if(!r||r.status==='cancelled'||!identity(r,context)||!validPose(pose)||pose.requestId!==id)return false;
-      if(r.pose && !r.needsPose && poseKey(r.pose)===poseKey(pose)&&r.poseRevision===r.revision)return true;
+      if(r.pose && !r.needsPose && pKey(r,r.pose)===pKey(r,pose)&&r.poseRevision===r.revision){
+        // SUPPLY-02 (v0.5.369): pitch-only refresh for exploration-direction.
+        // An in-progress (partial) sample keeps its rayIndex/cellIndex and
+        // just advances the stored pose to the newest actual pose — eye/yaw
+        // are identical here (pKey equality) and exploration rays are built
+        // from the direction set (inView is yaw-only), so the built rays
+        // stay valid and the walk resumes instead of restarting.
+        // A COMPLETED sample whose pitch actually changed falls through to
+        // the full rebuild below: the shared read cache keys on the FULL
+        // pose (pitch included, v0.5.358 contract), so the new pitch must
+        // re-walk under its own cache scope instead of replaying the result.
+        if(r.status!=='complete'||poseKey(r.pose)===poseKey(pose)){r.pose={...pose,actualEye:{...pose.actualEye}};return true;}
+      }
       release(r);r.needsPose=false;r.pose={...pose,actualEye:{...pose.actualEye}};r.poseRevision=r.revision;r.rayIndex=0;r.cellIndex=0;r.observations=[];r.last=null;r.status='unknown';r.skipped=[];r.unstored=[];
       let rays;
       if(r.target.kind==='known-position'){
         const p=r.target.point,e=pose.actualEye;
         rays=[{dir:{x:p.x-e.x,y:p.y-e.y,z:p.z-e.z},distance:Math.hypot(p.x-e.x,p.y-e.y,p.z-e.z),point:p}];
-      }else rays=(r.directions||[{yaw:pose.actualYaw,pitch:pose.actualPitch}]).map(d=>({dir:direction(d.yaw,d.pitch),distance:Math.min(64,r.distance??24)}));
+      }else{
+        // SUPPLY-02 (v0.5.369, ANALYSIS §5-B1): rotate the starting ray on each
+        // fresh pose application. A partial walk always resumes at rayIndex,
+        // but a NEW sample no longer has to start from ray 0: across poses the
+        // first-walked ray cycles through the whole set, so vertical rays
+        // leave records even when most samples end partial.
+        const dirs=r.directions||[{yaw:pose.actualYaw,pitch:pose.actualPitch}];
+        const rot=dirs.length>1?(r.poseSerial=(r.poseSerial||0)+1)%dirs.length:0;
+        const ordered=rot?[...dirs.slice(rot),...dirs.slice(0,rot)]:dirs;
+        rays=ordered.map(d=>({dir:direction(d.yaw,d.pitch),distance:Math.min(64,r.distance??24)}));
+      }
       r.rays=rays.map(ray=>{
         const endpoint=ray.point||{x:pose.actualEye.x+ray.dir.x*ray.distance,y:pose.actualEye.y+ray.dir.y*ray.distance,z:pose.actualEye.z+ray.dir.z*ray.distance};
         return {...ray,allowed:inView(pose,endpoint),cells:rayCells(pose.actualEye,ray.dir,ray.distance),lastAir:null};
@@ -96,9 +122,16 @@ export function createObservationAdapter({budget=createAcquisitionBudget(),space
       if(!r||!identity(r,context))return null;
       const start=clock();
       if(r.status==='cancelled')return r.last;
-      if(r.needsPose||!r.pose||!validPose(actualPose)||actualPose.requestId!==id||actualPose.appliedTick!==tick||poseKey(actualPose)!==poseKey(r.pose)||tick<r.pose.appliedTick){r.needsPose=true;return result(r,'unknown',tick,cost,'actual-pose-mismatch');}
+      if(r.needsPose||!r.pose||!validPose(actualPose)||actualPose.requestId!==id||actualPose.appliedTick!==tick||pKey(r,actualPose)!==pKey(r,r.pose)||tick<r.pose.appliedTick){r.needsPose=true;return result(r,'unknown',tick,cost,'actual-pose-mismatch');}
       if(r.last && (r.status==='complete'||r.status==='unknown') && r.last.reason!=='actual-pose-mismatch')return r.last;
       const air=(r.unstored||[]).filter(v=>v.kind==='air').map(v=>v.cell),surfaces=(r.unstored||[]).filter(v=>v.kind!=='air');let status='complete',reason=null;
+      // SUPPLY-02 (v0.5.369, ANALYSIS §5-C1): keep the walk order as a sequence
+      // (each ray's air cells immediately followed by the surface that ray
+      // reached). recordRay writes in sequence order, so when the write cap
+      // cuts a sample short, the boundary evidence (walls / ceiling / ore
+      // faces) survives alongside its air instead of being dropped wholesale
+      // behind ALL air cells. Unstored leftovers keep their original order.
+      const sequence=(r.unstored||[]).map(v=>({cell:v.cell,typeId:v.typeId,kind:v.kind}));
       while(r.rayIndex<r.rays.length){
         const ray=r.rays[r.rayIndex];
         if(!ray.allowed){r.skipped.push({ray:r.rayIndex,anchor:r.pose.actualEye,reason:'fov-or-distance'});r.rayIndex++;r.cellIndex=0;continue;}
@@ -111,16 +144,16 @@ export function createObservationAdapter({budget=createAcquisitionBudget(),space
           if(value===BUDGET){status='partial';reason='read-budget';break;}
           r.cellIndex++;
           if(value===null){status='unknown';reason='provider-unknown';break;}
-          if(isAir(value)){air.push(c);ray.lastAir=c;}
+          if(isAir(value)){air.push(c);sequence.push({cell:c,kind:'air'});ray.lastAir=c;}
           // Only the actually reached first surface is evidence, including partial.
-          else {surfaces.push({cell:c,typeId:value});if(occlusionClass(value)!=='transparent'){ended=true;if(ray.point&&cellKey(c)!==cellKey(ray.point)){status='unknown';reason='occluded';}break;}}
+          else {surfaces.push({cell:c,typeId:value});sequence.push({cell:c,typeId:value,kind:'surface'});if(occlusionClass(value)!=='transparent'){ended=true;if(ray.point&&cellKey(c)!==cellKey(ray.point)){status='unknown';reason='occluded';}break;}}
         }
         if(status!=='complete')break;
         ray.rangeBoundary=!ended&&!ray.point;
         r.rayIndex++;r.cellIndex=0;
       }
       const maxWrites=Math.floor(budget.unitsLeft()/WORK_UNIT.write);
-      const write=space.recordRay({air,surfaces,dimension:r.dimension,revision:r.revision,sampleTick:tick,at:clock(),source:r.producer,eye:r.pose.actualEye,protect:true,owner:r.requestId,maxWrites});budget.chargeWrites(write.confirmed);r.unstored=write.unprocessed;
+      const write=space.recordRay({air,surfaces,sequence,dimension:r.dimension,revision:r.revision,sampleTick:tick,at:clock(),source:r.producer,eye:r.pose.actualEye,protect:true,owner:r.requestId,maxWrites});budget.chargeWrites(write.confirmed);r.unstored=write.unprocessed;
       for(const item of [...air.map(cell=>({cell})),...surfaces]){const rec=space.read(r.dimension,item.cell);if(rec.state==='OBSERVED'){r.observations.push(rec);onRecord(r,rec);}}
       for(const c of r.observations)space.protect(r.dimension,c.cell,r.requestId);
       if(!r.observations.length&&status==='complete'){status='unknown';reason='no-acquisition';}

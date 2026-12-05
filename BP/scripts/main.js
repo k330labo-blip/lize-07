@@ -9162,7 +9162,7 @@ import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCra
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
-import { createCaveDiscoveryState, discoverySweepDue, noteDiscoverySweep, caveReasonCategory, caveDetectFields, CAVE_DISCOVERY_MIN_DIRECTIONS, caveClassifyHeadline, caveClassifyFields, discoveryEvalReady, noteDiscoveryEvalPending, clearDiscoveryEval } from "./cave_discovery_math.js";
+import { createCaveDiscoveryState, discoverySweepDue, noteDiscoverySweep, caveReasonCategory, caveDetectFields, CAVE_DISCOVERY_MIN_DIRECTIONS, CAVE_DISCOVERY_RAY_DISTANCE, caveClassifyHeadline, caveClassifyFields, discoveryEvalReady, noteDiscoveryEvalPending, clearDiscoveryEval } from "./cave_discovery_math.js";
 const CAVE_PROP = "lize:cave_explore";
 function caveEnabled() { try { return world.getDynamicProperty(CAVE_PROP) !== false; } catch { return true; } }
 system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => { if (id !== "lize:cave") return; const on = !/off|0|false/i.test(String(message || "")); try { world.setDynamicProperty(CAVE_PROP, on); } catch {} console.warn(`[LIZE] cave explore ${on ? "ON" : "OFF"}`); }); // /scriptevent lize:cave on|off
@@ -9328,13 +9328,28 @@ function caveObservedAt(bot, r) {
 // 依らず観測空間へ直接記録する (perception_shadow.recordFirstPerson)。読むのは
 // 対象セルそのものの typeId だけ: 自分の足元と、掘って空いたセルの壁面は正当な
 // 観測であり、視野外の空間を推測で埋めることはしない。戻り値: 記録できたセル数。
+// SUPPLY-02 (v0.5.369): 対象を足元・頭上の6近傍へ広げる (work-v368-analysis/
+// ANALYSIS §5-B2)。368 の実測では一人称記録が縦2セルしかなく、分類器 C3 の要求
+// する「高さ3の run」を作れる日常的な供給源が掘削近傍だけだった。また足元下を
+// 読まないため、床の上に立っても床鉱石が観測されなかった (ores=0 の遮断の1つ)。
+// 掘削近傍 (noteDugCellsFirstPerson) が既に行っているのと同じ形で、自分の
+// 現在列については y−1 (床) 〜 y+2 (頭上の上) と両層の水平近傍までを実読みする。
+// すべて本人の位置に隣接するセルの直接の getBlock であり、推測では埋めない。
+// 書き込みは最大で現在列10セル + extra (掘削の7セル) に bounded。
 function noteFirstPersonCells(bot, r, extra = []) {
   try {
     if (!perceptionShadow || typeof perceptionShadow.recordFirstPerson !== "function") return 0;
     const dim = bot.dimension, pos = bot.location;
     const fx = Math.floor(pos.x), fy = Math.floor(pos.y), fz = Math.floor(pos.z);
-    const targets = [{ x: fx, y: fy, z: fz }, { x: fx, y: fy + 1, z: fz }];
-    for (const c of extra) if (c && Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)) targets.push({ x: Math.floor(c.x), y: Math.floor(c.y), z: Math.floor(c.z) });
+    const targets = [], seenCells = new Set();
+    const pushCell = (x, y, z) => { const k = `${x},${y},${z}`; if (seenCells.has(k)) return; seenCells.add(k); targets.push({ x, y, z }); };
+    for (const cy of [fy, fy + 1]) {
+      pushCell(fx, cy, fz);
+      pushCell(fx + 1, cy, fz); pushCell(fx - 1, cy, fz);
+      pushCell(fx, cy + 1, fz); pushCell(fx, cy - 1, fz);
+      pushCell(fx, cy, fz + 1); pushCell(fx, cy, fz - 1);
+    }
+    for (const c of extra) if (c && Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)) pushCell(Math.floor(c.x), Math.floor(c.y), Math.floor(c.z));
     const cells = [];
     for (const c of targets) {
       let t = null;
@@ -9394,7 +9409,7 @@ function tickCaveDiscoverySweep(bot, r, now) {
     return false;
   }
   try { if (!caveEnabled()) return false; } catch { return false; }
-  if (typeof shadowObserve === "function") shadowObserve(bot, "cave-discovery", { legacyAccepted: true, minDirections: CAVE_DISCOVERY_MIN_DIRECTIONS });
+  if (typeof shadowObserve === "function") shadowObserve(bot, "cave-discovery", { legacyAccepted: true, minDirections: CAVE_DISCOVERY_MIN_DIRECTIONS, distance: CAVE_DISCOVERY_RAY_DISTANCE, priority: true }); // SUPPLY-02 (v0.5.369): 発見光線の距離短縮 (A3) と時間クレジットの優先配分 (A1)
   if (!r.caveDisc) r.caveDisc = createCaveDiscoveryState();
   const pos = bot.location;
   const due = discoverySweepDue(r.caveDisc, { now, x: pos.x, y: pos.y, z: pos.z });
@@ -9479,7 +9494,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // 分類器に材料を渡せないまま origin_unknown で空転した。
   let fpCells = 0;
   if (typeof noteFirstPersonCells === "function") { try { fpCells = noteFirstPersonCells(bot, r) || 0; } catch {} }
-  if (typeof shadowObserve === "function") shadowObserve(bot, "cave-session", { legacyAccepted: true });
+  if (typeof shadowObserve === "function") shadowObserve(bot, "cave-session", { legacyAccepted: true, minDirections: CAVE_DISCOVERY_MIN_DIRECTIONS, distance: CAVE_DISCOVERY_RAY_DISTANCE, priority: true }); // SUPPLY-02 (v0.5.369): 探索フェーズの再評価も同じ供給に依存するため、発見用と同じ方向下限・距離・優先を持たせる (ANALYSIS §5-B3。従来は下限なしでレベル3では水平1本だけだった)
   const found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) });
   // CAVE-DISCOVERY-01 (v0.5.366): 発見評価が実際に走った以上、坑道掘り attempt が積んだ
   // 戦略0 のゼロは「試してもいないのに尽きた」分なので消す (M3: ANALYSIS §7-4)。

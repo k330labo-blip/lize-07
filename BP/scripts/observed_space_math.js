@@ -68,9 +68,20 @@ export function createObservedSpace({maxCells=SPACE_MAX_CELLS,maxBytes=SPACE_MAX
     put, cells, protect,release,createFrontierScan,
     read(d,p){return cells.get(key(d,p))||{state:'UNKNOWN',reason:'unobserved-or-evicted',observedAt:null,lastConfirmedAt:null,source:null,dimension:d,revision:null,cell:p};},
     stats(){return {cells:cells.size,bytes,maxCells,maxBytes,version};},
-    recordRay({air=[],surfaces=[],dimension,revision,sampleTick,at=0,source,eye,protect:keep=false,owner='external',maxWrites=Infinity}){
+    recordRay({air=[],surfaces=[],sequence=null,dimension,revision,sampleTick,at=0,source,eye,protect:keep=false,owner='external',maxWrites=Infinity}){
       let added=0,airAdded=0,surfaceAdded=0,confirmed=0,partial=false;const unprocessed=[];
-      for(const item of [...air.map(cell=>({cell,typeId:'minecraft:air',kind:'air'})),...surfaces.map(s=>({...s,kind:'surface'}))]){
+      // SUPPLY-02 (v0.5.369, ANALYSIS §5-C1): when the caller supplies a
+      // sequence (walk order: each ray's air cells followed by the surface
+      // that ray reached), write in exactly that order. The legacy flat form
+      // wrote ALL air before ANY surface, so a write cap cut surfaces first —
+      // the boundary evidence (ceiling for C1, rock for C6, ore faces for
+      // attribution) was exactly what got dropped. Without a sequence the
+      // legacy air-then-surfaces order is kept (first-person writes are
+      // caller-bounded and never capped, so order is immaterial there).
+      const items=Array.isArray(sequence)
+        ? sequence.map(it=>it&&it.kind==='air'?{cell:it.cell,typeId:'minecraft:air',kind:'air'}:(it&&typeof it.typeId==='string'?{cell:it.cell,typeId:it.typeId,kind:'surface'}:null)).filter(it=>it&&it.cell&&Number.isFinite(it.cell.x)&&Number.isFinite(it.cell.y)&&Number.isFinite(it.cell.z))
+        : [...air.map(cell=>({cell,typeId:'minecraft:air',kind:'air'})),...surfaces.map(s=>({...s,kind:'surface'}))];
+      for(const item of items){
         if(confirmed>=maxWrites){partial=true;unprocessed.push({...item,reason:'work-budget'});continue;}
         const old=cells.get(key(dimension,item.cell));
         const rec={...item,observedAt:old?.observedAt??at,lastConfirmedAt:at,sampleTick,source,state:'OBSERVED',dimension,revision,eye:{...eye}};

@@ -14,10 +14,27 @@
 //       ログから追えなかった。cave:skip の EV に理由フィールドが無かった件も同じ。
 
 // 発見専用リクエストの方向の下限 ([yawOffsetDeg, pitchDeg]。perception_shadow の
-// SHADOW_ADAPT_LEVELS と同じ形式)。レベル1 の5方向 (前・左右45°・上下35°) を
-// 下限とし、レベル2/3 (3方向/1方向) でもこの十字は確保する。FOV 120° の内側に
-// 収まる範囲だけを使う (範囲外の光線は adapter が fov-or-distance で捨てる)。
-export const CAVE_DISCOVERY_MIN_DIRECTIONS = [[0, 0], [-45, 0], [45, 0], [0, -35], [0, 35]];
+// SHADOW_ADAPT_LEVELS と同じ形式)。レベル2/3 (3方向/1方向) でもこの十字は確保する。
+// FOV 120° の内側に収まる範囲だけを使う (範囲外の光線は adapter が fov-or-distance で捨てる)。
+//
+// SUPPLY-02 (v0.5.369): work-v368-analysis/ANALYSIS §5-B1。368 の実測では、
+// (a) 垂直光線 (±35°) が配列の最後 (index 3, 4) にあり、サンプルの大半が
+//     壁時計クレジット枯渇の partial で終わるため事実上発射されなかった
+// (b) ±35° は斜率 tan35°≈0.70 が緩く、1本の光線が同じ列に留まるのは約1.4セルで
+//     高さ3の run (分類器 C3 の要求) を作りにくい
+// → ±65° (斜率 tan65°≈2.14、同じ列に約3セル留まる) を加え、垂直光線を水平光線と
+// 交互に並べる (index 1=急上、3=急下)。partial で歩行が途中で切れても、最初の
+// 数本の中に上下方向が必ず含まれる。±35° は中間の斜めとして末尾に残す。
+export const CAVE_DISCOVERY_MIN_DIRECTIONS = [[0, 0], [0, -65], [-45, 0], [0, 65], [45, 0], [0, -35], [0, 35]];
+
+// SUPPLY-02 (v0.5.369): 発見用光線の距離 (ANALYSIS §5-A3)。従来は全リクエスト
+// 共通の 24 で、1本の水平光線の完走に最大で読み24回×単価8 + DDA + 書き込みが
+// 要り、レベル3 (作業上限 512/tick) では5方向の下限セットすら1 tick で歩き
+// 切れず、partial の継続も pose リセットで潰れていた。16 なら1本あたり最大で
+// 読み16回 ≈ 144 単位に収まり、下限7方向でも約3 tick の継続で完走できる。
+// 分類器の走査半径 (scanR=24) とは独立に決める (発見の材料集めが目的で、
+// 区画の評価範囲は分類器側が別に持つ)。
+export const CAVE_DISCOVERY_RAY_DISTANCE = 16;
 
 // 見回しの節目 (校正値)。段の完了に相当する動きを「高さの低下・水平移動・時間」で近似する:
 //   DROP: 螺旋1段 (1〜2段分) 沈むごとに1回。DRIFT: 坑道を掘り進む水平移動。
@@ -132,9 +149,20 @@ export function caveClassifyHeadline(comp) {
 }
 
 // 区画の分類内訳を EV フィールドへ (c1〜c6 は T/F/U、ラベルは多軸のまま)。
+// SUPPLY-02 (v0.5.369, ANALYSIS §5-D2): 区画の y 範囲 (yMin/yMax) も載せる。
+// 368 の分析では cave:skip EV に span しか無く「どの層のシートか」が推定でしか
+// 追えなかった。区画のセル集合から直接数える (分類器の規則は変えない)。
 export function caveClassifyFields(comp) {
   if (!comp || !comp.labels || !comp.conditions) return { classify: null };
   const cs = comp.conditions;
+  let yMin = null, yMax = null;
+  if (Array.isArray(comp.cells)) {
+    for (const c of comp.cells) {
+      if (!c || !Number.isFinite(c.y)) continue;
+      if (yMin === null || c.y < yMin) yMin = c.y;
+      if (yMax === null || c.y > yMax) yMax = c.y;
+    }
+  }
   return {
     classify: comp.labels.target,
     clsReason: comp.labels.reason || null,
@@ -143,6 +171,7 @@ export function caveClassifyFields(comp) {
     c1: cs.C1.v, c2: cs.C2.v, c3: cs.C3.v, c4: cs.C4.v, c5: cs.C5.v, c6: cs.C6.v,
     depth: Number.isFinite(comp.depth) ? comp.depth : null,
     host: comp.host != null ? comp.host : null,
+    yMin, yMax,
   };
 }
 
