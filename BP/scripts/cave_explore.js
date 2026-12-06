@@ -28,6 +28,21 @@ export const isOreId = (id) => !!id && (/_ore$/.test(id) || id === "minecraft:an
 const N6 = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 const key = (x, y, z) => `${x},${y},${z}`;
 
+// ORE-ATTR-01 (v0.5.379, work-v378-cert-analysis/ANALYSIS §3 原因1): 鉱石の登録。
+// 365 修正1 は「露出面 (via) の空気セルが非 own のときだけ登録」としたが、床鉱石の
+// 露出面は真上の1セルしか無く、入洞時の歩行・掘削で own に落ちて永遠に登録できなかった
+// (77 run で帰属した床鉄は 24 個中 1 個)。登録は via の own/非 own を問わず行い、
+// レコードに via と viaOwn を残す。同じ鉱石が非 own の空気にも露出している場合は
+// 非 own の via を優先する (帰属の従来動作を保つ)。
+// D3 決定 (2026-12-05): 自分の坑道の壁に自然に露出して観測できた天然鉱石は取ってよい。
+// 365 で own 限定を入れた理由 (s363-a a00: 坑道脇の鉱石がエピソードを塞いだ) への配慮は、
+// 帰属先を「隣接する自然区画 (接続口)」に限ること (detectCaveClassified) と、直接目標化が
+// 注文対象種に限られること (ORE-DIRECT-01) で担保する。
+function registerOre(ores, k, n, id, c, own) {
+  const prev = ores.get(k);
+  if (!prev || (prev.viaOwn && !own)) ores.set(k, { ...n, typeId: id, via: { x: c.x, y: c.y, z: c.z }, viaOwn: !!own });
+}
+
 // 今いる場所から空気のつながりをたどり、洞窟かどうかを判定する。
 //   ignore: 自分で掘った坑道・螺旋のセル (Set "x,y,z")。これらは洞窟の空気に数えない (たどる道としては通る)。
 //   戻り値: { cave, air, span, ores:[{x,y,z,typeId}], lava, water, sky, frontier:[{x,y,z}], why }
@@ -148,11 +163,9 @@ export function detectCaveObserved(observedAt, origin, { ignore = null, blocked 
       if (id == null) { const isBlocked = blocked && blocked.has(key(c.x, c.y, c.z)); if (!own) setFr(c, isBlocked ? "blocked" : "unvisited", isBlocked ? "marked_blocked" : "unobserved_neighbour"); continue; }
       if (isAir(id)) { seen.add(k); q.push(n); continue; }
       if (/lava/.test(id)) lava++; else if (/water/.test(id)) water++;
-      // CAVE-YIELD-01 修正1 (v0.5.365): 鉱石の登録は「洞窟側 (非 own) の空気に露出している」場合だけ。
-      // 自分の坑道・階段セル (own) に隣接するだけの鉱石は坑道掘り leg の機会集合に属し、洞窟の完遂条件
-      // (統合設計 §2.4「観測済みの露出鉱石の取り尽くし」) には数えない。s363-a a00: 坑道脇の岩盤内の
-      // 石炭が洞窟の目標に選ばれ、エピソード全体を塞いだ。via は露出している空気セル (到達可能性の材料)。
-      if (isOreId(id) && !own && !ores.has(k)) ores.set(k, { ...n, typeId: id, via: { x: c.x, y: c.y, z: c.z } });
+      // (旧 CAVE-YIELD-01 修正1 v0.5.365: own 隣接の鉱石は登録しない → ORE-ATTR-01 で廃止。via は露出している空気セル = 到達可能性の材料)
+      // ORE-ATTR-01 (v0.5.379): 登録は via の own/非 own を問わない (viaOwn を残す)。
+      if (isOreId(id)) registerOre(ores, k, n, id, c, own);
     }
     if (!own && c.y > o.y + 6) {
       // 列の分類 (CAVE-YIELD-01 修正4, v0.5.365): 上 12 セルが全て観測済み空気 = 開けている証拠 (sky) /
@@ -178,7 +191,10 @@ export function detectCaveObserved(observedAt, origin, { ignore = null, blocked 
   // 入洞の根拠不足として棄却する (「洞窟が無い」とは言わない。UNKNOWN ≠ ABSENT)。
   else if (skyUnknown > sky && skyCeil * 2 < skyCols) { cave = false; why = `sky_unknown unknown=${skyUnknown} open=${sky} ceil=${skyCeil} cols=${skyCols}`; }
   const exhausted = !truncated && frontier.every((f) => f.state === "blocked");
-  return { cave, why, air, span: spans, ores: [...ores.values()], lava, water, sky, skyCeil, skyUnknown, skyCols, frontier, truncated, exhausted };
+  // VIS-379 (v0.5.379): 登録しなかった鉱石のカウント。ORE-ATTR-01 の後は own 理由の登録漏れは
+  // 無い (oreMiss.own は常に 0 = 規則の実施記録)。oreViaOwn は own 隣接のみで登録した鉱石数。
+  let oreViaOwn = 0; for (const ore of ores.values()) if (ore.viaOwn) oreViaOwn++;
+  return { cave, why, air, span: spans, ores: [...ores.values()], lava, water, sky, skyCeil, skyUnknown, skyCols, frontier, truncated, exhausted, oreMiss: { own: 0, other: 0 }, oreViaOwn };
 }
 
 // 洞窟の終了判定 (段階3): 時計と範囲ではなく「frontier 枯渇 + 露出鉱石の取り尽くし」。
@@ -275,7 +291,7 @@ const isArtificial = (id) => !!id && (ARTIFICIAL_IDS.has(id) || /(_planks|_fence
 //   (同一性キー・nearOrigin・偵察ゲートの材料。詳細は集計部の PORTAL-ID コメント)。
 export function detectCaveClassified(observedAt, origin, { ignore = null, blocked = null, scanMax = CAVE.SCAN_MAX, scanR = CAVE.SCAN_R, ownKnown = null } = {}) {
   const o = { x: Math.floor(origin.x), y: Math.floor(origin.y), z: Math.floor(origin.z) };
-  const empty = { compartments: [], originComp: null, originOwn: false, ownCells: 0, truncated: false, ores: [], frontier: [] };
+  const empty = { compartments: [], originComp: null, originOwn: false, ownCells: 0, truncated: false, ores: [], frontier: [], oreMiss: { own: 0, noComp: 0, other: 0 }, oreRegistered: 0, oreViaOwn: 0 };
   const startId = observedAt(o.x, o.y, o.z);
   if (startId == null || !isAir(startId)) return empty;
   const hasOwnHistory = ownKnown != null ? !!ownKnown : !!(ignore && ignore.size > 0);
@@ -305,8 +321,8 @@ export function detectCaveClassified(observedAt, origin, { ignore = null, blocke
       const adjMap = /lava/.test(id) ? lavaAdj : /water/.test(id) ? waterAdj : solidAdj;
       let rec = adjMap.get(k); if (!rec) { rec = { x: n.x, y: n.y, z: n.z, typeId: id, air: new Set() }; adjMap.set(k, rec); }
       rec.air.add(ck);
-      // 鉱石登録は 365 修正1 と同じ規則 (非 own の空気に露出しているものだけ、via 付き)
-      if (isOreId(id) && !own && !ores.has(k)) ores.set(k, { ...n, typeId: id, via: { x: c.x, y: c.y, z: c.z } });
+      // ORE-ATTR-01 (v0.5.379): 登録は via の own/非 own を問わない (via と viaOwn を残す)。帰属 (comp.ores) は下の区画集計で決める
+      if (isOreId(id)) registerOre(ores, k, n, id, c, own);
     }
   }
   const truncated = q.length > 0;
@@ -446,7 +462,11 @@ export function detectCaveClassified(observedAt, origin, { ignore = null, blocke
     let spread = 0; for (const h of hostCells) for (const h2 of hostCells) spread = Math.max(spread, Math.hypot(h.x - h2.x, h.y - h2.y, h.z - h2.z));
     comp.host = hostCells.length; comp.hostSpread = spread; comp.boundary = boundarySet.size; comp.artificial = artificial;
     // 鉱石と frontier の帰属 (via / frontier セルの属する区画)
-    comp.ores = [...ores.values()].filter((ore) => cellSet.has(key(ore.via.x, ore.via.y, ore.via.z)));
+    // ORE-ATTR-01 (v0.5.379): 帰属規則。(1) via が区画の cellSet に入る → 帰属 (従来どおり)。
+    // (2) via が own セルでも、その own セルが当該区画のセルと6近傍で接している (接続口) → その区画へ帰属。
+    // 区画分類 (非 own セルだけの連結成分・C1〜C6・C2) は一切変えない: 坑道が自然区画になることはなく、
+    // 鉱石の帰属先が「隣接する自然区画」に限られるだけである (D3 決定の経緯は registerOre のコメント)。
+    comp.ores = [...ores.values()].filter((ore) => cellSet.has(key(ore.via.x, ore.via.y, ore.via.z)) || (ore.viaOwn && N6.some(([dx, dy, dz]) => cellSet.has(key(ore.via.x + dx, ore.via.y + dy, ore.via.z + dz)))));
     comp.frontier = frontierAll.filter((f) => cellSet.has(key(f.x, f.y, f.z)));
     comp.truncated = false; // 区画内の未取得は frontier の acquisition-incomplete が担う
     // --- C1〜C6 の3値評価 ---
@@ -487,7 +507,20 @@ export function detectCaveClassified(observedAt, origin, { ignore = null, blocke
     comp.why = comp.cave ? "ok" : `classify ${target}${reason ? ` ${reason}` : ""}`;
   }
   let ownCount = 0; for (const g of ownGroups) ownCount += g.length;
-  return { compartments: comps, originComp, originOwn: !!(originCell && originCell.own), ownCells: ownCount, truncated, ores: [...ores.values()], frontier: frontierAll };
+  // VIS-379 (v0.5.379, ANALYSIS §7): 帰属しなかった鉱石の理由別カウント。
+  //   own    = via が own で、接続口帰属も付かなかった
+  //   noComp = via が非 own なのにどの自然区画にも属さなかった
+  //   other  = その他 (via セルが今回の BFS の空気セルに無い等)
+  const attributed = new Set(); for (const comp of comps) for (const ore of comp.ores) attributed.add(key(ore.x, ore.y, ore.z));
+  const oreMiss = { own: 0, noComp: 0, other: 0 }; let oreViaOwn = 0;
+  for (const ore of ores.values()) {
+    if (ore.viaOwn) oreViaOwn++;
+    if (attributed.has(key(ore.x, ore.y, ore.z))) continue;
+    if (ore.viaOwn) oreMiss.own++;
+    else if (cells.has(key(ore.via.x, ore.via.y, ore.via.z))) oreMiss.noComp++;
+    else oreMiss.other++;
+  }
+  return { compartments: comps, originComp, originOwn: !!(originCell && originCell.own), ownCells: ownCount, truncated, ores: [...ores.values()], frontier: frontierAll, oreMiss, oreRegistered: ores.size, oreViaOwn };
 }
 
 // 分類結果から、指定セルを含む区画 → そのセルに隣接する区画 (空気の大きい順) の順で1つ選ぶ。
@@ -663,6 +696,76 @@ export function cavePortalGoalDue(cs, comp, feet, anchorCell) {
   const ak = `${Math.floor(anchorCell.x)},${Math.floor(anchorCell.y)},${Math.floor(anchorCell.z)}`;
   if (cs.blocked && cs.blocked[ak]) return { due: false, inside: false };
   return { due: true, inside: false };
+}
+
+// ===== ORE-DIRECT-01 / DISCOVER-ALWAYS-01 / COLLECT-WORK-01 (v0.5.379, work-v378-cert-analysis/ANALYSIS §3 原因2・原因5) =====
+
+// ORE-DIRECT-01: 見えた注文対象種の鉱石を、区画認定 (labels.target === "target") を待たずに
+// 直接の作業目標にするための抽出 (純粋)。認定 (cave:found) の代替ではなく追加の入口である。
+//   ores: 検出器が登録した観測済みの露出鉱石 (via 付き)。観測空間に無い鉱石・隠れた鉱石は
+//         検出器が返さないので、ここへ入る時点で知覚原則は満たされている。
+//   want(typeId): 現在の注文の対象種 (caveWantOre)。 banned(o): 外した鉱石 (workBan / st.skip) なら true。
+// 対象外の鉱石・外した鉱石は返さない。距離の近い順。
+export function caveDirectOres(ores, want, { banned = null, pos = null } = {}) {
+  const out = [];
+  for (const o of ores || []) {
+    if (!o || !isOreId(o.typeId) || !want(o.typeId)) continue;
+    if (banned && banned(o)) continue;
+    const d = pos ? Math.hypot(o.x + 0.5 - pos.x, o.y + 0.5 - pos.y, o.z + 0.5 - pos.z) : 0;
+    out.push({ ...o, d });
+  }
+  return out.sort((a, b) => a.d - b.d);
+}
+
+// ORE-DIRECT-01: 直接目標化したエピソードの探索フェーズで、検出結果 (found) へ直接目標の鉱石を
+// 足す (純粋・非破壊)。観測空間で今も鉱石として読めるセルだけを足し (読めない・鉱石でなくなった
+// セルは足さない)、st.skip の鉱石は足さない。足された鉱石は nextGoalObserved が通常の鉱石として
+// 最優先 (frontier より先) で選ぶ。
+export function caveMergeDirectOres(found, direct, observedAt, want, skip = {}) {
+  if (!found || !Array.isArray(direct) || !direct.length) return found;
+  const have = new Set((found.ores || []).map((o) => key(o.x, o.y, o.z)));
+  const add = [];
+  for (const o of direct) {
+    const k = key(o.x, o.y, o.z);
+    if (have.has(k) || skip[k] || !want(o.typeId)) continue;
+    const id = observedAt(o.x, o.y, o.z);
+    if (id == null || !isOreId(id) || !want(id)) continue;
+    add.push({ x: o.x, y: o.y, z: o.z, typeId: id, via: o.via || null, viaOwn: !!o.viaOwn, direct: true }); have.add(k);
+  }
+  return add.length ? { ...found, ores: [...(found.ores || []), ...add] } : found;
+}
+
+// DISCOVER-ALWAYS-01: 発見評価の常時駆動の要否 (純粋)。caveGate (tickCaveSession) が評価を
+// 回している間はそちらに任せ (gateAt が RESCAN_MS 以内)、接近試行が leg を占有して gate に
+// 届かない間だけ、評価 (読み取り専用・deferEntry) を RESCAN 間隔で駆動する。
+// 評価の実行条件 (RESCAN_MS・caveCoolUntil・caveEnabled) は従来どおり。
+export function caveDiscoverDriveDue(s, now) {
+  if (!s || !s.sessionActive) return { due: false, why: "no_session" };
+  if (s.strategy !== 0) return { due: false, why: "not_cave_strategy" };
+  if (!s.enabled) return { due: false, why: "disabled" };
+  if (s.hasEpisode) return { due: false, why: "episode_open" };
+  if (now - (s.gateAt || 0) < CAVE.RESCAN_MS) return { due: false, why: "gate_running" };
+  if (now - (s.scanAt || 0) < CAVE.RESCAN_MS) return { due: false, why: "rescan_wait" };
+  if (now < (s.coolUntil || 0)) return { due: false, why: "cooling" };
+  return { due: true, why: "gate_starved" };
+}
+
+// COLLECT-WORK-01: 作業機械が鉱石目標のセルを掘り終えた事実の記録 (純粋)。目標が鉱石で、
+// 掘られたセルが目標セルと一致し、種別も一致する場合だけ事実を返す (一致しなければ null)。
+export function caveCollectFactFor(goal, cell, typeId, now) {
+  if (!goal || goal.kind !== "ore" || !goal.cell || !cell) return null;
+  if (goal.cell.x !== cell.x || goal.cell.y !== cell.y || goal.cell.z !== cell.z) return null;
+  if (goal.typeId && typeId && goal.typeId !== typeId) return null;
+  return { cell: { x: cell.x, y: cell.y, z: cell.z }, typeId: typeId || goal.typeId || null, at: now };
+}
+export const CAVE_COLLECT_FACT_MS = 120000; // 事実の有効期間。古い事実で別の機会の目標を数えない
+// collect 判定 (純粋): 従来の再観測 (observedId が鉱石でなくなった) に加えて、作業完了の事実でも
+// 回収と判定する。事実の消費 (null へ戻す) は呼び出し側が、collect 発火と同時に行う (二重に数えない)。
+export function caveCollectCheck(goal, fact, observedId, now) {
+  if (!goal || goal.kind !== "ore" || !goal.cell) return { collect: false, via: null };
+  if (observedId != null && !isOreId(observedId)) return { collect: true, via: "observed" };
+  if (fact && fact.cell && fact.cell.x === goal.cell.x && fact.cell.y === goal.cell.y && fact.cell.z === goal.cell.z && now - (fact.at || 0) <= CAVE_COLLECT_FACT_MS) return { collect: true, via: "work" };
+  return { collect: false, via: null };
 }
 
 // たいまつを作る量: 64 本まで。石炭 (無ければ木炭) 1 + 棒 1 で 4 本。棒は板材 2 で 4 本。
