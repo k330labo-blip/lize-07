@@ -359,6 +359,7 @@ export function createBodyManager(gt, mc, hooks) {
     const safety = !!(r.liquidEscape || r.waterExit);
     const navLease = (key) => leases.gate(r, { owner: "nav", channel: "navigate", requestKey: key, now, force: safety, reason: "preempted:safety" });
     const denied = (g) => { r.simMove = { status: "moving", leaseDenied: g.holder || true }; return "moving"; }; // 呼び出し側 (main の移動 tick) は従来の戻り値の語彙だけを受ける。拒否は EV に残る
+    const approachHeldNow = () => { try { return hooks.approachHeld?.(r) === true; } catch { return false; } }; // NAV-YIELD-01 (v0.5.378): main が渡す述語 (接近スロットを接近核が保持中か)
     if (r.structureBoat) {
       if (!r.structureBoat.dive) { const g = navLease("boat"); if (g.ok) stop(body); }
       r.simMove = { status: "sailing" };
@@ -391,6 +392,11 @@ export function createBodyManager(gt, mc, hooks) {
       return "moving";
     }
     body.floatEscape = null;
+    // NAV-YIELD-01 (v0.5.378, 移動1本化の調停欠落の修正): 接近スロットを接近核が保持している間、nav は譲る (gate せず、この tick は移動指令を出さない)。
+    //   旧形は nav が移動 tick (2 tick) ごとに gate して使用権の lastAt を更新し続け、ttl (4 tick) が失効しないため、脳 tick (20 tick) ごとにしか
+    //   gate できない接近核が毎回 held_by_other で弾かれていた (s377-a: approach:lease_conflict の 95.9% が nav → approach の実拒否。接近核は自分の指令を身体へほぼ出せなかった)。
+    //   安全系 (safety) は従来どおり navLease の force で奪う (この譲りは安全系より前に置かない)。
+    if (!safety && approachHeldNow()) { r.simMove = { status: "moving", approachYield: true }; return "moving"; }
     const idleNoop = navAtGoal(r, pos, r.target) && !body.goalKey && !body.waypoint; // 目標に着いていて何も走っていない: 発行する指令が無いので使用権は要らない
     if (!idleNoop) { const g = navLease(r.target ? cellKey(r.target) : ""); if (!g.ok) return denied(g); }
     opts.doors(bot, r, pos, body.goalKey === cellKey(r.target) ? body.waypoint || r.target : r.target);

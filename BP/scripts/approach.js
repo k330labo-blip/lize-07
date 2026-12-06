@@ -148,6 +148,19 @@ export function createApproach(hooks = {}) {
   const peek = (r) => { const s = slots.get(r); return s ? (s.active ? { status: s.active.suspended ? STATUS.SUSPENDED : STATUS.RUNNING, requestId: s.active.req.requestId } : s.result) : null; };
   const stats = (r) => { const s = slots.get(r); return s ? { ...s.stats, failures: [...s.memory.values()].reduce((n, m) => n + m.size, 0) } : null; };
 
+  // ---- 使用権待ちの可視化 (v0.5.378) ---------------------------------------
+  // 拒否は拒否側 (body_lease の approach:lease_conflict) にしか残らず、要求側が飢餓していることが見えなかった
+  // (s377-a では lease_denied の WAITING が要求側の EV なしに続いた)。WAITING(lease_denied) が続く間、
+  // 要求側の EV (approach:lease_waiting) を初回と一定間隔で出す。gate が通ったら待ちは畳む (次の飢餓は初回から数える)。
+  const LEASE_WAIT_EV_MS = 20000;
+  function noteLeaseWait(r, a, holder) {
+    const w = a.leaseWait || (a.leaseWait = { since: a.nowMs, evAt: null });
+    if (w.evAt == null || a.nowMs - w.evAt >= LEASE_WAIT_EV_MS) {
+      w.evAt = a.nowMs;
+      evOut(r, "lease_waiting", a.req.ownerId, { requestId: a.req.requestId, target: a.tk, holder: holder ?? null, waitedMs: a.nowMs - w.since });
+    }
+  }
+
   // ---- 進捗 --------------------------------------------------------------
   function progress(r, a, kind, f = {}) {
     a.lastProgressAt = a.nowMs;
@@ -339,8 +352,8 @@ export function createApproach(hooks = {}) {
     let token = null;
     if (lease) {
       const g = lease.gate(r, { owner: OWNER, channel: "approach", requestKey: String(a.req.requestId), opKey: opKeyOf(op), now: ctx.tick ?? 0 });
-      if (!g.ok) return markWait("lease_denied", { retryCondition: "lease_free", detail: { holder: g.holder } });
-      token = g.token;
+      if (!g.ok) { noteLeaseWait(r, a, g.holder); return markWait("lease_denied", { retryCondition: "lease_free", detail: { holder: g.holder } }); }
+      token = g.token; a.leaseWait = null;
     }
     const o = { token, lease: token, now: ctx.tick ?? 0, owner: OWNER, requestKey: String(a.req.requestId) };
     const body = ctx.body;
@@ -373,7 +386,7 @@ export function createApproach(hooks = {}) {
     } else res = body.walkTo(dest, o);
     res = res || { status: "failed", reason: "no_result" };
     if (res.status === "walking" || res.status === "pending") {
-      if (res.denied) return markWait("lease_denied", { detail: { holder: res.holder } });
+      if (res.denied) { noteLeaseWait(r, a, res.holder); return markWait("lease_denied", { detail: { holder: res.holder } }); }
       return result(a, STATUS.RUNNING, { plan: { kind: plan.kind, idx: a.opIdx, of: a.ops.length, doing: op.method } });
     }
     if (res.status === "arrived") {

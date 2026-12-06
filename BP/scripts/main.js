@@ -2242,7 +2242,7 @@ function clearPathAhead(bot, r, blocked) {
   }
 }
 // v0.4.70: 体 (模擬プレイヤー) の管理
-const bodies = approachObserveBodies(createBodyManager(mcGametest, mcServer, { leaseEv: approachEv, countEvent: where => eventLog.ev(where), noteFail: (bot, where, err, opts) => noteFail(bot, where, err, opts) }));
+const bodies = approachObserveBodies(createBodyManager(mcGametest, mcServer, { leaseEv: approachEv, countEvent: where => eventLog.ev(where), noteFail: (bot, where, err, opts) => noteFail(bot, where, err, opts), approachHeld: (r) => { try { const h = caveAp().holderOf(r); return !!h && h.state === "active"; } catch { return false; } } })); // NAV-YIELD-01 (v0.5.378): 接近スロットの保持を body_sim の navigate 経路へ述語で渡す (保持中は nav が譲る)
 if (!bodies.available) console.warn("[LIZE] SIMMOVE unavailable. Surface movement stopped. Enable Beta APIs.");
 system.run(() => bodies.cleanup());
 system.runInterval(() => bodies.cleanup(), 100);
