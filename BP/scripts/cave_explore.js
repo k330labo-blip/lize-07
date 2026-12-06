@@ -593,6 +593,78 @@ export function caveGiveUpAbortDue(giveUps) {
   return (giveUps | 0) >= CAVE_GIVEUP_ABORT.MAX;
 }
 
+// ===== ANCHOR-ENTRY-01 / DEFER-CAP-01 (v0.5.376, work-v374-goal/ANALYSIS §6): 認定区画への入洞の固定と、作業保留の上限 =====
+// s374-b の根本問題: 「認定した区画へ入りに行く」動作が仕組みに無かった。
+//   (1) 発見評価は鉱石のある区画を15回認定したが、全て entry_deferred_work
+//       (作業中) で保留され、保留に上限も区画ごとの記録も無かった。保留の間に
+//       通常 leg の出口規則が Bot を地表へ運び去った。
+//   (2) 作業が空いた最初の評価で入洞が成立した先は、Bot の現在位置 (入口セル)
+//       の周囲から選ばれた別の区画 (自分の掘り上がり縦坑、鉱石なし) だった。
+//       探索側の区画選択が入口セル基準のため、認定候補と入洞区画が別物になる。
+// 対処は3点: (a) 認定候補の同一性 (371 で安定化した錨セル) を保持し、入洞と
+// 探索側の区画選択を錨で行う。Bot が区画の外にいる間は、最初の目標を接続口
+// (錨セル) への移動にする。(b) mTarget が認定区画内にある場合は作業保留を
+// 続けず、セッションがその作業を引き継いで入洞する (375 の経路保護
+// SESSION-GOAL-GUARD-01 と同じ契約: セッションの鉱石目標は通常の作業経路で
+// 掘る)。(c) mTarget が区画内に無い場合の保留にも区画単位の上限を設け、
+// 上限後は候補を明示的に見送る (無限保留にしない)。
+//
+// 保留の種類の整理 (373 の ENTRY-HOLD-01 との役割分担):
+//   - entry_deferred_target (373): mTarget が区画内にあるが作業が「まだ無い」
+//     隙間の保留。作業の生成を待つ。上限 15 秒 (CAVE_ENTRY_HOLD.MS)。
+//   - entry_deferred_work (366): 作業が「ある」間の保留。376 で上限と引き継ぎ
+//     を追加した: mTarget が区画内なら保留せず引き継ぎ (handover)、区画外なら
+//     下記の上限で見送る。
+//   - 偵察の窓 (370) と EPISODE-GRACE (373) は保留ではなく観測・判定の猶予で、
+//     ここでは触らない。
+export const CAVE_ENTRY_DEFER = {
+  // 回数の上限 10: 371-c で観測の蓄積に有益だった保留の窓は6回だった。10 は
+  // その窓に余裕を持たせた上限で、これを超えて同じ区画を保留し続けるのは
+  // 「作業が終われば入る」前提が崩れている形 (374-b では15回続いた)。
+  MAX: 10,
+  // 時間の上限 45 秒: UNREACH-ABORT-01 の「約45〜50秒・進捗ゼロで位置の
+  // 問題と判定する」と同桁、ENTRY-HOLD (15秒) の3倍。強制評価 (見回し完了後
+  // の評価保証) で回数だけが速く積み上がる場合に備え、回数と時間の両方で縛る。
+  MS: 45000,
+};
+
+// 作業保留 (entry_deferred_work) の区画単位の判定 (純粋)。state は呼び出し側が
+// 保持する {key, count, since} (キー違い・未保持なら null)。戻り値:
+//   start: 新しい区画の保留を始める (count=1 で state を作る)
+//   continue: 保留を続ける (count を state へ書き戻す)
+//   cap: 上限に達した (呼び出し側は候補を明示的に見送り、state を消す)
+//   untracked: キーが無く数えられない (従来どおり保留だけする)
+export function caveEntryDeferDecision(state, key, now) {
+  if (!key) return { defer: true, action: "untracked", count: 0 };
+  if (!state || state.key !== key) return { defer: true, action: "start", count: 1 };
+  const count = (state.count || 0) + 1;
+  if (count > CAVE_ENTRY_DEFER.MAX || now - (state.since || now) >= CAVE_ENTRY_DEFER.MS) return { defer: false, action: "cap", count };
+  return { defer: true, action: "continue", count };
+}
+
+// 錨セルを含む区画だけを選ぶ (純粋)。selectCompartment の隣接フォールバックは
+// 使わない: 錨が今回の分類で未観測の時、隣の別区画 (自分の縦坑など) を
+// 「入洞区画」として拾うのは 374-b の化けそのものである。錨を含む区画が
+// 無ければ null を返し、呼び出し側が従来の入口セル選択へ倒す。
+export function selectCompartmentByAnchor(classified, anchorCell) {
+  if (!classified || !anchorCell || !Array.isArray(classified.compartments)) return null;
+  const ak = key(Math.floor(anchorCell.x), Math.floor(anchorCell.y), Math.floor(anchorCell.z));
+  for (const comp of classified.compartments) if (comp.cellSet && comp.cellSet.has(ak)) return comp;
+  return null;
+}
+
+// 接続口 (錨セル) への移動を最初の目標にするか (純粋)。cs.portalPending は
+// 入洞時点で「Bot が認定区画の内側・接続口の隣にいない」場合にだけ立つ。
+// inside: 現在位置が区画の内側か接続口に面している (呼び出し側は pending を
+// 解く)。due: まだ外にいて、錨が blocked 化もされていない。
+export function cavePortalGoalDue(cs, comp, feet, anchorCell) {
+  if (!cs || !cs.portalPending || !anchorCell || !feet) return { due: false, inside: false };
+  if (caveTargetInCompartment(comp, feet)) return { due: false, inside: true };
+  const ak = `${Math.floor(anchorCell.x)},${Math.floor(anchorCell.y)},${Math.floor(anchorCell.z)}`;
+  if (cs.blocked && cs.blocked[ak]) return { due: false, inside: false };
+  return { due: true, inside: false };
+}
+
 // たいまつを作る量: 64 本まで。石炭 (無ければ木炭) 1 + 棒 1 で 4 本。棒は板材 2 で 4 本。
 export function torchCraftPlan(inv, goal = CAVE.TORCH_GOAL) {
   const have = inv.torch || 0; if (have >= goal) return { batches: 0, sticksBatches: 0, why: "enough" };
