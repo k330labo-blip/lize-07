@@ -201,15 +201,27 @@ export function caveCompletion(found, wantOre, skip = {}) {
 // 観測空間版の次の行き先: 役立つ鉱石 (近い順) → frontier (試行回数が少ない順 → 近い順)。
 // 範囲制限は無い (段階3で廃止)。blocked な frontier は候補にしない (理由は呼び出し側の
 // blocked 記録に残る)。試行回数で回すことで、観測が進まない frontier 1 点への固着を防ぐ。
-export function nextGoalObserved(state, found, pos, wantOre) {
+// FRONTIER-FLOOR-01 (v0.5.374, work-v372-goal-loop/ANALYSIS §1.3・§6-2): opts.belowIdAt
+// (セル直下の観測 typeId を返す関数。UNKNOWN は null) が渡された場合は、直下が観測済みの
+// 固体 (立てる床) である frontier を、同じ試行回数の中では優先する。s372-f では入洞位置が
+// 空洞の碗の約10セル上方で、選ばれた frontier が全て足場のない空中セルだったため、
+// reachAssist の手当て (高い場合と葉の上だけ) が効かず walkTo も到達にならなかった。
+// 優先は並べ替えだけで、床を確認できないセルを候補から外すことはしない (UNKNOWN を
+// 「床が無い」とは扱わない)。opts が無い呼び出しでは従来どおりの並びになる。
+export function nextGoalObserved(state, found, pos, wantOre, opts = {}) {
   const skip = state.skip || {};
   const attempts = state.attempts || {};
   const ores = (found.ores || []).filter((o) => wantOre(o.typeId) && !skip[key(o.x, o.y, o.z)])
     .map((o) => ({ ...o, d: Math.hypot(o.x + 0.5 - pos.x, o.y + 0.5 - pos.y, o.z + 0.5 - pos.z) })).sort((a, b) => a.d - b.d);
   if (ores.length) return { kind: "ore", cell: { x: ores[0].x, y: ores[0].y, z: ores[0].z }, typeId: ores[0].typeId, d: ores[0].d };
+  const belowIdAt = opts && typeof opts.belowIdAt === "function" ? opts.belowIdAt : null;
   const fr = (found.frontier || []).filter((c) => c.state !== "blocked" && !skip[key(c.x, c.y, c.z)])
-    .map((c) => ({ ...c, d: Math.hypot(c.x + 0.5 - pos.x, c.y + 0.5 - pos.y, c.z + 0.5 - pos.z), tries: attempts[key(c.x, c.y, c.z)] || 0 }))
-    .sort((a, b) => (a.tries - b.tries) || (a.d - b.d));
+    .map((c) => {
+      let stand = 0;
+      if (belowIdAt) { let bid = null; try { bid = belowIdAt(c.x, c.y - 1, c.z); } catch {} stand = bid != null && !isAir(bid) && !/water|lava/.test(bid) ? 0 : 1; }
+      return { ...c, d: Math.hypot(c.x + 0.5 - pos.x, c.y + 0.5 - pos.y, c.z + 0.5 - pos.z), tries: attempts[key(c.x, c.y, c.z)] || 0, stand };
+    })
+    .sort((a, b) => (a.tries - b.tries) || (a.stand - b.stand) || (a.d - b.d));
   if (fr.length) return { kind: "frontier", cell: { x: fr[0].x, y: fr[0].y, z: fr[0].z }, state: fr[0].state, d: fr[0].d };
   return { kind: "none" };
 }
@@ -557,6 +569,28 @@ export function caveExhaustGraceDue(state, comp, now, startedAt) {
   if ((state.exhaustDeferrals || 0) >= CAVE_EPISODE_GRACE.MAX) return false;
   if (startedAt != null && now - startedAt >= CAVE_EPISODE_GRACE.WINDOW_MS) return false;
   return true;
+}
+
+// UNREACH-ABORT-01 (v0.5.374, work-v372-goal-loop/ANALYSIS §1.4・§6-1): frontier の
+// 到達不能 (give_up) が連続した場合の、エピソード側の打ち切り判定 (純粋)。
+// caveCompletion は frontier が1件でも残れば frontier_remain で継続し、セッション
+// 経路には時計の上限が無いため、到達できないセルを1件ずつ blocked 化して数百件
+// 回し続ける形が無限化の本体だった (s372-f: frontier 472件を相手に19サイクル、
+// run の tick 上限まで終了しなかった)。打ち切りは caveCompletion の意味論を変えず、
+// 呼び出し側 (caveSessionExplore) が「到達 (frontier_reached) も収穫 (collect) も
+// 無いまま give_up が連続した回数」を数えて帰還へ倒す。
+// 閾値 3 の根拠: give_up 1サイクルは停滞見張り (REACH.STALL_MS 15秒) + 再走査で
+// 約15〜17秒かかる。1〜2回の連続は単発の変なセル (地形の端・一時的な経路不良)
+// で起こりうるが、blocked 化で候補から外した後もなお近い候補が連続で到達不能な
+// のは、セル側でなく現在位置そのものが歩ける部分にいない形 (s372-f の実測形)
+// であり、3回連続 (≈45〜50秒・進捗ゼロ) で位置の問題と判定する。到達か収穫が
+// 1件でもあれば呼び出し側がカウンタを 0 に戻すため、進捗のあるエピソードは
+// この打ち切りに届かない。
+export const CAVE_GIVEUP_ABORT = {
+  MAX: 3,
+};
+export function caveGiveUpAbortDue(giveUps) {
+  return (giveUps | 0) >= CAVE_GIVEUP_ABORT.MAX;
 }
 
 // たいまつを作る量: 64 本まで。石炭 (無ければ木炭) 1 + 棒 1 で 4 本。棒は板材 2 で 4 本。

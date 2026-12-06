@@ -3382,7 +3382,7 @@ function exitTunnelIfNeeded(bot, r) {
       if (working) { try { const wb = bot.dimension.getBlock(r.work.loc); if (!wb || wb.typeId !== r.work.typeId) { working = false; r.work = null; } } catch {} } // 掘り終えて空気になった作業は捨てる
       if (r.tunnel || working || !r.target || dist(p, r.target) < 6) return;
       // 帰り道が残っている = 自分で掘ったトンネルの中。真上が自分で掘った縦穴だと地形判定では地上に見えるので、記録で判断する
-      if (typeof countMiningExit === "function") countMiningExit(r); r.tunnelExiting = true; r.exitSteps = 0; r.exitClimbs = 0; try { noteFail(bot, "tunnel:exit_start", new Error(`path=${r.tunnelPath.length} body=${!!(bodies.available && r.body)} d_last=${dist(p, last).toFixed(1)}`)); } catch {} // 戻り始めたら入口まで戻り切る (地表の手前で止まると、斜めの通路から出られない)
+      if (typeof countMiningExit === "function") countMiningExit(r); r.tunnelExiting = true; r.exitSteps = 0; r.exitClimbs = 0; try { noteFail(bot, "tunnel:exit_start", new Error(`path=${r.tunnelPath.length} body=${!!(bodies.available && r.body)} d_last=${dist(p, last).toFixed(1)} target=${r.target ? `${Math.floor(r.target.x)},${Math.floor(r.target.y)},${Math.floor(r.target.z)}` : "null"}`)); } catch {} // 戻り始めたら入口まで戻り切る (地表の手前で止まると、斜めの通路から出られない)。target は VIS-374 (v0.5.374, work-v372-goal-loop/ANALYSIS §7): 開始条件 (r.target が6セル以上先) を満たした target の供給元を後から特定できるように残す (s372-f では記録が無く特定できなかった)
     }
     let step = null;
     for (let i = 0; i < 4 && r.tunnelPath.length; i++) {
@@ -9188,7 +9188,7 @@ function tickAnimState(bot, r) {
 
 // CAVE-EXPLORE-01 + REACH-ASSIST-01 (v0.5.336): 洞窟に出たら探索する / 目標に届かない時の行動を一本化する。
 // 判断は cave_explore.js / reach_assist.js (純粋)。ここは見えているセルの読み取り・実行・記録だけ。記録は全部 noteFail の "cave:*" / "reach:*"。
-import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE } from "./cave_explore.js";
+import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE, caveGiveUpAbortDue } from "./cave_explore.js";
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
@@ -9197,6 +9197,23 @@ const CAVE_PROP = "lize:cave_explore";
 function caveEnabled() { try { return world.getDynamicProperty(CAVE_PROP) !== false; } catch { return true; } }
 system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => { if (id !== "lize:cave") return; const on = !/off|0|false/i.test(String(message || "")); try { world.setDynamicProperty(CAVE_PROP, on); } catch {} console.warn(`[LIZE] cave explore ${on ? "ON" : "OFF"}`); }); // /scriptevent lize:cave on|off
 function caveLog(bot, tag, msg, fields) { try { noteFail(bot, tag, new Error(String(msg)), fields ? { evFields: fields } : undefined); } catch {} try { console.warn(`[LIZE] ${tag} ${msg}`); } catch {} } // CAVE-DISCOVERY-01 (v0.5.366): fields を渡すと [LIZE EV] 側にも理由等のフィールドが残る (s365-a 実測: cave:skip の EV に理由フィールドが無く、ベンチが理由を追えなかった)
+// VIS-374 (v0.5.374, work-v372-goal-loop/ANALYSIS §7): 帰属した鉱石を座標だけでなく
+// typeId と露出面 (via) と via の own 判定まで残すための整形。従来は座標だけで、
+// 帰属した鉱石が注文対象か (wantOre とその場で照合) も、坑道脇の鉱石の帰属境界
+// (via が自掘セルだったか) も台帳で判別できなかった (s372-f の2鉱石は天然の銅で、
+// 注文の鉄ではないことが座標だけでは分からなかった)。own は帰属に使ったのと同じ
+// 自掘セル集合 (caveOwnCells) で判定する。検出側の登録規則では via は非 own の
+// 空気に限るため、own=0 が並ぶこと自体が規則の実施記録になる。via を持たない
+// 検出結果では座標と typeId だけを残す。
+function caveOreFieldList(ores, ownSet) {
+  if (!Array.isArray(ores)) return [];
+  return ores.map((o) => {
+    const base = `${o.x},${o.y},${o.z}:${o.typeId || "?"}`;
+    if (!o.via) return base;
+    const own = ownSet && ownSet.has(`${o.via.x},${o.via.y},${o.via.z}`) ? 1 : 0;
+    return `${base}:via=${o.via.x},${o.via.y},${o.via.z}:own=${own}`;
+  });
+}
 // 見えているセル: 自分から空気でつながった範囲とその壁。読めないセルは null (知覚原則: 見えていない所は使わない)
 function caveCellAt(dim) { return (x, y, z) => { try { const b = dim.getBlock({ x, y, z }); return b ? b.typeId : null; } catch { return null; } }; }
 function caveWantOre(step) { const t = String(step?.target || ""); return (id) => isOreId(id) && (id === t || /coal_ore/.test(id) || (t && id.includes(t.replace(/^minecraft:|raw_|_ore$/g, "")))); }
@@ -9634,7 +9651,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // VIS-373 (v0.5.373, work-v372-ores/ANALYSIS §5.3-2): found 時点の r.work と
   // mTarget の有無を EV に残す。372 の分析では「認定時に作業があったか / 目標が
   // 立っていたか」が events.jsonl 側の推定に頼り、競合の確定に余分な照合が要った。
-  caveLog(bot, "cave:found", `session at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${effFound.air} span=${effFound.span.join("x")} ores=${effFound.ores.length} frontier=${effFound.frontier.length}`, { ...(cand ? { ...caveDetectFields(effFound), ...caveClassifyFields(cand) } : caveDetectFields(effFound)), work: r.work && r.work.loc ? `${r.work.loc.x},${r.work.loc.y},${r.work.loc.z}` : null, mTarget: r.mTargetLoc ? `${Math.floor(r.mTargetLoc.x)},${Math.floor(r.mTargetLoc.y)},${Math.floor(r.mTargetLoc.z)}` : null, mTargetIn: targetIn });
+  caveLog(bot, "cave:found", `session at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${effFound.air} span=${effFound.span.join("x")} ores=${effFound.ores.length} frontier=${effFound.frontier.length}`, { ...(cand ? { ...caveDetectFields(effFound), ...caveClassifyFields(cand) } : caveDetectFields(effFound)), work: r.work && r.work.loc ? `${r.work.loc.x},${r.work.loc.y},${r.work.loc.z}` : null, mTarget: r.mTargetLoc ? `${Math.floor(r.mTargetLoc.x)},${Math.floor(r.mTargetLoc.y)},${Math.floor(r.mTargetLoc.z)}` : null, mTargetIn: targetIn, oreList: caveOreFieldList(effFound.ores, caveOwnCells(r)) }); // oreList は VIS-374 (v0.5.374): 帰属鉱石の typeId・via・own を残す (caveOreFieldList)
   const dec = decideEnter(effFound, { enabled: true, hostiles: visibleHostileCount(r), lavaNear: lava, hpPct, freeSlots, torches }, want);
   if (!dec.enter) { caveLog(bot, "cave:skip", `session ${dec.why}`, { reason: caveReasonCategory(dec.why) }); r.caveCoolUntil = now + 60000; return null; }
   if (opts.deferEntry) { // CAVE-DISCOVERY-01 (v0.5.366): 作業中の発見は入洞しない。記録と保留印だけ残し、作業が空いた次の評価で入る (r.work 中の発見評価の解禁と対)
@@ -9662,7 +9679,11 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   r.cavePendingAt = null;
   const entry = { x: pos.x, y: pos.y, z: pos.z };
   r.cave = { entry, startedAt: now, lastFindAt: null, shallow: dec.shallow, path: [], visited: new Set(), visitedXZ: new Set(), skip: {}, goal: null, torchDist: 0, found: 0, mission: r.mission?.id ?? null, session: true };
-  r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null, oreStall: null, rescans: 0, exhaustDeferrals: 0, rescanAt: 0 }; // rescans / exhaustDeferrals / rescanAt は EPISODE-GRACE-01・VIS-373 (v0.5.373)
+  // VIS-374 (v0.5.374, work-v372-goal-loop/ANALYSIS §6-4): 入洞時点で役立つ鉱石が
+  // ゼロだったかを残す。useful=0 のエピソードは frontier 探索だけが目的になる形で、
+  // 終了時に doneWhy と並べて区別できるようにする (区別の付け方は caveSessionReturn)。
+  const enteredUseful = effFound.ores.filter((o) => want(o.typeId)).length;
+  r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null, oreStall: null, rescans: 0, exhaustDeferrals: 0, rescanAt: 0, giveUps: 0, noUseful: enteredUseful === 0 }; // rescans / exhaustDeferrals / rescanAt は EPISODE-GRACE-01・VIS-373 (v0.5.373)。giveUps は UNREACH-ABORT-01、noUseful は VIS-374 (v0.5.374)
   try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(entry, dim.id, { source: "event" }); } catch {}
   caveLog(bot, "cave:enter", `session ${dec.why} shallow=${dec.shallow} torches=${torches}`);
   cavePlaceTorch(bot, r, "entry");
@@ -9681,7 +9702,7 @@ function caveSessionExplore(bot, owner, r, step, now) {
   const observedAt = caveObservedAt(bot, r);
   if (!observedAt) return null; // 観測空間が消えたら、この tick は従来判断へ渡す
   // 取れた鉱石を数える (観測空間で対象が鉱石でなくなったら 1 件)
-  if (st.goal && st.goal.kind === "ore") { const id = observedAt(st.goal.cell.x, st.goal.cell.y, st.goal.cell.z); if (id != null && !isOreId(id)) { st.found++; st.lastFindAt = now; const k = `${st.goal.cell.x},${st.goal.cell.y},${st.goal.cell.z}`; caveLog(bot, "cave:collect", `${st.goal.typeId} at=${k} total=${st.found}`); s.arrive("cave-ore", k); gatherAttempt(bot, r, `cave:ore:${k}`, "cave", "observed"); st.goal = null; } }
+  if (st.goal && st.goal.kind === "ore") { const id = observedAt(st.goal.cell.x, st.goal.cell.y, st.goal.cell.z); if (id != null && !isOreId(id)) { st.found++; st.lastFindAt = now; cs.giveUps = 0; const k = `${st.goal.cell.x},${st.goal.cell.y},${st.goal.cell.z}`; caveLog(bot, "cave:collect", `${st.goal.typeId} at=${k} total=${st.found}`); s.arrive("cave-ore", k); gatherAttempt(bot, r, `cave:ore:${k}`, "cave", "observed"); st.goal = null; } } // cs.giveUps のリセットは UNREACH-ABORT-01 (v0.5.374): 収穫が1件でもあれば到達不能の連続は切れる
   // CAVE-YIELD-01 修正2 (v0.5.365): 鉱石目標の停滞降格。固着した目標を外し、再走査・完遂判定へ進める
   if (caveOreStallTick(bot, r, now)) return { found: false, detail: { state: "unknown", via: "cave_skip" } };
   // EPISODE-GRACE-01 (v0.5.373): 見回し後の再走査を待つ間は、目標なしで tick を
@@ -9719,9 +9740,9 @@ function caveSessionExplore(bot, owner, r, step, now) {
       return { found: false, detail: { state: "unknown", via: "cave_sweep" } };
     }
     if (comp.done) { cs.phase = "return"; cs.doneWhy = comp.why; caveLog(bot, "cave:return", `start why=${comp.why} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
-    const g = nextGoalObserved({ skip: st.skip, attempts: cs.attempts }, found, pos, want);
+    const g = nextGoalObserved({ skip: st.skip, attempts: cs.attempts }, found, pos, want, { belowIdAt: observedAt }); // FRONTIER-FLOOR-01 (v0.5.374): 直下に観測済みの床がある frontier を優先する (nextGoalObserved 側の並べ替え)
     const gk = g.cell ? `${g.kind}:${g.cell.x},${g.cell.y},${g.cell.z}` : g.kind;
-    if (gk !== cs.goalKey) caveLog(bot, "cave:goal", `session ${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`, { ores: (found.ores || []).map((o) => `${o.x},${o.y},${o.z}`) }); // WORK-EVENT-01 (v0.5.372, F4): 再走査で得た ores 一覧 (座標) を目標変更時に残す。s371-c では再選択で近い鉱石が外れた理由が再走査結果の記録に無く判別できなかった
+    if (gk !== cs.goalKey) caveLog(bot, "cave:goal", `session ${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`, { ores: (found.ores || []).map((o) => `${o.x},${o.y},${o.z}`), oreList: caveOreFieldList(found.ores, caveOwnCells(r)) }); // WORK-EVENT-01 (v0.5.372, F4): 再走査で得た ores 一覧 (座標) を目標変更時に残す。s371-c では再選択で近い鉱石が外れた理由が再走査結果の記録に無く判別できなかった。oreList は VIS-374 (v0.5.374): typeId・via・own まで含めた同じ一覧
     st.goal = g.kind === "none" ? null : g; cs.goalKey = gk; cs.goalAt = now;
     if (g.kind === "none") { cs.phase = "return"; cs.doneWhy = "no_goal"; caveLog(bot, "cave:return", `start why=no_goal found=${st.found}`); return caveSessionReturn(bot, owner, r); }
   }
@@ -9731,15 +9752,23 @@ function caveSessionExplore(bot, owner, r, step, now) {
   const ra = reachAssist(bot, owner, r, g.cell, `cave_${g.kind}`);
   if (ra === "give_up") {
     if (g.kind === "ore") { st.skip[gk] = true; if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now); }
-    else cs.blocked[gk] = "unreachable";
+    else { cs.blocked[gk] = "unreachable"; cs.giveUps = (cs.giveUps || 0) + 1; }
     caveLog(bot, "cave:skip", `session goal_unreachable ${g.kind} ${gk}`, { reason: "goal_unreachable", cell: gk });
-    st.goal = null; return { found: false, detail: { state: "unknown", via: "cave_skip" } };
+    st.goal = null;
+    // UNREACH-ABORT-01 (v0.5.374, work-v372-goal-loop/ANALYSIS §6-1): 到達も収穫も
+    // 無いまま frontier の give_up が連続したら、セルを1件ずつ blocked 化して
+    // 数百件回し続ける形を断ち、帰還へ倒す。caveCompletion の意味論は変えず、
+    // 呼び出し側の打ち切りとして足す (閾値の根拠は caveGiveUpAbortDue)。
+    // 枯渇印は付けない: 区画自体が尽きたのではなく今の位置から届かなかっただけ
+    // で、再訪可能性は従来どおり残す。
+    if (g.kind === "frontier" && caveGiveUpAbortDue(cs.giveUps)) { cs.phase = "return"; cs.doneWhy = "frontier_unreachable"; caveLog(bot, "cave:return", `start why=frontier_unreachable giveups=${cs.giveUps} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
+    return { found: false, detail: { state: "unknown", via: "cave_skip" } };
   }
   if (g.kind === "ore") return { found: true, kind: "block", loc: g.cell, typeId: g.typeId, detail: { state: "present", via: "cave" } }; // via は呼び出し側の契約: "cave_" で始まる via は移動駆動として目標上書きが捨てられるため、鉱石目標は legacy と同じ "cave" を使う
   if (ra !== "working") {
     const res = bodies.walkTo(bot, r, { x: g.cell.x + 0.5, y: g.cell.y, z: g.cell.z + 0.5 }, { now: system.currentTick });
-    if (res.status === "arrived") { st.visited.add(gk); st.visitedXZ.add(`${g.cell.x},${g.cell.z}`); cs.attempts[gk] = (cs.attempts[gk] || 0) + 1; caveLog(bot, "cave:frontier_reached", `session ${gk} tries=${cs.attempts[gk]}`); s.arrive("cave-frontier", gk); gatherAttempt(bot, r, `cave:frontier:${gk}:${cs.attempts[gk]}`, "cave", "observed"); st.goal = null; cs.goalAt = 0; }
-    else if (res.status === "unavailable" || res.reason === "climb_budget") { cs.blocked[gk] = res.reason || res.status; caveLog(bot, "cave:skip", `session walk_unavailable ${res.reason || ""} ${gk}`, { reason: "walk_unavailable", cell: gk }); st.goal = null; }
+    if (res.status === "arrived") { st.visited.add(gk); st.visitedXZ.add(`${g.cell.x},${g.cell.z}`); cs.attempts[gk] = (cs.attempts[gk] || 0) + 1; cs.giveUps = 0; caveLog(bot, "cave:frontier_reached", `session ${gk} tries=${cs.attempts[gk]}`); s.arrive("cave-frontier", gk); gatherAttempt(bot, r, `cave:frontier:${gk}:${cs.attempts[gk]}`, "cave", "observed"); st.goal = null; cs.goalAt = 0; } // cs.giveUps のリセットは UNREACH-ABORT-01 (v0.5.374): 到達が1件でもあれば連続は切れる
+    else if (res.status === "unavailable" || res.reason === "climb_budget") { cs.blocked[gk] = res.reason || res.status; caveLog(bot, "cave:skip", `session walk_unavailable ${res.reason || ""} ${gk}`, { reason: "walk_unavailable", cell: gk }); st.goal = null; cs.giveUps = (cs.giveUps || 0) + 1; if (caveGiveUpAbortDue(cs.giveUps)) { cs.phase = "return"; cs.doneWhy = "frontier_unreachable"; caveLog(bot, "cave:return", `start why=frontier_unreachable giveups=${cs.giveUps} found=${st.found}`); return caveSessionReturn(bot, owner, r); } } // UNREACH-ABORT-01 (v0.5.374): 経路が引けない形も到達不能として同じ集約に数える (blocked 化される確定判定であり、give_up と同じく現在位置の問題を示す)
   }
   return { found: false, detail: { state: "unknown", via: "cave_walk" } };
 }
@@ -9753,7 +9782,7 @@ function caveSessionReturn(bot, owner, r) {
   // 入口脇の1段登り失敗だけで blocked → 安全停止に倒さない (s363-a a03: 入口から水平0・垂直1で blocked になった)
   const nearEntry = Math.abs(feet.x - Math.floor(st.entry.x)) <= 2 && Math.abs(feet.y - Math.floor(st.entry.y)) <= 2 && Math.abs(feet.z - Math.floor(st.entry.z)) <= 2;
   if (nxt.done || nearEntry) {
-    caveLog(bot, "cave:return", `session done why=${cs.doneWhy || ""} found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s${nearEntry && !nxt.done ? " near_entry=1" : ""}`);
+    caveLog(bot, "cave:return", `session done why=${cs.doneWhy || ""}${cs.noUseful ? ":no_useful" : ""} found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s${nearEntry && !nxt.done ? " near_entry=1" : ""}`, { why: cs.doneWhy || "", noUseful: cs.noUseful ? 1 : 0, blocked: Object.keys(cs.blocked || {}).length, giveUps: cs.giveUps || 0 }); // VIS-374 (v0.5.374, work-v372-goal-loop/ANALYSIS §6-4・§7): useful=0 で入洞したエピソードは why に :no_useful を付けて区別し、終了時点の blocked 件数と give_up 連続数も残す。内部の why 比較 (枯渇印・戦略の使い切り) は従来どおり cs.doneWhy の生値で行う
     if (cs.doneWhy === "exhausted" || cs.doneWhy === "blocked_remain") { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, dim.id, st.found || 0); } catch {} }
     const why = cs.doneWhy;
     r.cave = null; r.caveS = null; r.caveCoolUntil = now + 30000;
@@ -11592,6 +11621,14 @@ function cobbleBranchDepth(r, leg) {
 
 function caveOwnsMiningMove(bot, r) {
   const cave = r.cave;
+  // SESSION-EXIT-SUPPRESS-01 (v0.5.374, work-v372-goal-loop/ANALYSIS §2・§6-3):
+  // セッションエピソードの探索中も洞窟側が移動を所有する。従来は r.caveReturnMove
+  // (legacy の洞窟帰還経路) が必須で、セッション経路では常に false になり、
+  // exitTunnelIfNeeded がエピソード中も毎 tick 呼ばれて tunnel:exit の空転
+  // (s372-f: found 以後153回、自分のセル1点だけの経路を開始して即完了) と、
+  // r.target の上書きによる移動所有権の競合が起きていた。抑止は呼び出し側の
+  // 条件だけを広げる形で、breadcrumb の記録自体は帰還に必要なので触らない。
+  if (r.caveS && cave && cave.session && r.caveS.phase === "explore" && r.mineLeg && r.mission?.status === "active" && cave.mission === (r.mission.id ?? null)) return true;
   if (!r.caveReturnMove || !cave || !r.mineLeg || r.mission?.status !== "active" || cave.mission !== (r.mission.id ?? null)) return false;
   if (cave.returning && r.tunnelPath?.length && !cave.exitDeferredNoted) {
     cave.exitDeferredNoted = true;
