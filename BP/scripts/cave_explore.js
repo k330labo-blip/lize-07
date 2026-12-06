@@ -492,6 +492,73 @@ export function selectCompartment(classified, cell) {
   return best;
 }
 
+// ===== ENTRY-HOLD-01 / EPISODE-GRACE-01 (v0.5.373): 入洞保留の仕様化と開始直後の即枯渇の緩和 =====
+// 根拠: work-v372-ores/ANALYSIS §2.1〜§2.3・§5.1。371 で鉱石が育ったのは偶然の
+// 「入洞保留の窓」のおかげだった: 認定まで時間がかかり、その間に leg の天井鉱石の
+// 先掘り作業が生成されて hold し (entry_deferred_work ×6)、保留の間に Bot が空洞内を
+// 歩いて観測が蓄積し、区画が 296→575 へ成長して床鉱石が帰属した。372 では落下の
+// 約1秒後に認定が来て、その時点で mTarget は立っていたが作業は未生成で、保留条件が
+// 立たず即入洞になり、観測済みの一部だけの小区画 (鉱石なし) で frontier が尽きて
+// 15秒で exhausted になった。即枯渇の経路自体は無変更のコードで、371 では鉱石が
+// 常駐したため実行されなかっただけ (競合自体は 371 からあった潜在的な脆さ)。
+// 対処は2点: (1) mTarget が認定区画内にある場合は作業の生成を待つ短い入洞保留を
+// 仕様として入れる (371 のパターンを偶然でなく仕様にする)。(2) エピソード開始
+// 直後の frontier 空は即 exhausted にせず、見回し+再走査を挟んでから判定する。
+export const CAVE_ENTRY_HOLD = {
+  // 保留の上限 15 秒: 371 の実測では落下→最初の認定に約7秒、保留は RESCAN (2秒)
+  // 間隔で6回 (≈12秒の窓) だった。15秒はその窓を覆い、なお上限として効く長さ。
+  // 保留中に r.work が生成されれば、従来の entry_deferred_work (作業がある間の保留)
+  // が引き継ぐため、この上限が縛るのは「目標は立ったが作業は未生成」の隙間だけ。
+  MS: 15000,
+  // 消費済みの記録の保持 10 分: workBan の複数保持 (600000ms) と同じ桁。期限切れ・
+  // 入洞まで進んだ区画では、同じ区画の再認定で保留を繰り返さない (入れ直し防止)。
+  SPENT_MS: 600000,
+};
+export const CAVE_EPISODE_GRACE = {
+  MAX: 2,          // 見回し+再走査の挟み込みは1エピソードで最大2回まで
+  WINDOW_MS: 30000, // 開始から30秒以内だけ (372 の即枯渇は開始15秒で起きた)
+  RESCAN_MS: 5000,  // 見回し (一巡 約1.2秒) と観測の蓄積を待ってから再走査する
+};
+
+// 目標セルが認定区画の「内側」にあるか: 区画の空気セルそのもの / 区画に帰属した
+// 鉱石 / 区画の空気セルに面する (6近傍) セルのいずれか。鉱石は露出面 (via) で
+// 帰属するため、掘る対象のブロックは通常は「面する」側で一致する。flat な検出
+// 結果 (cellSet を持たない) では帰属した鉱石との一致だけで判定する。
+export function caveTargetInCompartment(comp, cell) {
+  if (!comp || !cell) return false;
+  const cx = Math.floor(cell.x), cy = Math.floor(cell.y), cz = Math.floor(cell.z);
+  const k = key(cx, cy, cz);
+  if (comp.cellSet && comp.cellSet.has(k)) return true;
+  if (Array.isArray(comp.ores) && comp.ores.some((o) => o.x === cx && o.y === cy && o.z === cz)) return true;
+  if (comp.cellSet) for (const [dx, dy, dz] of N6) if (comp.cellSet.has(key(cx + dx, cy + dy, cz + dz))) return true;
+  return false;
+}
+
+// 入洞保留の判定 (純粋)。hold: 現在の保留状態 {key, since} / spent: 消費済み
+// {key, at} / compKey: 認定区画の同一性キー / inside: mTarget が区画内か。
+// 戻り値の action: start (新規に保留を始める) / continue (保留中) / expire
+// (上限に達した: 呼び出し側は消費済みに記録して入洞へ進む) / spent (消費済みの
+// 区画: 保留しない) / none (対象外: 保留しない)。
+export function caveEntryHoldDecision(hold, spent, compKey, inside, now) {
+  if (!inside || !compKey) return { hold: false, action: "none" };
+  if (spent && spent.key === compKey && now - (spent.at || 0) < CAVE_ENTRY_HOLD.SPENT_MS) return { hold: false, action: "spent" };
+  if (hold && hold.key === compKey) {
+    if (now - (hold.since || 0) >= CAVE_ENTRY_HOLD.MS) return { hold: false, action: "expire" };
+    return { hold: true, action: "continue" };
+  }
+  return { hold: true, action: "start" };
+}
+
+// エピソード開始直後の exhausted を1回見送るか (純粋)。state は caveS の
+// {exhaustDeferrals}、comp は caveCompletion の結果。frontier が文字どおり空
+// (why=exhausted) の時だけが対象で、blocked_remain 等の他の終了は従来どおり。
+export function caveExhaustGraceDue(state, comp, now, startedAt) {
+  if (!state || !comp || !comp.done || comp.why !== "exhausted") return false;
+  if ((state.exhaustDeferrals || 0) >= CAVE_EPISODE_GRACE.MAX) return false;
+  if (startedAt != null && now - startedAt >= CAVE_EPISODE_GRACE.WINDOW_MS) return false;
+  return true;
+}
+
 // たいまつを作る量: 64 本まで。石炭 (無ければ木炭) 1 + 棒 1 で 4 本。棒は板材 2 で 4 本。
 export function torchCraftPlan(inv, goal = CAVE.TORCH_GOAL) {
   const have = inv.torch || 0; if (have >= goal) return { batches: 0, sticksBatches: 0, why: "enough" };

@@ -9188,7 +9188,7 @@ function tickAnimState(bot, r) {
 
 // CAVE-EXPLORE-01 + REACH-ASSIST-01 (v0.5.336): 洞窟に出たら探索する / 目標に届かない時の行動を一本化する。
 // 判断は cave_explore.js / reach_assist.js (純粋)。ここは見えているセルの読み取り・実行・記録だけ。記録は全部 noteFail の "cave:*" / "reach:*"。
-import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment } from "./cave_explore.js";
+import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE } from "./cave_explore.js";
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
@@ -9627,7 +9627,14 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   let freeSlots = NaN; try { const c = invOf(bot); freeSlots = c.emptySlotsCount; } catch {}
   const torches = cavePrepTorches(bot);
   const want = caveWantOre(step);
-  caveLog(bot, "cave:found", `session at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${effFound.air} span=${effFound.span.join("x")} ores=${effFound.ores.length} frontier=${effFound.frontier.length}`, cand ? { ...caveDetectFields(effFound), ...caveClassifyFields(cand) } : caveDetectFields(effFound));
+  // ENTRY-HOLD-01 (v0.5.373): 注文目標 (mTarget) が認定区画内にあるか。found の
+  // 記録 (下) と入洞保留 (decideEnter の後) の両方で使う。対象はブロック目標だけ
+  // (実体・アイテム目標はこの競合の形ではない)。
+  const targetIn = caveTargetInCompartment(effFound, (r.mTargetKind == null || r.mTargetKind === "block") ? r.mTargetLoc : null);
+  // VIS-373 (v0.5.373, work-v372-ores/ANALYSIS §5.3-2): found 時点の r.work と
+  // mTarget の有無を EV に残す。372 の分析では「認定時に作業があったか / 目標が
+  // 立っていたか」が events.jsonl 側の推定に頼り、競合の確定に余分な照合が要った。
+  caveLog(bot, "cave:found", `session at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${effFound.air} span=${effFound.span.join("x")} ores=${effFound.ores.length} frontier=${effFound.frontier.length}`, { ...(cand ? { ...caveDetectFields(effFound), ...caveClassifyFields(cand) } : caveDetectFields(effFound)), work: r.work && r.work.loc ? `${r.work.loc.x},${r.work.loc.y},${r.work.loc.z}` : null, mTarget: r.mTargetLoc ? `${Math.floor(r.mTargetLoc.x)},${Math.floor(r.mTargetLoc.y)},${Math.floor(r.mTargetLoc.z)}` : null, mTargetIn: targetIn });
   const dec = decideEnter(effFound, { enabled: true, hostiles: visibleHostileCount(r), lavaNear: lava, hpPct, freeSlots, torches }, want);
   if (!dec.enter) { caveLog(bot, "cave:skip", `session ${dec.why}`, { reason: caveReasonCategory(dec.why) }); r.caveCoolUntil = now + 60000; return null; }
   if (opts.deferEntry) { // CAVE-DISCOVERY-01 (v0.5.366): 作業中の発見は入洞しない。記録と保留印だけ残し、作業が空いた次の評価で入る (r.work 中の発見評価の解禁と対)
@@ -9635,10 +9642,27 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
     caveLog(bot, "cave:skip", `session entry_deferred_work air=${found.air} span=${found.span.join("x")}`, { reason: "entry_deferred_work", air: found.air, span: found.span.join("x") }); // 366 の配線リテラルを保持 (defer の印は flat 側の数値。区画の数値は直前の cave:found にある)
     return null;
   }
+  // ENTRY-HOLD-01 (v0.5.373, work-v372-ores/ANALYSIS §5.1-1): 注文目標が認定区画内に
+  // あるのに作業がまだ生成されていない場合は、作業の生成を待つ短い入洞保留を入れる。
+  // 371 で鉱石が育ったのは、認定の遅れで生じた保留の窓の間に観測が蓄積し区画が成長
+  // したためで、372 では認定が作業生成に勝ち、観測途中の小区画で即入洞→即枯渇した。
+  // 保留の間も発見評価は繰り返し走る (RESCAN 間隔) ため、同じ成長が仕様として起きる。
+  // 保留中に作業が生成されれば従来の entry_deferred_work が引き継ぐ。上限・消費済みの
+  // 判定は caveEntryHoldDecision (cave_explore.js)。キーは区画の同一性キーを主にし、
+  // 分類器が無い経路では目標セルで代用する。
+  const holdKey = headKey || (r.mTargetLoc ? `t:${Math.floor(r.mTargetLoc.x)},${Math.floor(r.mTargetLoc.y)},${Math.floor(r.mTargetLoc.z)}` : null);
+  const holdDec = caveEntryHoldDecision(r.caveEntryHold || null, r.caveEntryHoldSpent || null, holdKey, targetIn, now);
+  if (holdDec.hold) {
+    if (holdDec.action === "start") r.caveEntryHold = { key: holdKey, since: now };
+    r.cavePendingAt = now;
+    caveLog(bot, "cave:skip", `session entry_deferred_target air=${effFound.air} span=${effFound.span.join("x")}`, { reason: "entry_deferred_target", air: effFound.air, span: effFound.span.join("x") });
+    return null;
+  }
+  if (r.caveEntryHold) { if (holdDec.action === "expire") r.caveEntryHoldSpent = { key: r.caveEntryHold.key, at: now }; r.caveEntryHold = null; } // 保留が解けた評価: 期限切れは消費済みに記録し、同じ区画での再保留 (入れ直し) を防ぐ。目標が区画外へ出た場合は消費せずに解く
   r.cavePendingAt = null;
   const entry = { x: pos.x, y: pos.y, z: pos.z };
   r.cave = { entry, startedAt: now, lastFindAt: null, shallow: dec.shallow, path: [], visited: new Set(), visitedXZ: new Set(), skip: {}, goal: null, torchDist: 0, found: 0, mission: r.mission?.id ?? null, session: true };
-  r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null, oreStall: null };
+  r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null, oreStall: null, rescans: 0, exhaustDeferrals: 0, rescanAt: 0 }; // rescans / exhaustDeferrals / rescanAt は EPISODE-GRACE-01・VIS-373 (v0.5.373)
   try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(entry, dim.id, { source: "event" }); } catch {}
   caveLog(bot, "cave:enter", `session ${dec.why} shallow=${dec.shallow} torches=${torches}`);
   cavePlaceTorch(bot, r, "entry");
@@ -9660,8 +9684,12 @@ function caveSessionExplore(bot, owner, r, step, now) {
   if (st.goal && st.goal.kind === "ore") { const id = observedAt(st.goal.cell.x, st.goal.cell.y, st.goal.cell.z); if (id != null && !isOreId(id)) { st.found++; st.lastFindAt = now; const k = `${st.goal.cell.x},${st.goal.cell.y},${st.goal.cell.z}`; caveLog(bot, "cave:collect", `${st.goal.typeId} at=${k} total=${st.found}`); s.arrive("cave-ore", k); gatherAttempt(bot, r, `cave:ore:${k}`, "cave", "observed"); st.goal = null; } }
   // CAVE-YIELD-01 修正2 (v0.5.365): 鉱石目標の停滞降格。固着した目標を外し、再走査・完遂判定へ進める
   if (caveOreStallTick(bot, r, now)) return { found: false, detail: { state: "unknown", via: "cave_skip" } };
+  // EPISODE-GRACE-01 (v0.5.373): 見回し後の再走査を待つ間は、目標なしで tick を
+  // セッションが持つ (従来判断へ渡すと leg が動き出し、観測位置が接続口から流れる。
+  // RECON-GATE の保留と同じ形)。
+  if (!st.goal && cs.rescanAt && now < cs.rescanAt) return { found: false, detail: { state: "unknown", via: "cave_sweep" } };
   // 次の行き先 (再走査は間隔を空ける。ただし目標到達・消滅の直後は即)
-  if (!st.goal || now - (cs.goalAt || 0) > 4000) {
+  if ((!st.goal || now - (cs.goalAt || 0) > 4000) && now >= (cs.rescanAt || 0)) {
     let found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) });
     // CLASSIFY-01 (v0.5.367): 探索の材料は入洞した区画の中だけに限る。鉱石の帰属は
     // 露出面 (via) が属する区画で決まるため、自分の坑道の向こう側にある別区画の鉱石や
@@ -9669,8 +9697,27 @@ function caveSessionExplore(bot, owner, r, step, now) {
     // 区画が特定できない場合は flat な結果のまま進める (従来動作)。
     const classifiedE = typeof detectCaveClassified === "function" ? detectCaveClassified(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) }) : null;
     if (classifiedE) { const compE = selectCompartment(classifiedE, { x: Math.floor(st.entry.x), y: Math.floor(st.entry.y), z: Math.floor(st.entry.z) }) || selectCompartment(classifiedE, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }); if (compE) found = compE; }
+    cs.rescans = (cs.rescans || 0) + 1;
+    // VIS-373 (v0.5.373, work-v372-ores/ANALYSIS §5.3-1): 再走査ごとの材料の実数を
+    // 残す。従来は目標が変わった時の cave:goal と ores 一覧だけで、frontier がどの
+    // 再走査で何件から何件へ減ったかが追えず、372 の即枯渇の内訳 (観測が閉じたのか
+    // 区画の合体・切替が起きたか) が確定できなかった。記録のみで判定には使わない。
+    try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:rescan", { n: cs.rescans, air: found.air, frontier: (found.frontier || []).length, ores: (found.ores || []).length }); } catch {}
     for (const o of found.ores) s.expose("candidate", `ore:${o.x},${o.y},${o.z}`);
     const comp = caveCompletion(found, want, st.skip);
+    if (comp.done && caveExhaustGraceDue(cs, comp, now, st.startedAt)) {
+      // EPISODE-GRACE-01 (v0.5.373, work-v372-ores/ANALYSIS §5.1-2): 開始直後の
+      // frontier 空は、観測途中の部分区画で閉じただけの可能性がある (372: 入洞した
+      // 部分区画の frontier が対角線1本の歩行で尽き、開始15秒で exhausted になった)。
+      // 即断せず見回し (実回転) を入れて観測を広げ、間を置いて再走査してから枯渇を
+      // 判定する。見送りは上限つき (caveExhaustGraceDue) で、使い切れば従来どおり
+      // exhausted で閉じる (入れ直し防止の枯渇印は従来経路が付ける)。
+      cs.exhaustDeferrals = (cs.exhaustDeferrals || 0) + 1;
+      cs.rescanAt = now + CAVE_EPISODE_GRACE.RESCAN_MS; cs.goalAt = now; st.goal = null;
+      try { if (!r.lookSweepState && typeof createLookSweepState === "function") r.lookSweepState = createLookSweepState(); if (r.lookSweepState && !r.lookSweepState.active && typeof startLookSweep === "function") { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(r.lookSweepState, now, by); } } catch {}
+      caveLog(bot, "cave:skip", `session exhaust_deferred_sweep n=${cs.exhaustDeferrals} air=${found.air}`, { reason: "exhaust_deferred_sweep", air: found.air });
+      return { found: false, detail: { state: "unknown", via: "cave_sweep" } };
+    }
     if (comp.done) { cs.phase = "return"; cs.doneWhy = comp.why; caveLog(bot, "cave:return", `start why=${comp.why} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
     const g = nextGoalObserved({ skip: st.skip, attempts: cs.attempts }, found, pos, want);
     const gk = g.cell ? `${g.kind}:${g.cell.x},${g.cell.y},${g.cell.z}` : g.kind;
@@ -12963,7 +13010,7 @@ function persistBotShards(bot, base, writes, previous) { return writeBotShards({
 // v0.5.361 stage 2. Fixed-size adapter work on each decision, no terrain reads.
 const gatherSupervisor = new GatherSupervisor({ gapTicks: 40 });
 let gatherSerial = 0;
-const GATHER_EXECUTION_KEYS = ['oreSearch','oreRelocate','mineLeg','spiral','work','workChain','workHoldLeg','excWalk','tunnel','d2Anchor','cave','caveS','mineRelocTo','branchFace','mTargetLoc','mTargetEntity','mLock','returnLatch','tunnelExitHold','digUp','mineGain','mineDir','mineRelocAt','mineNoGainFor','mineRetry','mineNavigation','mineDepthShift','oreBranchOnly','tunnelPath','mTargetSince','mTargetType','mTargetKind','mTargetKey','mFound','resteerGuard','resteerHintCache','mStall','plainDigMission','plainDigFoldedFor','oreBudgetTask','oreBudgets','oreSearchTask','oreSearches','oreLegOwners','target','caveDisc','caveSessLastWhy','caveSessLastKey','cavePendingAt'];
+const GATHER_EXECUTION_KEYS = ['oreSearch','oreRelocate','mineLeg','spiral','work','workChain','workHoldLeg','excWalk','tunnel','d2Anchor','cave','caveS','mineRelocTo','branchFace','mTargetLoc','mTargetEntity','mLock','returnLatch','tunnelExitHold','digUp','mineGain','mineDir','mineRelocAt','mineNoGainFor','mineRetry','mineNavigation','mineDepthShift','oreBranchOnly','tunnelPath','mTargetSince','mTargetType','mTargetKind','mTargetKey','mFound','resteerGuard','resteerHintCache','mStall','plainDigMission','plainDigFoldedFor','oreBudgetTask','oreBudgets','oreSearchTask','oreSearches','oreLegOwners','target','caveDisc','caveSessLastWhy','caveSessLastKey','cavePendingAt','caveEntryHold','caveEntryHoldSpent'];
 const GATHER_PENDING_KEYS = ['pendingAfterTool','pendingGearSet','pendingConditionOrder','pendingHuntResume','pendingHuntOrder','requestedTool','toolAppliedLegIdx','toolNeed'];
 function gatherIdentity(s) { return { orderId:s.orderId, taskId:s.taskId, legId:s.legId, epoch:s.epoch, dimension:s.dimension }; }
 function isOwnedGather(r, leg = null) {
