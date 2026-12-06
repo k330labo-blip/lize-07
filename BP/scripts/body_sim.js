@@ -1,5 +1,6 @@
 import { scanColumn } from "./nav.js";
 import { planPitStair } from "./pit_escape_math.js";
+import { createLeaseTable, shadowApproach } from "./body_lease.js";
 
 export const BODY = {
   TAG: "lize_body",
@@ -80,6 +81,13 @@ function* waypoints(from, goal, probe) {
 export function createBodyManager(gt, mc, hooks) {
   const available = typeof gt?.spawnSimulatedPlayer === "function";
   const owned = new Set();
+  // BODY-LEASE-01 (v0.5.377, 移動1本化 単位B): 身体への移動指令の単一の発行口。有効な使用権は同時に1つ。
+  //   競合 (別の持ち主が生きた使用権を持っている) や token の不一致 (古い epoch) の指令は身体へ届かず、approach:lease_conflict (outcome:"denied") を残す。
+  //   shadow: 使用権の取得・差し替えのたびに「接近層なら何を選ぶか」を approach:shadow へ記録する (記録のみ。実指令には使わない)。
+  const leases = createLeaseTable({
+    ev: hooks.leaseEv,
+    onGrant: (r, token, cmd, how) => { try { hooks.leaseEv?.(r, "shadow", cmd.owner, { how, requestId: token.requestId, epoch: token.epoch, key: cmd.requestKey ?? null, ...shadowApproach(cmd.owner, cmd.requestKey) }); } catch {} },
+  });
   // v0.5.332: 通し番号 (serial) は廃止。名前は bodyNameOf
 
   function dispose(sim) {
@@ -104,6 +112,7 @@ export function createBodyManager(gt, mc, hooks) {
     try {
       if (!valid(body.sim)) { release(r); return false; }
       try { body.sim.stopMoving(); } catch {}
+      leases.release(r, "relocated"); // 呼び寄せ・救出: 身体ごと連れ直す。旧操作の使用権は解く
       body.sim.teleport({ ...bot.location }, { dimension: bot.dimension });
       body.sync = { ...bot.location }; body.waypoint = null; body.walk = null; body.goalKey = null; body.gaveUp = null;
       return true;
@@ -113,6 +122,7 @@ export function createBodyManager(gt, mc, hooks) {
   function release(r) {
     const body = r.body;
     r.body = null;
+    leases.release(r, "body_released");
     if (!body) return;
     owned.delete(body.simId);
     if (body.custody) { try { LENT.delete(body.custody.botId); } catch {} } // v0.5.324: 道具は dispose がその場へ落とす (リゼが拾い直す)
@@ -178,11 +188,14 @@ export function createBodyManager(gt, mc, hooks) {
     body.waypoint = null;
   }
 
+  function navAtGoal(r, pos, goal) {
+    const precise = !!r.structureRun?.walkRoute || r.structureRun?.phase === "portal";
+    return !goal || (Math.hypot(pos.x - goal.x, pos.z - goal.z) <= (precise ? 0.48 : 0.95) &&
+        Math.abs(pos.y - goal.y) <= (precise ? 0.48 : 1.1));
+  }
   function navigate(bot, r, body, goal, opts, now) {
     const sim = body.sim, pos = sim.location;
-    const precise = !!r.structureRun?.walkRoute || r.structureRun?.phase === "portal";
-    if (!goal || (Math.hypot(pos.x - goal.x, pos.z - goal.z) <= (precise ? 0.48 : 0.95) &&
-        Math.abs(pos.y - goal.y) <= (precise ? 0.48 : 1.1))) {
+    if (navAtGoal(r, pos, goal)) {
       stop(body);
       return goal ? "arrived" : "idle";
     }
@@ -342,14 +355,19 @@ export function createBodyManager(gt, mc, hooks) {
     body.sync = { ...bot.location };
     if (r.bodyBreak || body.custody) { try { const y = sim.getRotation().y; if (Number.isFinite(y)) { try { sim.setBodyRotation?.(y); } catch {} r.moveYaw = y; r.moveAt = Date.now(); r.holdFacing = { yaw: y, at: Date.now() }; } } catch {} } // v0.5.335: 身体の胴体を顔の向きへ揃え (手の道具は胴体に付く)、リゼはその向きへぴったり合わせる (r.holdFacing) // EQUIP-BONES-01: 道具を身体へ貸している間 (掘る・殴る) は、見えているリゼの向きを身体に揃える。身体の手の道具がリゼの右手に重なって見える (透明な身体の持ち物はエンジンが描くため消せない)
     if (r.bodyBreak) { const sv = superviseBreak(bot, r, { now, container: opts.container, typeIdAt: opts.typeIdAt }); if (sv && sv.status === "pending") { r.simMove = { status: "working" }; return "arrived"; } } // B1/v0.5.322: 壊している間は歩かせない。完了・時間切れ・置き去りは毎 tick ここでも判定し、止まり続けない
+    // BODY-LEASE-01: 一般移動 (navigate 系) の指令は "nav" の使用権で発行する。安全系 (液体退避・浮上) は使用権を明示的に奪う。
+    const safety = !!(r.liquidEscape || r.waterExit);
+    const navLease = (key) => leases.gate(r, { owner: "nav", channel: "navigate", requestKey: key, now, force: safety, reason: "preempted:safety" });
+    const denied = (g) => { r.simMove = { status: "moving", leaseDenied: g.holder || true }; return "moving"; }; // 呼び出し側 (main の移動 tick) は従来の戻り値の語彙だけを受ける。拒否は EV に残る
     if (r.structureBoat) {
-      if (!r.structureBoat.dive) stop(body);
+      if (!r.structureBoat.dive) { const g = navLease("boat"); if (g.ok) stop(body); }
       r.simMove = { status: "sailing" };
       return "sailing";
     }
     const portal = r.structureRun?.phase === "portal" ? r.structureRun.portalState?.portal : null;
     if (portal && cellKey(portal) === cellKey(r.target) && distance(pos, r.target) <= 1.25 &&
         typeof sim.moveToLocation === "function") {
+      { const g = navLease("portal:" + cellKey(r.target)); if (!g.ok) return denied(g); }
       stop(body);
       sim.moveToLocation(r.target, 1);
       r.simMove = { status: "moving" };
@@ -358,6 +376,7 @@ export function createBodyManager(gt, mc, hooks) {
     const escape = r.liquidEscape;
     const float = (escape?.float || escape?.swim) && cellKey(escape.dest) === cellKey(r.target);
     if (float && (sim.isInWater || body.floatRise?.escape === escape) && typeof sim.jump === "function" && (escape.float || typeof sim.moveToLocation === "function")) {
+      { const g = navLease("float:" + cellKey(escape.dest)); if (!g.ok) return denied(g); }
       try { floatAssist(bot, r, body, sim, opts, now, escape); } catch {}
       const rise = body.floatRise; const drive = rise?.escape === escape ? (rise.stage === "bank" || rise.stage === "grounded") ? rise.bank : rise.transit || rise.surface : escape.dest; const goal = cellKey(drive) + ":" + (rise?.stage || "surface");
       if (body.goalKey !== goal || body.floatEscape !== r.liquidEscape || rise?.redrive) {
@@ -372,8 +391,11 @@ export function createBodyManager(gt, mc, hooks) {
       return "moving";
     }
     body.floatEscape = null;
+    const idleNoop = navAtGoal(r, pos, r.target) && !body.goalKey && !body.waypoint; // 目標に着いていて何も走っていない: 発行する指令が無いので使用権は要らない
+    if (!idleNoop) { const g = navLease(r.target ? cellKey(r.target) : ""); if (!g.ok) return denied(g); }
     opts.doors(bot, r, pos, body.goalKey === cellKey(r.target) ? body.waypoint || r.target : r.target);
     const status = navigate(bot, r, body, r.target, opts, now);
+    if (status === "arrived" || status === "idle") leases.release(r, "settled", { owner: "nav", now });
     if (status !== "blocked") { r.simMove = { status }; if (status !== "airborne") body.blockedSince = null; }
     else { if (body.blockedSince == null) body.blockedSince = now; tryPitEscape(bot, r, body, opts, now); }
     return status;
@@ -419,6 +441,7 @@ export function createBodyManager(gt, mc, hooks) {
   function followExcavation(bot, r, reason) {
     const body = r.body;
     if (!body || !valid(body.sim) || body.sim.dimension.id !== bot.dimension.id) return;
+    leases.release(r, "excavation_sync"); // 旧方式 (モデルの teleport) に倒れた: 身体を再配置するので歩行・経路の使用権は終わる
     stop(body);
     const pos = bot.location;
     if (distance(pos, body.sim.location) > 0.05) {
@@ -562,7 +585,19 @@ export function createBodyManager(gt, mc, hooks) {
     return { status: "done", weaponBroke: u.broke };
   }
   // 掘削の前進・坑道の帰り道: 身体が隣のマスへ歩く (テレポートしない)。モデルは身体へ追従する
+  // BODY-LEASE-01: 掘削歩行も使用権を通す。owner は呼び出し側の名乗り (exc / reach_act / cave …)、opts.requestKey は要求の同一性
+  //   (excWalk なら理由)。opts.lease を渡す呼び出しは token が現在の使用権と完全一致した時だけ受ける。拒否は歩行中 (walking) の形で返し、
+  //   呼び出し側が自分の見切り・期限で畳む (拒否を失敗に変えて teleport 等の旧フォールバックへ落とさない)。
   function walkTo(bot, r, dest, opts) {
+    if (!bodyFor(bot, r)) return walkToRaw(bot, r, dest, opts);
+    const now = opts.now, owner = opts.owner || "walk";
+    const g = leases.gate(r, { owner, channel: "walkTo", requestKey: opts.requestKey ?? null, opKey: cellKey(dest), now, token: opts.lease });
+    if (!g.ok) return { status: "walking", denied: true, reason: "lease_denied", why: g.reason, holder: g.holder };
+    const res = walkToRaw(bot, r, dest, opts);
+    if (res.status !== "walking") leases.release(r, "walk_" + res.status + (res.reason ? ":" + res.reason : ""), { owner, now });
+    return { ...res, lease: g.token };
+  }
+  function walkToRaw(bot, r, dest, opts) {
     const now = opts.now; const body = bodyFor(bot, r);
     const stats = r.bodyActionStats ??= { breakStarted: 0, breakDone: 0, breakTimeout: 0, breakUnavailable: {}, attack: 0, attackUnavailable: {}, walk: 0, walkFailed: 0 };
     if (!body || !body.actions.walk) return { status: "unavailable", reason: !body ? "no_body" : "api_missing:navigateToLocation" };
@@ -629,6 +664,23 @@ export function createBodyManager(gt, mc, hooks) {
     }
     return { status: "failed", reason: "climb_budget" };
   }
+  // 中断 (キャンセル・安全系の割込み) の後始末: 使用権を理由つきで解放し、走っている移動を止める。goal=経路歩行の目標・中継点も消す / walk=掘削歩行の状態も消す
+  function cancelMotion(r, reason, o = {}) {
+    leases.release(r, reason || "cancel");
+    const body = r.body; if (!body) return false;
+    try { body.sim.stopMoving?.(); } catch {}
+    if (o.goal) { body.goalKey = null; body.waypoint = null; }
+    if (o.walk) body.walk = null;
+    return true;
+  }
+  // 回復の積み上げ (tickRecoveryPillar) の跳躍: 安全系なので使用権を明示的に奪って発行する (旧: stopMoving → jump の直接呼び)。
+  //   一発の指令なので保持しない (跳躍の発行後に解放)。戻り値は jump() が拒否 (false) でなければ true。例外は呼び出し側が受ける。
+  function pillarJump(r, now) {
+    const sim = r.body?.sim; if (!sim) return false;
+    leases.gate(r, { owner: "recovery_pillar", channel: "pillar", requestKey: "pillar", now, force: true, reason: "preempted:recovery_pillar" });
+    try { sim.stopMoving(); return sim.jump() !== false; }
+    finally { leases.release(r, "pillar_jump_issued", { owner: "recovery_pillar", now }); }
+  }
   function drainLoot(bot, r, container) { const body = bodyFor(bot, r); if (!body || body.custody) return; try { moveLoot(bot, body.sim, container); } catch {} }
 
   function isBody(entity) {
@@ -638,5 +690,7 @@ export function createBodyManager(gt, mc, hooks) {
 
   return {
     available, tick, followExcavation, cleanup, isBody, release, measureRange, breakAt, attackAt, walkTo, syncRecoveryPose, drainLoot, superviseBreak, lentOf, relocate,
+    // BODY-LEASE-01: 使用権の公開口 (取得は token を返す。token つきの指令は現在の使用権と完全一致した時だけ通る)
+    acquireLease: (r, cmd) => leases.gate(r, cmd), leaseRelease: (r, reason, o) => leases.release(r, reason, o), leaseCurrent: (r) => leases.current(r), leaseStats: (r) => leases.stats(r), cancelMotion, pillarJump,
   };
 }

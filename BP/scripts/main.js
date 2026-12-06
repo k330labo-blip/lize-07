@@ -5,7 +5,7 @@ import { GatherSession, GatherSupervisor, endGatherOrder as endGatherSession, ow
 import { world, system, ItemStack, EquipmentSlot } from "@minecraft/server";
 import * as mcServer from "@minecraft/server";
 import * as mcGametest from "@minecraft/server-gametest";
-import { BODY, createBodyManager } from "./body_sim.js";
+import { BODY, createBodyManager } from "./body_sim.js"; import { createApproach, bodyAdapter, viewFromObservedSpace } from "./approach.js"; import { targetKeyOf } from "./approach_math.js"; import { CAVE_APPROACH, goalSpec, returnSpec, ENTRY, newEntry, enterCave, startExploring, bodyInsideCompartment, resolveCompartment, noteAnchorStatus, deferLedgerOf, deferSpent, noteDeferCap, classify as classifyApproach, oreHoldValid } from "./cave_approach.js"; // CAVE-APPROACH-01 (v0.5.377 単位D)
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui"; import { buildStatusView, decideCancel } from "./status_menu.js"; // UI-SIMPLE-01: 右クリックの GUI は作業状況の確認と中断だけ
 import { BOT_ID, REMOTE_ID, GVC_HOSTILE_SET, isContainerBlock, isValuable, isFood, isJunk, isWeaponish, RANGED_IDS, BOSS_IDS, ACT_LINE_CATEGORY, ACT_LABEL, FLY_ENABLE, WALK_DEFAULT, DELIVER_RANGE, LT_DELIVER_FAIL_LIMIT, LT_DELIVER_TIMEOUT_MS, BUILD_NO_PROGRESS_TIMEOUT_MS, VERSION, LIZE_DEBUG, LIZE_DEBUG_ALL, GOAP_ADOPT_S1B, ACTUATOR_MODE, PERCEPTION_SHADOW_ENABLE } from "./config.js";
 import { decide, decideGaze } from "./brain.js";
@@ -213,6 +213,32 @@ function clearPendingCondition(bot, r) { try { r.pendingConditionOrder = null; d
 // 失敗の可視化（v0.4.1）: 握り潰す代わりに記録する。本人の文脈（c.x.lastFail）と状態表示に戻し、
 // 開発中は [LIZE DEBUG] ログも残す（同じ失敗は初回3回＋20回ごとだけ出してログを埋めない）。
 const eventLog = createEventLog({emit: line => console.warn(line), enabled: () => LIZE_DEBUG_ALL || LIZE_DEBUG, all: () => LIZE_DEBUG_ALL}); let eventSumTick = 0; const failStats = { total: 0, byWhere: {} };
+// APPROACH-OBS-01 (v0.5.377, 移動1本化 単位A / unified-approach/INTEGRATED_DESIGN §6): 計測専用。接近層はまだ存在しない。現行の移動経路 (到達支援・坑道・出口規則・登り迂回・洞窟セッション・身体の歩行発行口) の開始・終了・失敗の地点から approach:* の EV を出すだけで、分岐・閾値・タイミング・状態遷移は一切変えない。追跡は WeakMap 側 (r へは書かない)、全て try で包み、失敗しても呼び出し側へ影響しない。
+const approachObs = new WeakMap(); let approachSeq = 0, approachDiag = null;
+function approachSlot(r) { let s = approachObs.get(r); if (!s) approachObs.set(r, s = {}); return s; }
+function approachEv(r, key, owner, fields) { try { eventLog.ev("approach:" + key, { owner, ...fields }); } catch {} }
+function approachOpen(r, owner, tk, arrival, fields) { try { const s = approachSlot(r), cur = s[owner]; if (cur && cur.key === tk) return false; s[owner] = { key: tk, id: ++approachSeq }; eventLog.ev("approach:request", { owner, reqId: s[owner].id, target: tk, arrival, replaced: cur ? cur.key : null, ...fields }); return true; } catch { return false; } }
+function approachClose(r, owner, key, fields) { try { const s = approachSlot(r), cur = s[owner]; if (cur) delete s[owner]; eventLog.ev("approach:" + key, { owner, reqId: cur ? cur.id : null, target: cur ? cur.key : null, open: cur ? 1 : 0, ...fields }); } catch {} }
+function approachReachPre(r, target) { const tk = `${target.x},${target.y},${target.z}`, act = r.reachAct && r.reachAct.key === tk ? r.reachAct : null; approachDiag = null; return { tk, act: act ? act.kind : null, done: act ? act.done : null, best: r.reachWatch && r.reachWatch.key === tk ? r.reachWatch.best : null }; }
+function approachReachPost(bot, r, target, tag, needsAccess, ra, pre) {
+  const ow = "reach:" + tag, s = approachObs.get(r), tk = pre.tk, isOpen = !!(s && s[ow]);
+  if (ra === null && !pre.act && !isOpen) return; // 届いている・見張り中の通常運転は記録しない (ホットパス)
+  const act = r.reachAct && r.reachAct.key === tk ? r.reachAct : null;
+  if (ra !== null || pre.act) approachOpen(r, ow, tk, /ore|mine|wood/.test(tag) ? "work_ready" : "occupy", { legacy: "reachAssist", tag });
+  if (act && !pre.act) approachEv(r, "remedy", ow, { via: act.kind, steps: act.steps ?? null, target: tk });
+  else if (ra === "working" && !pre.act && !act) approachEv(r, "remedy", ow, { via: "leaves_break", target: tk });
+  if (pre.act && !act && ra === "working") approachEv(r, "progress", ow, { kind: "remedy_done", via: pre.act, target: tk });
+  else if (act && act.kind === "pillar" && pre.done != null && act.done !== pre.done) approachEv(r, "progress", ow, { kind: "pillar_step", done: act.done, steps: act.steps, target: tk });
+  else { const b = r.reachWatch && r.reachWatch.key === tk ? r.reachWatch.best : null; if (pre.best != null && b != null && b < pre.best - 0.5) approachEv(r, "progress", ow, { kind: "distance", best: Math.round(b * 10) / 10, target: tk }); }
+  if (ra === "give_up") approachClose(r, ow, "blocked", { reason: approachDiag || "no_option", legacy: "give_up", tag });
+  else if (ra === null && isOpen) { const dd = Math.hypot(target.x + 0.5 - bot.location.x, target.y + 0.5 - bot.location.y, target.z + 0.5 - bot.location.z); if (approachDiag === "reached" || (!needsAccess && dd <= REACH.REACH)) approachClose(r, ow, "arrived", { basis: "distance_only", d: Math.round(dd * 10) / 10, tag }); }
+}
+function approachObserveBodies(raw) {
+  const o = Object.create(raw), slot = r => { const s = approachSlot(r); return s.body || (s.body = { nav: null, walk: null, walkKey: null }); }; /* 単位B: 競合は身体使用権 (body_lease) が拒否と同時に記録する。ここは request/arrived/blocked の遷移追跡だけ */
+  o.tick = (bot, r, opts) => { const res = raw.tick(bot, r, opts); try { if (r.simMove?.leaseDenied) return res; const b = slot(r); if (res !== b.nav) { b.nav = res; const tk = r.target ? `${Math.floor(r.target.x)},${Math.floor(r.target.y)},${Math.floor(r.target.z)}` : null; if (res === "moving") approachOpen(r, "body_nav", tk, "occupy", { legacy: "bodies.tick" }); else if (res === "arrived") approachClose(r, "body_nav", "arrived", { legacy: "bodies.tick" }); else if (res === "blocked") approachClose(r, "body_nav", "blocked", { reason: r.simMove?.reason || "blocked", legacy: "bodies.tick" }); } } catch {} return res; };
+  o.walkTo = (bot, r, dest, opts) => { const res = raw.walkTo(bot, r, dest, opts); try { if (res.denied) return res; const b = slot(r); const tk = `${Math.floor(dest.x)},${Math.floor(dest.y)},${Math.floor(dest.z)}`, st = res.status; if (st !== b.walk || tk !== b.walkKey) { b.walk = st; b.walkKey = tk; const via = r.excWalk && r.excWalk.dest === dest ? "exc:" + r.excWalk.reason : r.reachAct && r.reachAct.dest === dest ? "reach_act" : r.caveS ? "cave" : r.cave ? "cave_legacy" : "other", quiet = via === "exc:tunnel_advance"; if (st === "walking") { if (!quiet) approachOpen(r, "body_walk", tk, "occupy", { legacy: "bodies.walkTo", via }); } else if (st === "arrived") { if (!quiet) approachClose(r, "body_walk", "arrived", { via }); } else approachClose(r, "body_walk", "blocked", { reason: res.reason || st, via }); } } catch {} return res; };
+  return o;
+}
 // cycle0955 (Phase4): fail 文脈 snap 受け渡し (記録のみ、x は材料が無いため null のまま)
 function noteFail(bot, where, err, opts) {
   if (!opts?.eventCounted) eventLog.ev(where, opts?.evFields); failStats.total++; failStats.byWhere[where] = (failStats.byWhere[where] || 0) + 1;
@@ -2216,7 +2242,7 @@ function clearPathAhead(bot, r, blocked) {
   }
 }
 // v0.4.70: 体 (模擬プレイヤー) の管理
-const bodies = createBodyManager(mcGametest, mcServer, { countEvent: where => eventLog.ev(where), noteFail: (bot, where, err, opts) => noteFail(bot, where, err, opts) });
+const bodies = approachObserveBodies(createBodyManager(mcGametest, mcServer, { leaseEv: approachEv, countEvent: where => eventLog.ev(where), noteFail: (bot, where, err, opts) => noteFail(bot, where, err, opts) }));
 if (!bodies.available) console.warn("[LIZE] SIMMOVE unavailable. Surface movement stopped. Enable Beta APIs.");
 system.run(() => bodies.cleanup());
 system.runInterval(() => bodies.cleanup(), 100);
@@ -2267,7 +2293,7 @@ system.runInterval(() => {
     try { const insideRes = bot.isInWater ? "water" : ((r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFreezing) ? "powder_snow" : null); if (!r.residueState) r.residueState = createResidueState(); const rtRes = residueTick(r.residueState, insideRes, Date.now()); r.residueState = rtRes.state; if (rtRes.emit) { r.lastResidue = { medium: rtRes.medium, particle: rtRes.particleId, at: Date.now() }; if (rtRes.particleId) { try { emitResidueParticle(bot.dimension, bot.location, rtRes.medium); } catch {} } } } catch {}
     try { if (!r.breathColdState) r.breathColdState = { lastFiredAtMs: null, nextDueAtMs: null, coldSinceMs: null, fireCount: 0, wasEligible: false }; const bx = r.lastCtx?.x; const firedB = noteBreathCold(r.breathColdState, { cold: bx?.biome === "snow", inPowderSnow: bx?.selfFreezing === true, inWater: !!bot.isInWater, dimension: (() => { try { return bot.dimension.id; } catch { return null; } })(), danger: !!((r.lastCtx?.danger?.safetyCount ?? 0) > 0), falling: r.selfFalling === true, nowMs: Date.now() }); if (firedB) r.lastBreathCold = { at: Date.now(), count: r.breathColdState.fireCount }; } catch {} // POLISH-FX-BREATHCOLD-01 (cycle1343): 寒冷地で約4秒周期に発火を記録のみ (粒子ID未照合のため spawnParticle は呼ばない、ENVRESIDUE と同方式・実機確認待ち)
     try { const fallingNow = !!(r.lastCtx && r.lastCtx.x && r.lastCtx.x.selfFalling); if (fallingNow) { if (typeof r.selfFallPeakY === "number") r._landPeakY = r.selfFallPeakY; } else if (r._landFalling) { const peak = (typeof r._landPeakY === "number") ? r._landPeakY : bot.location.y; if (peak - bot.location.y >= 2) { const below2 = bot.dimension.getBlock({ x: Math.floor(bot.location.x), y: Math.floor(bot.location.y - 0.5), z: Math.floor(bot.location.z) }); if (below2 && solidOfTypeId(below2.typeId)) { try { sfxLand(bot.dimension, bot.location, below2.typeId); } catch {} } } r._landPeakY = null; } r._landFalling = fallingNow; } catch {}
-    const excavation = r.excavationMove || (r.tunnelExiting ? "tunnel_return" : null); if (r.bodyBreak) { try { bodies.superviseBreak(bot, r, { now: system.currentTick, container: invOf(bot), typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, wanted: (l) => (typeof bodyBreakWanted === "function") && bodyBreakWanted(r, l) }); } catch {} } /* v0.5.322: 破壊の完了・時間切れ・置き去りを移動の経路に依らず毎回判定 */ if (r.digUp?.pillar && (r.waterExit || r.liquidEscape)) r.digUp.pillar = null; if (r.digUp?.pillar && typeof tickRecoveryPillar === "function") { try { tickRecoveryPillar(bot,r); bodies.syncRecoveryPose(bot,r); } catch {} continue; } if (r.excWalk && (r.waterExit || r.liquidEscape)) { r.excWalk = null; try { r.body?.sim?.stopMoving(); if (r.body) r.body.walk = null; } catch {} } if (r.excWalk && typeof tickExcWalk === "function") { let consumedW = false; try { consumedW = tickExcWalk(bot, r); } catch {} if (consumedW) continue; }
+    const excavation = r.excavationMove || (r.tunnelExiting ? "tunnel_return" : null); if (r.bodyBreak) { try { bodies.superviseBreak(bot, r, { now: system.currentTick, container: invOf(bot), typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, wanted: (l) => (typeof bodyBreakWanted === "function") && bodyBreakWanted(r, l) }); } catch {} } /* v0.5.322: 破壊の完了・時間切れ・置き去りを移動の経路に依らず毎回判定 */ if (r.digUp?.pillar && (r.waterExit || r.liquidEscape)) r.digUp.pillar = null; if (r.digUp?.pillar && typeof tickRecoveryPillar === "function") { try { tickRecoveryPillar(bot,r); bodies.syncRecoveryPose(bot,r); } catch {} continue; } if (r.excWalk && (r.waterExit || r.liquidEscape)) { r.excWalk = null; try { bodies.cancelMotion(r, "safety:liquid", { walk: true }); } catch {} } if (r.excWalk && typeof tickExcWalk === "function") { let consumedW = false; try { consumedW = tickExcWalk(bot, r); } catch {} if (consumedW) continue; }
     if (r.caveReturnMove || r.woodReachMove || (r.digUp?.why === "exit_hold" && !r.liquidEscape)) continue; if ((!excavation || (typeof excavationByBody === "function" && excavationByBody(r))) && !(typeof simLegacyHold === "function" && simLegacyHold(bot, r))) { // v0.5.325 §6: 身体が作れない間は旧経路で動く / B1 (v0.5.320 後半): 掘削・坑道中の移動も身体が歩く
       const previous = r.simMove?.status;
       let status = "blocked";
@@ -3350,7 +3376,7 @@ function tickLiquidEscape(bot, owner, r) {
     r.work = null; r.tunnel = null; r.d2Anchor = null; r.spiral = null; r.mineDir = null;
     const dest = chooseLiquidEscape(bot, owner, r, pos, now, huntChase);
     noteFail(bot, "liquid:stand_escape", new Error(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} dest=${dest ? "ok" : "none"}${r.wetZone ? ` zone_d=${Math.round(Math.hypot(pos.x - r.wetZone.x, pos.z - r.wetZone.z))} zone_live=${now < r.wetZone.until ? 1 : 0} moves=${r.zoneMoves || 0}` : ""}${r.huntWaterWait ? " hunt" : ""}`)); // v0.5.328 §D: 区域移動の後の退避が、元の区域から何ブロックの所で起きたか
-    if (!dest) { if (!recovery.dug && startDigUp(bot, r, "liquid_no_dest")) { recovery.dug = true; r.mineLeg = null; r.tunnelExiting = false; r.simMove = null; r.target = { ...pos }; r.excavationMove = "dig_up"; r.excWalk=null; if (r.body) { r.body.goalKey = null; r.body.floatRise=null; r.body.floatEscape=null; } try {r.body?.sim?.stopMoving();}catch{} noteFail(bot,"liquid:dig_handoff",new Error("state=started why=liquid_no_dest")); return true; } return finishFailedLiquidEscape(bot, owner, r, recovery); }
+    if (!dest) { if (!recovery.dug && startDigUp(bot, r, "liquid_no_dest")) { recovery.dug = true; r.mineLeg = null; r.tunnelExiting = false; r.simMove = null; r.target = { ...pos }; r.excavationMove = "dig_up"; r.excWalk=null; if (r.body) { r.body.goalKey = null; r.body.floatRise=null; r.body.floatEscape=null; } try {bodies.cancelMotion(r,"safety:dig_handoff");}catch{} noteFail(bot,"liquid:dig_handoff",new Error("state=started why=liquid_no_dest")); return true; } return finishFailedLiquidEscape(bot, owner, r, recovery); }
     recovery.tries++; r.liquidEscape = { task:r.longtask, mission:r.mission, dest: dest.point, startedAt: now, until: Math.min(now + (dest.zone ? 45000 : 12000), recovery.at + 60000), zone: dest.zone, float: dest.float, surface: dest.point?.surface || (dest.float ? swimUpDest(bot, bot.dimension, pos, () => true, true)?.surface : null) }; r.simMove = null;
     if (!r.liquidWarnAt || now - r.liquidWarnAt > 60000) { r.liquidWarnAt = now; try { say(owner, bot, r.liquidWhy === "drown" ? "息が続かないので、いったん水から上がります" : "足元が水や溶岩で掘れません。乾いた場所へ移ってやり直します", true); } catch {} }
     return true;
@@ -3363,6 +3389,7 @@ function lavaNear(dim, c) {
   return false;
 }
 function abandonTunnel(bot, owner, r, why) {
+  try { approachClose(r, "tunnel", "blocked", { reason: String(why), legacy: "abandonTunnel" }); /* APPROACH-OBS-01 */ } catch {}
   r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = Date.now() + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = Date.now(); // queue0-A bug2 (cycle1728): trunk-unit ban
   r.tunnel = null; r.d2Anchor = null; r.work = null;
   try { r.lastBreak = { act: "BREAK", ok: false, reason: why, item: null, at: Date.now() }; commitLastAction(r, r.lastBreak); } catch {}
@@ -3371,7 +3398,8 @@ function abandonTunnel(bot, owner, r, why) {
 // 掘った道をたどって地上へ戻る。掘り作業中でなく、地中にいて、行き先が 6 ブロック以上先のときだけ
 function exitTunnelIfNeeded(bot, r) {
   try { if (typeof noteBreadcrumb === "function") noteBreadcrumb(bot, r); if (r.excWalk || r.waterExit || r.liquidEscape) return; if (typeof tickDigUp === "function" && tickDigUp(bot, r)) return; // B1
-    if (!r.tunnelPath || !r.tunnelPath.length) { if (r.tunnelExiting) { try { noteFail(bot, "tunnel:exit_done", new Error(`steps=${r.exitSteps || 0} climbs=${r.exitClimbs || 0}`)); } catch {} } r.tunnelExiting = false; r.tunnelExitHold = null; return; }
+    if (!r.tunnelPath || !r.tunnelPath.length) { if (r.tunnelExiting) { try { try { approachClose(r, "exit_rule", "arrived", { steps: r.exitSteps || 0, legacy: "exit_done" }); } catch {} noteFail(bot, "tunnel:exit_done", new Error(`steps=${r.exitSteps || 0} climbs=${r.exitClimbs || 0}`)); } catch {} } r.tunnelExiting = false; r.tunnelExitHold = null; return; }
+    if (typeof caveExitRuleOff === "function" && caveExitRuleOff(bot, r)) return; // 単位D: 洞窟エピソードに干渉する範囲では出口ルールを無効化 (approach:exit_rule_disabled を記録)。足跡の記録 (noteBreadcrumb) は上で済み
     if (r.tunnelExiting && r.work) r.work = null; // 戻る間は掘りかけを捨てる
     const p = bot.location; if (!r.tunnelExiting && typeof redirectMiningExit === "function" && redirectMiningExit(bot, r)) return;
     const last = r.tunnelPath[r.tunnelPath.length - 1]; if (r.tunnelExiting && typeof exitRejoin === "function" && exitRejoin(bot, r, p)) return;
@@ -3382,7 +3410,7 @@ function exitTunnelIfNeeded(bot, r) {
       if (working) { try { const wb = bot.dimension.getBlock(r.work.loc); if (!wb || wb.typeId !== r.work.typeId) { working = false; r.work = null; } } catch {} } // 掘り終えて空気になった作業は捨てる
       if (r.tunnel || working || !r.target || dist(p, r.target) < 6) return;
       // 帰り道が残っている = 自分で掘ったトンネルの中。真上が自分で掘った縦穴だと地形判定では地上に見えるので、記録で判断する
-      if (typeof countMiningExit === "function") countMiningExit(r); r.tunnelExiting = true; r.tunnelExitingWhy = "tunnel_exit"; try { noteFail(bot, "tunnel:exiting_set", new Error("why=tunnel_exit")); } catch {} r.exitSteps = 0; r.exitClimbs = 0; try { noteFail(bot, "tunnel:exit_start", new Error(`path=${r.tunnelPath.length} body=${!!(bodies.available && r.body)} d_last=${dist(p, last).toFixed(1)} target=${r.target ? `${Math.floor(r.target.x)},${Math.floor(r.target.y)},${Math.floor(r.target.z)}` : "null"}`)); } catch {} // 戻り始めたら入口まで戻り切る (地表の手前で止まると、斜めの通路から出られない)。target は VIS-374 (v0.5.374, work-v372-goal-loop/ANALYSIS §7): 開始条件 (r.target が6セル以上先) を満たした target の供給元を後から特定できるように残す (s372-f では記録が無く特定できなかった)
+      if (typeof countMiningExit === "function") countMiningExit(r); r.tunnelExiting = true; r.tunnelExitingWhy = "tunnel_exit"; try { approachOpen(r, "exit_rule", r.target ? `${Math.floor(r.target.x)},${Math.floor(r.target.y)},${Math.floor(r.target.z)}` : "null", "occupy", { legacy: "exitTunnelIfNeeded", path: r.tunnelPath.length, cave: r.cave ? 1 : 0, session: r.caveS ? 1 : 0, work: r.work ? 1 : 0 }); } catch {}  try { noteFail(bot, "tunnel:exiting_set", new Error("why=tunnel_exit")); } catch {} r.exitSteps = 0; r.exitClimbs = 0; try { noteFail(bot, "tunnel:exit_start", new Error(`path=${r.tunnelPath.length} body=${!!(bodies.available && r.body)} d_last=${dist(p, last).toFixed(1)} target=${r.target ? `${Math.floor(r.target.x)},${Math.floor(r.target.y)},${Math.floor(r.target.z)}` : "null"}`)); } catch {} // 戻り始めたら入口まで戻り切る (地表の手前で止まると、斜めの通路から出られない)。target は VIS-374 (v0.5.374, work-v372-goal-loop/ANALYSIS §7): 開始条件 (r.target が6セル以上先) を満たした target の供給元を後から特定できるように残す (s372-f では記録が無く特定できなかった)
     }
     let step = null;
     for (let i = 0; i < 4 && r.tunnelPath.length; i++) {
@@ -3397,13 +3425,13 @@ function exitTunnelIfNeeded(bot, r) {
           if (th.lastAt && now > th.lastAt) th.totalMs += Math.min(now - th.lastAt, 2000); // TUNNEL-EXIT-HOLD-SPARSE-DISCARD 是正 (cycle0252): 間隔2000ms以上の丸ごと破棄をキャップ加算へ (holdHeld 是正と同型)
           th.lastAt = now;
           if (!th.noted) { th.noted = true; noteFail(bot, "tunnel:exit_hold", new Error(`${key} why=${r.lastTunnelGate?.why || "-"} from=${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`)); } // v0.5.329: 何で待ったかを残す
-          if (th.totalMs > 3000 && typeof startDigUp === "function" && startDigUp(bot, r, "exit_hold")) { r.tunnelPath = []; r.tunnelExiting = false; r.tunnelExitHold = null; } else if (th.totalMs > 30000) { noteFail(bot, "tunnel:exit_hold_exhausted", new Error(key)); r.tunnelPath = []; r.tunnelExiting = false; r.tunnelExitHold = null; }
+          if (th.totalMs > 3000 && typeof startDigUp === "function" && startDigUp(bot, r, "exit_hold")) { r.tunnelPath = []; r.tunnelExiting = false; r.tunnelExitHold = null; } else if (th.totalMs > 30000) { try { approachClose(r, "exit_rule", "blocked", { reason: "exit_hold_exhausted", legacy: "exitTunnelIfNeeded" }); } catch {} noteFail(bot, "tunnel:exit_hold_exhausted", new Error(key)); r.tunnelPath = []; r.tunnelExiting = false; r.tunnelExitHold = null; }
         } catch {}
         break;
       }
       step = g.dest; r.tunnelExitHold = null; if (typeof excavationMoveTo === "function") { if (excavationMoveTo(bot, r, step, "tunnel_return")) { if (r.excWalk) { r.tunnelPath.push(cand); r.excWalk.breadcrumb = cand; } break; } /* v0.5.337 §1 形D: 身体が歩く時は 1 段ずつ。歩き出す前の位置から 2〜4 段先を検査すると螺旋の角で segment_blocked (exit_hold) か階段を掘る、通れても行き先が 2 段以上先に上書きされ 1 段上りの跳び (climbJump) にならなかった */ } /* B1: 身体が歩いて戻る */ else { try { bot.teleport(step); noteTunnelTp(r, "tunnel_return"); try { bodies.followExcavation(bot, r, "tunnel_return"); } catch (err) { noteFail(bot, "simmove:excavation_sync", err); } } catch {} }
     }
-    if (!r.tunnelPath.length) { if (r.tunnelExiting) { try { noteFail(bot, "tunnel:exit_done", new Error(`steps=${r.exitSteps || 0} climbs=${r.exitClimbs || 0}`)); } catch {} } r.tunnelExiting = false; }
+    if (!r.tunnelPath.length) { if (r.tunnelExiting) { try { try { approachClose(r, "exit_rule", "arrived", { steps: r.exitSteps || 0, legacy: "exit_done" }); } catch {} noteFail(bot, "tunnel:exit_done", new Error(`steps=${r.exitSteps || 0} climbs=${r.exitClimbs || 0}`)); } catch {} } r.tunnelExiting = false; }
     if (step && !r.digUp && !r.recoveryTerminal) {
       r.excavationMove = "tunnel_return";
       r.target = { ...step };
@@ -3412,16 +3440,17 @@ function exitTunnelIfNeeded(bot, r) {
 }
 function tickTunnel(bot, owner, r, ctx, goal) {
   if (r.excWalk) return; r.excavationMove = "tunnel_advance"; // B1: 身体が前のマスへ歩いている間は次を決めない
-  if (typeof caveSessionOwnsGoal === "function" && caveSessionOwnsGoal(r, goal)) { r.target = { x: goal.x + 0.5, y: goal.y, z: goal.z + 0.5 }; return; } // SESSION-GOAL-GUARD-01 (v0.5.375): セッション所有の鉱石目標では坑道規則 (特に hd>6 の「地上へ戻って真上から掘る」) を発動させない。振り分け側の遮断に対する二重の守りで、ここでは目標へ寄るだけに留める
+  if (typeof caveSessionOwnsGoal === "function" && caveSessionOwnsGoal(r, goal)) { try { approachEv(r, "lease_conflict", "tunnel", { holder: "cave_session", intruder: "tunnel_rule", resolved: "guard_375", goal: `${goal.x},${goal.y},${goal.z}` }); } catch {} r.target = { x: goal.x + 0.5, y: goal.y, z: goal.z + 0.5 }; return; } // SESSION-GOAL-GUARD-01 (v0.5.375): セッション所有の鉱石目標では坑道規則 (特に hd>6 の「地上へ戻って真上から掘る」) を発動させない。振り分け側の遮断に対する二重の守りで、ここでは目標へ寄るだけに留める
   const dim = bot.dimension, pos = bot.location;
   const key = `${goal.x},${goal.y},${goal.z}`;
+  try { if (!r.tunnel || r.tunnel.key !== key) approachOpen(r, "tunnel", key, "work_ready", { legacy: "tickTunnel", cave: r.cave ? 1 : 0, session: r.caveS ? 1 : 0 }); } catch {} // APPROACH-OBS-01
   if (!r.tunnel || r.tunnel.key !== key) r.tunnel = { key, lastStepAt: Date.now(), steps: 0 };
   const bx = Math.floor(pos.x), by = Math.floor(pos.y), bz = Math.floor(pos.z);
   const dx = goal.x - bx, dy = goal.y - by, dz = goal.z - bz;
   // 水平に遠い対象は、地上を飛んで真上まで行ってから掘り下げる (地中を横に掘り進むより速い)
   const hd = Math.hypot(goal.x + 0.5 - pos.x, goal.z + 0.5 - pos.z);
   if (hd > 6) {
-    if (r.tunnelPath && r.tunnelPath.length) { r.tunnelExiting = true; r.tunnelExitingWhy = "tick_tunnel_far"; try { noteFail(bot, "tunnel:exiting_set", new Error("why=tick_tunnel_far")); } catch {} r.target = { ...r.tunnelPath[r.tunnelPath.length - 1] }; return; } // まず掘った道をたどって地上へ。VIS-375 (v0.5.375): tunnelExiting を立てた理由を残す (374 では exit_start 起点しか対象でなく、tickTunnel 起点のセットは判別できなかった)
+    if (r.tunnelPath && r.tunnelPath.length) { try { approachEv(r, "remedy", "tunnel", { via: "return_to_surface", why: "tick_tunnel_far", path: r.tunnelPath.length, cave: r.cave ? 1 : 0, session: r.caveS ? 1 : 0, work: r.work ? 1 : 0 }); } catch {} r.tunnelExiting = true; r.tunnelExitingWhy = "tick_tunnel_far"; try { noteFail(bot, "tunnel:exiting_set", new Error("why=tick_tunnel_far")); } catch {} r.target = { ...r.tunnelPath[r.tunnelPath.length - 1] }; return; } // まず掘った道をたどって地上へ。VIS-375 (v0.5.375): tunnelExiting を立てた理由を残す (374 では exit_start 起点しか対象でなく、tickTunnel 起点のセットは判別できなかった)
     if (!isUnderground(bot, { x: bx, y: by, z: bz })) {
       let topY = goal.y, topLiquid = false; try { const top = dim.getTopmostBlock({ x: goal.x, z: goal.z }); if (top) { topY = top.location.y + 1; topLiquid = !!top.isLiquid || /(water|lava)$/.test(top.typeId || ""); } } catch {}
       let dryHere = false; if (topLiquid) { const ds = r.tunnel.dryStand || (r.tunnel.dryStand = findDryStand(dim, { x: goal.x, y: topY, z: goal.z }, 8)); if (!ds) { abandonTunnel(bot, owner, r, "LIQUID"); return; } if (Math.hypot(pos.x - ds.x, pos.z - ds.z) > 1.2) { r.target = ds; if (r.tunnel.bestHd === undefined || hd < r.tunnel.bestHd - 1) { r.tunnel.bestHd = hd; r.mTargetSince = Date.now(); } return; } dryHere = true; } // LIQUID-STAND-ESCAPE-01: 真上が水面・溶岩面なら、その上ではなく近くの乾いた地面から掘る
@@ -8375,7 +8404,7 @@ function excavationMoveTo(bot, r, dest, reason) { if (typeof rejectedClimbEdge =
 function tickExcWalk(bot, r) {
   const w = r.excWalk; if (!w) return false;
   try { bodies.superviseBreak(bot, r, { now: system.currentTick, container: invOf(bot), typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, wanted: (l) => (typeof bodyBreakWanted === "function") && bodyBreakWanted(r, l) }); } catch {} // v0.5.322: 歩行中も破壊の後始末を判定
-  const res = bodies.walkTo(bot, r, w.dest, { now: system.currentTick });
+  const res = bodies.walkTo(bot, r, w.dest, { now: system.currentTick, owner: "exc", requestKey: w.reason });
   try { bodies.drainLoot(bot, r, invOf(bot)); } catch {}
   if (res.status === "walking") return true;
   r.excWalk = null;
@@ -9258,22 +9287,28 @@ function cavePrepTorches(bot) {
 }
 function cavePlaceTorch(bot, r, why) { const n = caveInvCounts(bot).torch; if (n <= 0) { caveLog(bot, "cave:torch", `place_skip why=no_torch at=${why}`); return false; } let ok = false; try { ok = placeTorch(bot, r, { x: { lightLevel: 0, torchCount: n } }); } catch {} caveLog(bot, "cave:torch", `place ${ok ? "ok" : "fail:" + (r.lastPlace?.reason || "?")} at=${why} left=${caveInvCounts(bot).torch}`); return ok; }
 // 目標に届かない時の一本化した手当て。戻り値: "working" (手当て中、他の判断を止める) / "give_up" / null (届いている・見張り中)
-function reachAssist(bot, owner, r, target, tag, needsAccess = false) {
+function reachAssist(bot, owner, r, target, tag, needsAccess = false) { // APPROACH-OBS-01 (v0.5.377): 観測専用の外側。本体は reachAssistCore (無変更)
+  let pre = null; try { pre = approachReachPre(r, target); } catch {}
+  const ra = reachAssistCore(bot, owner, r, target, tag, needsAccess);
+  try { if (pre) approachReachPost(bot, r, target, tag, needsAccess, ra, pre); } catch {}
+  return ra;
+}
+function reachAssistCore(bot, owner, r, target, tag, needsAccess = false) {
   const now = Date.now(), tk = `${target.x},${target.y},${target.z}`;
   const d = Math.hypot(target.x + 0.5 - bot.location.x, target.y + 0.5 - bot.location.y, target.z + 0.5 - bot.location.z);
   const prevTries = r.reachWatch?.key === tk ? r.reachWatch.tries : 0;
   r.reachWatch = noteReachProgress(r.reachWatch, tk, d, now); r.reachWatch.tries = prevTries;
   const act = r.reachAct;
   if (act && act.key === tk) {
-    if (act.kind === "walk") { const res = bodies.walkTo(bot, r, act.dest, { now: system.currentTick }); if (res.status === "arrived" || now - act.at > 12000 || res.status === "unavailable" || res.reason === "climb_budget") { caveLog(bot, "reach:walk_end", `${tag} ${tk} status=${res.status} ${now - act.at}ms`); r.reachAct = null; r.reachWatch = { key: tk, best: d, at: now, tries: r.reachWatch.tries }; } return "working"; }
+    if (act.kind === "walk") { const res = bodies.walkTo(bot, r, act.dest, { now: system.currentTick, owner: "reach_act", requestKey: act.key }); if (res.status === "arrived" || now - act.at > 12000 || res.status === "unavailable" || res.reason === "climb_budget") { caveLog(bot, "reach:walk_end", `${tag} ${tk} status=${res.status} ${now - act.at}ms`); r.reachAct = null; r.reachWatch = { key: tk, best: d, at: now, tries: r.reachWatch.tries }; } return "working"; }
     if (act.kind === "pillar") {
       if (act.done >= act.steps) { caveLog(bot, "reach:pillar_end", `${tag} ${tk} placed=${act.done}`); r.reachAct = null; r.reachWatch = { key: tk, best: d, at: now, tries: r.reachWatch.tries }; return "working"; }
       if (now - (act.lastAt || 0) < 500) return "working";
       const c = invOf(bot), inv = countInv(bot); const blk = PILLAR_BLOCKS.find((b) => (inv[b] || 0) > 0);
       const f = { x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) };
       let head = null; try { head = bot.dimension.getBlock({ x: f.x, y: f.y + 2, z: f.z }); } catch {}
-      if (!blk || !c || !head || !(head.typeId === "minecraft:air" || head.typeId === "minecraft:cave_air")) { caveLog(bot, "reach:pillar_stop", `${tag} ${tk} why=${!blk ? "no_blocks" : "head_blocked"} placed=${act.done}`); r.reachAct = null; return "give_up"; }
-      try { if (!moveStepTeleport(bot, r, { x: f.x + 0.5, y: f.y + 1, z: f.z + 0.5 }, null, "pillar")) throw new Error("teleport"); bodies.relocate(bot, r); const feet = bot.dimension.getBlock(f); if (takeFromInv(bot, blk, 1)) feet.setType(blk); act.done++; act.lastAt = now; caveLog(bot, "reach:pillar_step", `${tag} ${tk} block=${blk} y=${f.y} ${act.done}/${act.steps}`); } catch (e) { caveLog(bot, "reach:pillar_stop", `${tag} ${tk} why=api ${e?.message || e}`); r.reachAct = null; return "give_up"; }
+      if (!blk || !c || !head || !(head.typeId === "minecraft:air" || head.typeId === "minecraft:cave_air")) { approachDiag = !blk ? "pillar_no_blocks" : "pillar_head_blocked"; caveLog(bot, "reach:pillar_stop", `${tag} ${tk} why=${!blk ? "no_blocks" : "head_blocked"} placed=${act.done}`); r.reachAct = null; return "give_up"; }
+      try { if (!moveStepTeleport(bot, r, { x: f.x + 0.5, y: f.y + 1, z: f.z + 0.5 }, null, "pillar")) throw new Error("teleport"); bodies.relocate(bot, r); const feet = bot.dimension.getBlock(f); if (takeFromInv(bot, blk, 1)) feet.setType(blk); act.done++; act.lastAt = now; caveLog(bot, "reach:pillar_step", `${tag} ${tk} block=${blk} y=${f.y} ${act.done}/${act.steps}`); } catch (e) { approachDiag = "pillar_api_error"; caveLog(bot, "reach:pillar_stop", `${tag} ${tk} why=api ${e?.message || e}`); r.reachAct = null; return "give_up"; }
       return "working";
     }
   }
@@ -9281,7 +9316,7 @@ function reachAssist(bot, owner, r, target, tag, needsAccess = false) {
   const inv = countInv(bot); let blocks = 0; for (const b of PILLAR_BLOCKS) blocks += inv[b] || 0;
   const visited = r.cave?.visitedXZ || null;
   const dg = diagnoseReach({ cellAt: caveCellAt(bot.dimension), feet: bot.location, target, inv: { blocks }, tries: r.reachWatch.tries, visited, needsAccess });
-  caveLog(bot, `reach:${dg.kind}`, `${tag} ${tk} d=${d.toFixed(1)} ${dg.why}`);
+  approachDiag = dg.kind === "give_up" ? String(dg.why).replace(/[ =].*$/, "") : dg.kind; caveLog(bot, `reach:${dg.kind}`, `${tag} ${tk} d=${d.toFixed(1)} ${dg.why}`);
   if (dg.kind === "reached") { r.reachWatch = { key: tk, best: d, at: now, tries: r.reachWatch.tries }; return null; }
   if (dg.kind === "on_leaves") { let ok = false; for (const c of dg.cells) { try { ok = breakForPath(bot, r, c) || ok; } catch {} } caveLog(bot, "reach:leaves_break", `${tag} ok=${ok}`); r.reachWatch = { key: tk, best: d, at: now, tries: r.reachWatch.tries + (ok ? 0 : 1) }; return ok ? "working" : "give_up"; }
   if (dg.kind === "pillar") { r.reachAct = { key: tk, kind: "pillar", steps: dg.steps, done: 0, at: now }; return "working"; }
@@ -9309,7 +9344,7 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
     caveLog(bot, "cave:found", `at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${found.air} span=${found.span.join("x")} ores=${found.ores.length} lava=${found.lava} water=${found.water} frontier=${found.frontier.length}`, caveDetectFields(found));
     const dec = decideEnter(found, { enabled: true, hostiles, lavaNear: lava, hpPct, freeSlots, torches }, want);
     if (!dec.enter) { caveLog(bot, "cave:skip", dec.why, { reason: caveReasonCategory(dec.why) }); r.caveCoolUntil = now + 60000; return null; }
-    if (typeof recordCaveEntry === "function") recordCaveEntry(r); r.cave = { entry: { x: pos.x, y: pos.y, z: pos.z }, startedAt: now, lastFindAt: null, shallow: dec.shallow, path: [{ x: pos.x, y: pos.y, z: pos.z }], visited: new Set(), visitedXZ: new Set(), skip: {}, goal: null, torchDist: 0, found: 0, mission: r.mission?.id ?? null };
+    try { approachOpen(r, "cave_legacy", `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`, "occupy", { legacy: "cave:enter" }); } catch {} if (typeof recordCaveEntry === "function") recordCaveEntry(r); r.cave = { entry: { x: pos.x, y: pos.y, z: pos.z }, startedAt: now, lastFindAt: null, shallow: dec.shallow, path: [{ x: pos.x, y: pos.y, z: pos.z }], visited: new Set(), visitedXZ: new Set(), skip: {}, goal: null, torchDist: 0, found: 0, mission: r.mission?.id ?? null };
     caveLog(bot, "cave:enter", `${dec.why} shallow=${dec.shallow} torches=${torches} R=${dec.shallow ? CAVE.SHALLOW_RADIUS : CAVE.RADIUS}`);
     cavePlaceTorch(bot, r, "entry");
     try { if (owner && (!r.caveSayAt || now - r.caveSayAt > 120000)) { r.caveSayAt = now; say(owner, bot, "洞窟を見つけたので、中を探してみます", true); } } catch {}
@@ -9319,8 +9354,8 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
   // 帰り道
   if (st.returning) {
     const wp = st.path[st.path.length - 1];
-    if (!wp) { caveLog(bot, "cave:return", `done found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s`); r.cave = null; r.caveCoolUntil = now + 120000; return null; }
-    const res = bodies.walkTo(bot, r, wp, { now: system.currentTick });
+    if (!wp) { try { approachClose(r, "cave_legacy", "arrived", { found: st.found || 0, legacy: "cave:return" }); } catch {} caveLog(bot, "cave:return", `done found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s`); r.cave = null; r.caveCoolUntil = now + 120000; return null; }
+    const res = bodies.walkTo(bot, r, wp, { now: system.currentTick, owner: "cave", requestKey: "legacy_return" });
     if (res.status === "arrived" || (st.wpAt && now - st.wpAt > 15000) || res.status === "unavailable" || res.reason === "climb_budget") { if (res.status !== "arrived") caveLog(bot, "cave:return", `waypoint_skip status=${res.status}`); st.path.pop(); st.wpAt = now; }
     if (!st.wpAt) st.wpAt = now;
     return { found: false, detail: { state: "unknown", via: "cave_return" } };
@@ -9347,7 +9382,7 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
   if (ra === "give_up") { st.skip[gk] = true; caveLog(bot, "cave:skip", `goal_unreachable ${g.kind} ${gk}`, { reason: "goal_unreachable", cell: gk }); if (g.kind === "ore" && typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now); st.goal = null; return { found: false, detail: { state: "unknown", via: st.returning ? "cave_return" : "cave_skip" } }; }
   if (g.kind === "ore") return { found: true, kind: "block", loc: g.cell, typeId: g.typeId, detail: { state: "present", via: "cave" } };
   if (ra !== "working") {
-    const res = bodies.walkTo(bot, r, { x: g.cell.x + 0.5, y: g.cell.y, z: g.cell.z + 0.5 }, { now: system.currentTick });
+    const res = bodies.walkTo(bot, r, { x: g.cell.x + 0.5, y: g.cell.y, z: g.cell.z + 0.5 }, { now: system.currentTick, owner: "cave", requestKey: "legacy_frontier" });
     if (res.status === "arrived") { st.visited.add(gk); st.visitedXZ.add(`${g.cell.x},${g.cell.z}`); caveLog(bot, "cave:frontier_reached", gk); st.goal = null; }
     else if (res.status === "unavailable" || res.reason === "climb_budget") { st.skip[gk] = true; caveLog(bot, "cave:skip", `walk_unavailable ${res.reason || ""}`, { reason: "walk_unavailable", cell: gk }); st.goal = null; }
   }
@@ -9454,6 +9489,7 @@ const CAVE_ORE_STALL_MS = 60000; // CAVE-YIELD-01 修正2 (v0.5.365): 鉱石目�
 function caveOreStallTick(bot, r, now) {
   const cs = r.caveS, st = r.cave;
   if (!cs || !st) return false;
+  if (typeof caveApRunning === "function" && caveApRunning(r)) { cs.oreStall = null; return false; } // 単位D: 接近中は接近層の無進捗上限 (60秒) が持つ。この見張りは ARRIVED 後の作業側の失敗 (hold 枯渇・距離の停滞) だけを見る
   if (cs.phase === "return") { cs.oreStall = null; return false; }
   if (!st.goal || st.goal.kind !== "ore" || !st.goal.cell) { cs.oreStall = null; return false; }
   const g = st.goal, gk = `${g.cell.x},${g.cell.y},${g.cell.z}`, pos = bot.location;
@@ -9488,6 +9524,7 @@ function caveOreStallTick(bot, r, now) {
 // 約4秒で蒸発した。所有中の目標は坑道経路へ流さず、371-c で実績のある
 // 通常の作業経路 (startWork) へ渡す。
 function caveSessionOwnsGoal(r, loc) {
+  if (typeof approachOwnsCell === "function" && approachOwnsCell(r, loc)) return true; // 単位D: 一般の所有権検査 (接近スロットを持つ要求の目標か)。以下の 375 の条件は安全網として残置
   const cs = r.caveS, st = r.cave;
   if (!cs || !st || !st.session || cs.phase !== "explore" || !loc) return false;
   const g = st.goal;
@@ -9502,6 +9539,8 @@ function noteCaveEpisodeEnd(bot, r, why) {
   const cs = r.caveS, st = r.cave;
   if (!cs || !st || !st.session || cs.endNoted) return;
   cs.endNoted = true;
+  try { if (typeof caveApDrop === "function") caveApDrop(r, "episode_end:" + why); } catch {} // 単位D: セッションが畳まれたら接近要求も理由つきで畳む
+  try { approachClose(r, "cave_session", "blocked", { reason: "cleared:" + why, found: st.found || 0 }); /* APPROACH-OBS-01: セッション状態が畳まれた (受領なしの終端の検出) */ } catch {}
   try { caveLog(bot, "cave:return", `session cleared why=${why} found=${st.found || 0}`, { why, blocked: Object.keys(cs.blocked || {}).length, giveUps: cs.giveUps || 0 }); } catch {}
 }
 const CAVE_FRONTIER_STALL_MS = 60000; // FRONTIER-STALL-01 (v0.5.375): frontier 目標の停滞見送りの校正値。鉱石目標の CAVE_ORE_STALL_MS と同値・同型に置く (根拠は PATCH_v0.5.375_README)
@@ -9517,6 +9556,7 @@ const CAVE_FRONTIER_STALL_MS = 60000; // FRONTIER-STALL-01 (v0.5.375): frontier 
 function caveFrontierStallTick(bot, owner, r, now) {
   const cs = r.caveS, st = r.cave;
   if (!cs || !st) return false;
+  if (typeof caveMigrated === "function" && caveMigrated(r)) { cs.frontierStall = null; return false; } // 単位D: frontier の停滞は接近層の BLOCKED(no_progress) が持つ (旧経路 = ENABLED=false のときだけ有効)
   if (cs.phase === "return") { cs.frontierStall = null; return false; }
   if (!st.goal || st.goal.kind !== "frontier" || !st.goal.cell) { cs.frontierStall = null; return false; }
   const g = st.goal, gk = `${g.cell.x},${g.cell.y},${g.cell.z}`, pos = bot.location;
@@ -9526,10 +9566,10 @@ function caveFrontierStallTick(bot, owner, r, now) {
   if (d < fs.best - 0.5) { fs.best = d; fs.at = now; return false; }
   if (now - fs.at <= CAVE_FRONTIER_STALL_MS) return false;
   cs.blocked[gk] = "stall";
-  caveLog(bot, "cave:skip", `session frontier_stalled ${gk} ${Math.round((now - fs.at) / 1000)}s`, { reason: "frontier_stalled", cell: gk });
+  try { approachClose(r, "cave_goal", "blocked", { reason: "frontier_stalled", kind: "frontier", giveUps: (cs.giveUps || 0) + 1 }); } catch {} caveLog(bot, "cave:skip", `session frontier_stalled ${gk} ${Math.round((now - fs.at) / 1000)}s`, { reason: "frontier_stalled", cell: gk });
   st.goal = null; cs.frontierStall = null;
   cs.giveUps = (cs.giveUps || 0) + 1;
-  if (caveGiveUpAbortDue(cs.giveUps)) { cs.phase = "return"; cs.doneWhy = "frontier_unreachable"; caveLog(bot, "cave:return", `start why=frontier_unreachable giveups=${cs.giveUps} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
+  if (caveGiveUpAbortDue(cs.giveUps)) { cs.phase = "return"; cs.doneWhy = "frontier_unreachable"; try { approachEv(r, "remedy", "cave_session", { via: "abort_to_return", why: "frontier_unreachable", giveUps: cs.giveUps || 0 }); } catch {} caveLog(bot, "cave:return", `start why=frontier_unreachable giveups=${cs.giveUps} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
   return { found: false, detail: { state: "unknown", via: "cave_skip" } };
 }
 // CAVE-DISCOVERY-01 (v0.5.366): 発見のための能動取得 (work-cave-trigger/ANALYSIS §7-2)。
@@ -9577,7 +9617,7 @@ function tickCaveDiscoverySweep(bot, r, now) {
 function tickCaveSession(bot, owner, r, step, ft) {
   const s = r.gather?.active;
   if (!s || s.status !== "active") { if (typeof noteCaveEpisodeEnd === "function") noteCaveEpisodeEnd(bot, r, "gather_inactive"); r.caveS = null; return null; } // VIS-375 (v0.5.375): 採取セッションの終了・保留でエピソードが畳まれる経路でも終了を残す
-  if (!r.cave) r.caveS = null; // suspend 等で洞窟が掃除されたら実行状態も捨てる
+  if (!r.cave) { if (r.caveS && typeof caveApReset === "function") caveApReset(r, "no_episode"); r.caveS = null; } // suspend 等で洞窟が掃除されたら実行状態も捨てる (単位D: 接近要求も理由つきで畳む)
   if (s.strategy !== 0) {
     // 戦略が移っていても、開いている洞窟からはまず出る (帰還可能性の保持)
     if (r.caveS && r.cave) { if (!r.caveS.doneWhy) r.caveS.doneWhy = "strategy_changed"; return caveSessionReturn(bot, owner, r); }
@@ -9589,7 +9629,7 @@ function tickCaveSession(bot, owner, r, step, ft) {
   if (r.caveS && r.cave) caveOreStallTick(bot, r, now); // ORE-HOLD-SIGNAL-01 (v0.5.372, F2): 停滞時計は作業の有無に依らず評価する。hold 枯渇で作業が畳まれ r.work が消えた直後でも、鉱石目標への停滞信号を受けて降格できる (従来は r.work がある間だけの評価で、枯渇した作業の信号は洞窟側へ届かなかった)
   if (r.caveS && r.cave) { const fr = caveFrontierStallTick(bot, owner, r, now); if (fr) return fr; } // FRONTIER-STALL-01 (v0.5.375): frontier 目標の停滞見張りも、鉱石側と同じく作業の有無に依らずここで評価する (reachAssist が working を返し続けても、距離の進捗が無ければ見送れる)
   if (r.work) { // CAVE-YIELD-01 修正2 (v0.5.365): 作業中は洞窟セッションの判断はしないが、鉱石目標の停滞時計だけは評価する (s363-a a00: r.work がある間セッションが完全に沈黙し、到達不能な鉱石1個でエピソードが上限まで凍結した)
-    if (r.caveS && r.cave) return null;
+    if (r.caveS && r.cave) { if (typeof caveEntryWatch === "function") caveEntryWatch(bot, owner, r, now); return null; } // 単位D: 作業中でも、実身体が区画へ入ったこと (ENTERED) は成立させる
     // CAVE-DISCOVERY-01 (v0.5.366): 発見評価は読み取り専用なので作業中も解禁する (M2)。
     // 入洞の実行 (移動の開始) は従来どおり作業の合間だけ: deferEntry で記録と保留印に留め、
     // 作業が空いた次の評価 (RESCAN 間隔) で通常どおり入る。全面撤廃ではなく安全な分離。
@@ -9753,7 +9793,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
     try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:entry_handover", { key: holdKey, target: r.mTargetLoc ? `${Math.floor(r.mTargetLoc.x)},${Math.floor(r.mTargetLoc.y)},${Math.floor(r.mTargetLoc.z)}` : null, defers: r.caveDefer && r.caveDefer.key === holdKey ? (r.caveDefer.count || 0) : 0 }); } catch {}
     r.caveDefer = null;
   }
-  if (opts.deferEntry && !handover) { // CAVE-DISCOVERY-01 (v0.5.366): 作業中の発見は入洞しない。記録と保留印だけ残し、作業が空いた次の評価で入る (r.work 中の発見評価の解禁と対)
+  if (opts.deferEntry && !handover && !(typeof caveDeferSpent === "function" && caveDeferSpent(r, holdKey, now))) { // 単位D (G3): 区画単位で保留の上限へ達した回数を累積し、使い切った区画は再び保留しない (入洞へ進む)。CAVE-DISCOVERY-01 (v0.5.366): 作業中の発見は入洞しない。記録と保留印だけ残し、作業が空いた次の評価で入る (r.work 中の発見評価の解禁と対)
     // DEFER-CAP-01 (v0.5.376): 保留は区画単位で数え (caveEntryDeferDecision)、
     // 上限 (回数10・45秒) に達したら候補を明示的に見送る。見送りは枯渇印では
     // なく入洞判断の保留 (caveCoolUntil 60秒、他の skip と同じ桁) で、作業が
@@ -9762,6 +9802,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
     // 横取りすると作業機械と競合する (区画内の場合は引き継ぎが担う)。
     const deferDec = caveEntryDeferDecision(r.caveDefer || null, holdKey, now);
     if (!deferDec.defer) {
+      if (typeof caveDeferNoteCap === "function") caveDeferNoteCap(r, holdKey, deferDec.count, now);
       r.caveDefer = null;
       r.cavePendingAt = null;
       caveLog(bot, "cave:skip", `session entry_deferred_giveup air=${found.air} span=${found.span.join("x")}`, { reason: "entry_deferred_giveup", key: holdKey, defers: deferDec.count, air: found.air, span: found.span.join("x") });
@@ -9794,6 +9835,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   if (r.caveEntryHold) { if (holdDec.action === "expire" || handover) r.caveEntryHoldSpent = { key: r.caveEntryHold.key, at: now }; r.caveEntryHold = null; } // 保留が解けた評価: 期限切れと引き継ぎ入洞は消費済みに記録し、同じ区画での再保留 (入れ直し) を防ぐ。目標が区画外へ出た場合は消費せずに解く
   r.cavePendingAt = null;
   r.caveDefer = null; // DEFER-CAP-01 (v0.5.376): 入洞が成立したら保留の数えは畳む (どの経路の入洞でも)
+  if (typeof caveMigrated === "function" && caveMigrated(r)) return caveEnterA(bot, owner, r, step, now, { pos, dec, effFound, cand, headKey, handover, torches, want }); // 単位D: 入洞は APPROACHING_ENTRY → ENTERED → EXPLORING。ENTERED (cave:enter の記録) は実身体が接続口を通った時点で成立する。以下は 376 の経路 (切り戻し用)
   const entry = { x: pos.x, y: pos.y, z: pos.z };
   // ANCHOR-ENTRY-01 (v0.5.376, work-v374-goal/ANALYSIS §6-1): 認定候補の同一性
   // (錨セルとキー) をエピソードへ保持する。探索側の区画選択は入口セルでなく
@@ -9806,11 +9848,12 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null, oreStall: null, frontierStall: null, rescans: 0, exhaustDeferrals: 0, rescanAt: 0, giveUps: 0, noUseful: enteredUseful === 0, portalPending: !!(cand && cand.anchorCell) && !caveTargetInCompartment(effFound, { x: Math.floor(entry.x), y: Math.floor(entry.y), z: Math.floor(entry.z) }) }; // rescans / exhaustDeferrals / rescanAt は EPISODE-GRACE-01・VIS-373 (v0.5.373)。giveUps は UNREACH-ABORT-01、noUseful は VIS-374 (v0.5.374)。portalPending は ANCHOR-ENTRY-01 (v0.5.376): 錨があり、入洞時点で Bot が区画の内側・接続口の隣にいない場合にだけ立ち、探索の最初の目標を接続口 (錨セル) への移動にする
   try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(entry, dim.id, { source: "event" }); } catch {}
   caveLog(bot, "cave:enter", `session ${dec.why} shallow=${dec.shallow} torches=${torches}`, { anchor: headKey || null, anchorCell: cand && cand.anchorCell ? `${cand.anchorCell.x},${cand.anchorCell.y},${cand.anchorCell.z}` : null, span: effFound.span ? effFound.span.join("x") : null, handover: handover ? 1 : 0 }); // VIS-376 (v0.5.376, work-v374-goal/ANALYSIS §7-1): 入洞区画の同一性 (錨・span) と引き継ぎ入洞かを EV に残す。探索側の cave:rescan の anchorMatch と突き合わせると、候補と入洞先の不一致が機械的に検出できる
+  try { const ec = `${Math.floor(entry.x)},${Math.floor(entry.y)},${Math.floor(entry.z)}`; approachOpen(r, "cave_session", ec, "occupy", { legacy: "cave:enter", anchor: headKey || null, portalPending: r.caveS && r.caveS.portalPending ? 1 : 0, bodyDist: Math.round(Math.hypot(pos.x - entry.x, pos.y - entry.y, pos.z - entry.z) * 10) / 10 }); } catch {} // APPROACH-OBS-01: 入洞記録時点の実身体と入口の距離 (記録先行の検出)
   cavePlaceTorch(bot, r, "entry");
   try { if (owner && (!r.caveSayAt || now - r.caveSayAt > 120000)) { r.caveSayAt = now; say(owner, bot, "洞窟を見つけたので、中を探してみます", true); } } catch {}
   return caveSessionExplore(bot, owner, r, step, now);
 }
-function caveSessionExplore(bot, owner, r, step, now) {
+function caveSessionExplore(bot, owner, r, step, now) { if (typeof caveMigrated === "function" && caveMigrated(r)) return caveSessionExploreA(bot, owner, r, step, now); // 単位D: 接近層経由 (以下は 376 の経路。切り戻し用)
   const s = r.gather.active, cs = r.caveS, st = r.cave, dim = bot.dimension, pos = bot.location;
   if (st.mission !== (r.mission?.id ?? null)) { cs.phase = "return"; if (!cs.doneWhy) cs.doneWhy = "mission_changed"; }
   if (cs.phase === "return") return caveSessionReturn(bot, owner, r);
@@ -9875,12 +9918,13 @@ function caveSessionExplore(bot, owner, r, step, now) {
   }
   const g = st.goal; const gk = `${g.cell.x},${g.cell.y},${g.cell.z}`;
   // 行き先の安全確認は観測済みセルだけで行う: 観測済みの溶岩・液体には入らない
-  if (g.kind === "frontier") { const atGoal = observedAt(g.cell.x, g.cell.y, g.cell.z), below = observedAt(g.cell.x, g.cell.y - 1, g.cell.z); if ((atGoal && /lava/.test(atGoal)) || (below && /lava/.test(below))) { cs.blocked[gk] = "lava"; caveLog(bot, "cave:skip", `session goal_lava ${gk}`, { reason: "goal_lava", cell: gk }); st.goal = null; return { found: false, detail: { state: "unknown", via: "cave_skip" } }; } }
+  if (g.kind === "frontier") { const atGoal = observedAt(g.cell.x, g.cell.y, g.cell.z), below = observedAt(g.cell.x, g.cell.y - 1, g.cell.z); if ((atGoal && /lava/.test(atGoal)) || (below && /lava/.test(below))) { cs.blocked[gk] = "lava"; try { approachClose(r, "cave_goal", "blocked", { reason: "goal_lava", kind: g.kind }); } catch {} caveLog(bot, "cave:skip", `session goal_lava ${gk}`, { reason: "goal_lava", cell: gk }); st.goal = null; return { found: false, detail: { state: "unknown", via: "cave_skip" } }; } }
+  try { approachOpen(r, "cave_goal", gk, g.kind === "ore" ? "work_ready" : "occupy", { legacy: "caveSessionExplore", kind: g.kind, giveUps: cs.giveUps || 0 }); } catch {} // APPROACH-OBS-01
   const ra = reachAssist(bot, owner, r, g.cell, `cave_${g.kind}`);
   if (ra === "give_up") {
     if (g.kind === "ore") { st.skip[gk] = true; if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now); }
     else { cs.blocked[gk] = "unreachable"; cs.giveUps = (cs.giveUps || 0) + 1; }
-    caveLog(bot, "cave:skip", `session goal_unreachable ${g.kind} ${gk}`, { reason: "goal_unreachable", cell: gk });
+    try { approachClose(r, "cave_goal", "blocked", { reason: "goal_unreachable", kind: g.kind, giveUps: cs.giveUps || 0 }); } catch {} caveLog(bot, "cave:skip", `session goal_unreachable ${g.kind} ${gk}`, { reason: "goal_unreachable", cell: gk });
     st.goal = null;
     // UNREACH-ABORT-01 (v0.5.374, work-v372-goal-loop/ANALYSIS §6-1): 到達も収穫も
     // 無いまま frontier の give_up が連続したら、セルを1件ずつ blocked 化して
@@ -9888,18 +9932,18 @@ function caveSessionExplore(bot, owner, r, step, now) {
     // 呼び出し側の打ち切りとして足す (閾値の根拠は caveGiveUpAbortDue)。
     // 枯渇印は付けない: 区画自体が尽きたのではなく今の位置から届かなかっただけ
     // で、再訪可能性は従来どおり残す。
-    if (g.kind === "frontier" && caveGiveUpAbortDue(cs.giveUps)) { cs.phase = "return"; cs.doneWhy = "frontier_unreachable"; caveLog(bot, "cave:return", `start why=frontier_unreachable giveups=${cs.giveUps} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
+    if (g.kind === "frontier" && caveGiveUpAbortDue(cs.giveUps)) { cs.phase = "return"; cs.doneWhy = "frontier_unreachable"; try { approachEv(r, "remedy", "cave_session", { via: "abort_to_return", why: "frontier_unreachable", giveUps: cs.giveUps || 0 }); } catch {} caveLog(bot, "cave:return", `start why=frontier_unreachable giveups=${cs.giveUps} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
     return { found: false, detail: { state: "unknown", via: "cave_skip" } };
   }
   if (g.kind === "ore") return { found: true, kind: "block", loc: g.cell, typeId: g.typeId, detail: { state: "present", via: "cave" } }; // via は呼び出し側の契約: "cave_" で始まる via は移動駆動として目標上書きが捨てられるため、鉱石目標は legacy と同じ "cave" を使う
   if (ra !== "working") {
-    const res = bodies.walkTo(bot, r, { x: g.cell.x + 0.5, y: g.cell.y, z: g.cell.z + 0.5 }, { now: system.currentTick });
-    if (res.status === "arrived") { st.visited.add(gk); st.visitedXZ.add(`${g.cell.x},${g.cell.z}`); cs.attempts[gk] = (cs.attempts[gk] || 0) + 1; cs.giveUps = 0; caveLog(bot, "cave:frontier_reached", `session ${gk} tries=${cs.attempts[gk]}`); s.arrive("cave-frontier", gk); gatherAttempt(bot, r, `cave:frontier:${gk}:${cs.attempts[gk]}`, "cave", "observed"); st.goal = null; cs.goalAt = 0; } // cs.giveUps のリセットは UNREACH-ABORT-01 (v0.5.374): 到達が1件でもあれば連続は切れる
-    else if (res.status === "unavailable" || res.reason === "climb_budget") { cs.blocked[gk] = res.reason || res.status; caveLog(bot, "cave:skip", `session walk_unavailable ${res.reason || ""} ${gk}`, { reason: "walk_unavailable", cell: gk }); st.goal = null; cs.giveUps = (cs.giveUps || 0) + 1; if (caveGiveUpAbortDue(cs.giveUps)) { cs.phase = "return"; cs.doneWhy = "frontier_unreachable"; caveLog(bot, "cave:return", `start why=frontier_unreachable giveups=${cs.giveUps} found=${st.found}`); return caveSessionReturn(bot, owner, r); } } // UNREACH-ABORT-01 (v0.5.374): 経路が引けない形も到達不能として同じ集約に数える (blocked 化される確定判定であり、give_up と同じく現在位置の問題を示す)
+    const res = bodies.walkTo(bot, r, { x: g.cell.x + 0.5, y: g.cell.y, z: g.cell.z + 0.5 }, { now: system.currentTick, owner: "cave", requestKey: "frontier" });
+    if (res.status === "arrived") { st.visited.add(gk); st.visitedXZ.add(`${g.cell.x},${g.cell.z}`); cs.attempts[gk] = (cs.attempts[gk] || 0) + 1; cs.giveUps = 0; caveLog(bot, "cave:frontier_reached", `session ${gk} tries=${cs.attempts[gk]}`); try { approachClose(r, "cave_goal", "arrived", { kind: "frontier", tries: cs.attempts[gk] }); } catch {} s.arrive("cave-frontier", gk); gatherAttempt(bot, r, `cave:frontier:${gk}:${cs.attempts[gk]}`, "cave", "observed"); st.goal = null; cs.goalAt = 0; } // cs.giveUps のリセットは UNREACH-ABORT-01 (v0.5.374): 到達が1件でもあれば連続は切れる
+    else if (res.status === "unavailable" || res.reason === "climb_budget") { cs.blocked[gk] = res.reason || res.status; try { approachClose(r, "cave_goal", "blocked", { reason: res.reason || res.status || "walk_unavailable", kind: g.kind, giveUps: (cs.giveUps || 0) + 1 }); } catch {} caveLog(bot, "cave:skip", `session walk_unavailable ${res.reason || ""} ${gk}`, { reason: "walk_unavailable", cell: gk }); st.goal = null; cs.giveUps = (cs.giveUps || 0) + 1; if (caveGiveUpAbortDue(cs.giveUps)) { cs.phase = "return"; cs.doneWhy = "frontier_unreachable"; try { approachEv(r, "remedy", "cave_session", { via: "abort_to_return", why: "frontier_unreachable", giveUps: cs.giveUps || 0 }); } catch {} caveLog(bot, "cave:return", `start why=frontier_unreachable giveups=${cs.giveUps} found=${st.found}`); return caveSessionReturn(bot, owner, r); } } // UNREACH-ABORT-01 (v0.5.374): 経路が引けない形も到達不能として同じ集約に数える (blocked 化される確定判定であり、give_up と同じく現在位置の問題を示す)
   }
   return { found: false, detail: { state: "unknown", via: "cave_walk" } };
 }
-function caveSessionReturn(bot, owner, r) {
+function caveSessionReturn(bot, owner, r) { if (typeof caveMigrated === "function" && caveMigrated(r)) return caveSessionReturnA(bot, owner, r); // 単位D: 帰還は入口を目標とする通常の接近 (以下は 376 の経路。切り戻し用)
   const s = r.gather?.active, cs = r.caveS, st = r.cave, dim = bot.dimension, pos = bot.location, now = Date.now();
   if (!cs || !st) { r.cave = null; r.caveS = null; return null; }
   const feet = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
@@ -9909,7 +9953,7 @@ function caveSessionReturn(bot, owner, r) {
   // 入口脇の1段登り失敗だけで blocked → 安全停止に倒さない (s363-a a03: 入口から水平0・垂直1で blocked になった)
   const nearEntry = Math.abs(feet.x - Math.floor(st.entry.x)) <= 2 && Math.abs(feet.y - Math.floor(st.entry.y)) <= 2 && Math.abs(feet.z - Math.floor(st.entry.z)) <= 2;
   if (nxt.done || nearEntry) {
-    caveLog(bot, "cave:return", `session done why=${cs.doneWhy || ""}${cs.noUseful ? ":no_useful" : ""} found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s${nearEntry && !nxt.done ? " near_entry=1" : ""}`, { why: cs.doneWhy || "", noUseful: cs.noUseful ? 1 : 0, blocked: Object.keys(cs.blocked || {}).length, giveUps: cs.giveUps || 0 }); // VIS-374 (v0.5.374, work-v372-goal-loop/ANALYSIS §6-4・§7): useful=0 で入洞したエピソードは why に :no_useful を付けて区別し、終了時点の blocked 件数と give_up 連続数も残す。内部の why 比較 (枯渇印・戦略の使い切り) は従来どおり cs.doneWhy の生値で行う
+    try { approachClose(r, "cave_session", "arrived", { why: cs.doneWhy || "", nearEntry: nearEntry && !nxt.done ? 1 : 0, found: st.found || 0, legacy: "caveSessionReturn" }); } catch {} caveLog(bot, "cave:return", `session done why=${cs.doneWhy || ""}${cs.noUseful ? ":no_useful" : ""} found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s${nearEntry && !nxt.done ? " near_entry=1" : ""}`, { why: cs.doneWhy || "", noUseful: cs.noUseful ? 1 : 0, blocked: Object.keys(cs.blocked || {}).length, giveUps: cs.giveUps || 0 }); // VIS-374 (v0.5.374, work-v372-goal-loop/ANALYSIS §6-4・§7): useful=0 で入洞したエピソードは why に :no_useful を付けて区別し、終了時点の blocked 件数と give_up 連続数も残す。内部の why 比較 (枯渇印・戦略の使い切り) は従来どおり cs.doneWhy の生値で行う
     if (cs.doneWhy === "exhausted" || cs.doneWhy === "blocked_remain") { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, dim.id, st.found || 0); } catch {} }
     const why = cs.doneWhy;
     r.cave = null; r.caveS = null; r.caveCoolUntil = now + 30000;
@@ -9918,18 +9962,18 @@ function caveSessionReturn(bot, owner, r) {
   }
   if (nxt.blocked) {
     // 使える帰路の辺が残っていない: 受け手を残して安全に止める (静止経路は作らない)
-    caveLog(bot, "cave:return", `session blocked: no usable route edge why=${cs.doneWhy || ""}`, { why: cs.doneWhy || "return_blocked" }); // VIS-375 (v0.5.375): この終了経路でも打ち切り理由 (doneWhy) を残す
+    try { approachClose(r, "cave_session", "blocked", { reason: "no_usable_route_edge", why: cs.doneWhy || "return_blocked" }); } catch {} caveLog(bot, "cave:return", `session blocked: no usable route edge why=${cs.doneWhy || ""}`, { why: cs.doneWhy || "return_blocked" }); // VIS-375 (v0.5.375): この終了経路でも打ち切り理由 (doneWhy) を残す
     if (s && s.status === "active") suspendGather(bot, owner, r, "safety", "safe");
     return { found: false, detail: { state: "unknown", via: "cave_return_blocked" } };
   }
   const wp = nxt.goal, wk = caveRouteKey(wp);
   if (cs.wpKey !== wk) { cs.wpKey = wk; cs.wpAt = now; }
-  const res = bodies.walkTo(bot, r, { x: wp.x + 0.5, y: wp.y, z: wp.z + 0.5 }, { now: system.currentTick });
+  const res = bodies.walkTo(bot, r, { x: wp.x + 0.5, y: wp.y, z: wp.z + 0.5 }, { now: system.currentTick, owner: "cave", requestKey: "return" });
   if (res.status === "arrived") { caveArriveReturn(cs.route, wp); cs.wpKey = null; }
   else if (res.status === "unavailable" || res.reason === "climb_budget" || now - (cs.wpAt || now) > 20000) {
     // 上り辺は reachAssist (掘る・積む) を先に試す。それでも進めなければ辺に失敗印を付け、別経路を探させる
     const ra = nxt.edge && nxt.edge.kind === "climb" ? reachAssist(bot, owner, r, wp, "cave_return") : "give_up";
-    if (ra !== "working") { caveFailReturnEdge(cs.route, res.reason || res.status || "stall"); caveLog(bot, "cave:return", `session edge_failed ${wk} ${res.reason || res.status || "stall"}`); cs.wpKey = null; }
+    if (ra !== "working") { try { approachEv(r, "blocked", "cave_return", { reason: res.reason || res.status || "stall", edge: wk, climb: nxt.edge && nxt.edge.kind === "climb" ? 1 : 0 }); } catch {} caveFailReturnEdge(cs.route, res.reason || res.status || "stall"); caveLog(bot, "cave:return", `session edge_failed ${wk} ${res.reason || res.status || "stall"}`); cs.wpKey = null; }
   }
   return { found: false, detail: { state: "unknown", via: "cave_return" } };
 }
@@ -11792,7 +11836,7 @@ function submergedEscapeGoal(pos, dest) {
 }
 
 function startWaterExit(bot, owner, r, recovery) {
-  r.excWalk = null; r.digUp = null; r.excavationMove = null; try { r.body?.sim?.stopMoving(); if (r.body) r.body.walk = null; } catch {} r.waterExit = { task:r.longtask, mission:r.mission, at: Date.now(), dim: bot.dimension.id, rejected: recovery.rejected, attempts: 0, origin: recovery.origin || { ...bot.location }, cause: recovery.cause || r.liquidWhy, toward: recovery.toward || r.target };
+  r.excWalk = null; r.digUp = null; r.excavationMove = null; try { bodies.cancelMotion(r, "safety:water_exit", { walk: true }); } catch {} r.waterExit = { task:r.longtask, mission:r.mission, at: Date.now(), dim: bot.dimension.id, rejected: recovery.rejected, attempts: 0, origin: recovery.origin || { ...bot.location }, cause: recovery.cause || r.liquidWhy, toward: recovery.toward || r.target };
   r.liquidRecovery = null;
   if (r.capStall?.kind === "liquid") r.capStall = null;
   return tickWaterExit(bot, owner, r, Date.now());
@@ -12202,7 +12246,7 @@ function miningFaceWindow(face, have) {
 }
 
 function beginClimbDetour(bot, r, walk) { if (r.longtask?.phase === "deliver" && r.digUp?.why === "deliver_return" && walk.reason === "dig_up") { r.digUp.forcePillar = true; r.target = { ...bot.location }; return true; }
-  if (!["tunnel_return", "tunnel_rejoin", "dig_up", "branch_advance", "surface_exit"].includes(walk.reason)) return false;
+  if (!["tunnel_return", "tunnel_rejoin", "dig_up", "branch_advance", "surface_exit"].includes(walk.reason)) return false; if (typeof caveDetourRefuse === "function" && caveDetourRefuse(bot, r, walk)) return false; // 単位D (G2): 洞窟セッションが接近層の所有者の間は、下位の迂回が r.cave / r.work を消さない (明示的な解放は caveSessionRelease のみ)
   const c = cellOfLiquidEscape(bot.location);
   const leg = r.longtask?.legs?.[r.longtask.legIdx] || r.mineLeg || r.mission;
   const previous = r.climbDetour;
@@ -12215,6 +12259,8 @@ function beginClimbDetour(bot, r, walk) { if (r.longtask?.phase === "deliver" &&
   r.tunnelExiting = false;
   r.tunnelExitHold = null;
   if (typeof noteCaveEpisodeEnd === "function") noteCaveEpisodeEnd(bot, r, "climb_detour"); // VIS-375 (v0.5.375): 迂回が洞窟状態を畳む前に、セッションエピソードの終了を理由つきで残す (s373-b idx2 では無言で消えた)
+  try { if (r.cave || r.work || r.spiral) approachEv(r, "lease_conflict", "climb_detour", { holder: r.cave ? (r.cave.session ? "cave_session" : "cave_legacy") : r.work ? "work" : "spiral", intruder: "climb_detour", erased: `${r.cave ? "cave," : ""}${r.work ? "work," : ""}${r.spiral ? "spiral" : ""}`, reason: walk.reason }); } catch {} // APPROACH-OBS-01: 下位の復帰処理が上位の状態を消す地点
+  try { if (r.cave || r.work || r.spiral) bodies.leaseRelease(r, "state_erased:climb_detour"); } catch {} // BODY-LEASE-01 (単位B): 状態の消去 (単位D まで現行維持) に合わせ、消えた持ち主の身体使用権も理由つきで解く。迂回の歩行は新しい使用権で始まる (消えた持ち主の使用権の残りで拒否されない)
   r.spiral = null; r.cave = null; r.caveReturnMove = false; r.work = null;
   r.target = { ...bot.location }; if (walk.reason !== "dig_up") { r.tunnelPath = []; r.tunnel = null; r.d2Anchor = null; }
   if (!r.digUp && !startDigUp(bot, r, "exit_hold")) { if (r.longtask || r.mission) queueRecoveryTerminal(r, "climb_unreachable"); return true; }
@@ -12305,7 +12351,7 @@ function tickRecoveryPillar(bot, r) {
     if (cellLiquidAt(dim, head.x, head.y, head.z) !== false) return "fail";
     return breakForPath(bot, r, head, { via:"dig_up" }) || r.lastDigHold?.why === "body_breaking" ? "digging" : "fail";
   }
-  try { sim.stopMoving(); if (sim.jump() === false) return "fail"; }
+  try { if (!bodies.pillarJump(r, system.currentTick)) return "fail"; } // BODY-LEASE-01: 回復の積み上げの跳躍も発行口 (使用権を明示的に奪う) を通す
   catch { return "fail"; }
   d.pillar = { cell, tick: system.currentTick, placed: false };
   return "digging";
@@ -12684,7 +12730,7 @@ function rejectWoodTarget(bot, r, target, work, why) {
   r.woodApproach = null; r.woodApproachProgress = null; r.woodReachMove = false; r.tunnel = null; r.d2Anchor = null;
   if (r.excWalk?.reason === "tunnel_advance") r.excWalk = null;
   r.mTargetType = null; r.mTargetEntity = null; r.mFound = false;
-  if (r.body) { try { r.body.sim.stopMoving?.(); } catch {} r.body.goalKey = null; r.body.waypoint = null; }
+  try { bodies.cancelMotion(r, "cancel:wood_target_rejected", { goal: true }); } catch {}
   const known = (r.treeCands || []).filter((c) => !woodStepExcluded(r, c.loc, c.typeId)).length;
   noteFail(bot, "work:wood_target_rejected", new Error(`main=${key} why=${why} work=${work?.loc ? liquidEscapeKey(work.loc) : "none"}`));
   noteFail(bot, "mission:wood_search_resume", new Error(`known=${known} excluded=${st.keys.size} handoff=search`));
@@ -12715,7 +12761,7 @@ function clearOreSearchMovement(r) {
   r.d2Anchor = null; r.mTargetLoc = null; r.mTargetType = null; r.mTargetKey = ""; r.mLock = null;
   r.mineRelocTo = null; r.oreRelocate = null; r.tunnelPath = []; r.tunnelExitHold = null;
   r.workChain = null; r.workHoldLeg = null; r.branchFace = null; r.mTargetEntity = null; r.mTargetKind = null;
-  if (r.body) { try { r.body.sim.stopMoving?.(); } catch {} r.body.goalKey = null; r.body.waypoint = null; r.body.walk = null; }
+  try { bodies.cancelMotion(r, "cancel:ore_search_movement", { goal: true, walk: true }); } catch {}
 }
 function stopOreSearch(bot, owner, r, leg, why, st) { if (typeof isOwnedGather === "function" && isOwnedGather(r, leg)) { gatherAttempt(bot, r, "domain:" + (st.gatherSerial = (st.gatherSerial || 0) + 1), "window", why); return true; }
   if (!owner && typeof getPlayer === "function" && typeof dp === "function") owner = getPlayer(dp(bot,"cb_owner","")); leg = st.leg || leg; const have = countOfGroup(countInv(bot), leg.item);
@@ -12997,7 +13043,7 @@ function beginRecoveryHandoff(bot,owner,r,result,text) {
   // The task is gone; keep only observed safety evidence and the original deadline.
   const safe=route?.path?.slice().reverse().find(p=>p.kind!=="submerged" && !r.waterExitOutcome?.rejected?.has(liquidEscapeKey(p.point)));
   r.recoveryHandoff={dim:bot.dimension.id,reason:result.reason,text,owner:owner||getPlayer(dp(bot,"cb_owner","")),sent:false,until:result.deadline,point:safe?.point,source:safe?.source||"none",to:safe&&now<result.deadline?"safety":"rescue_wait"};
-  r.waterRoute=null; r.waterExitOutcome=null; r.returnDetourMoving=false; r.simMove=null; if(r.body) { r.body.goalKey=null; r.body.floatRise=null; r.body.floatEscape=null; r.body.walk=null; } try {r.body?.sim?.stopMoving();}catch{}
+  r.waterRoute=null; r.waterExitOutcome=null; r.returnDetourMoving=false; r.simMove=null; if(r.body) { r.body.goalKey=null; r.body.floatRise=null; r.body.floatEscape=null; r.body.walk=null; } try {bodies.cancelMotion(r,"safety:liquid_reset");}catch{}
   noteFail(bot,"liquid:terminal_handoff",new Error(`to=${r.recoveryHandoff.to} reason=${result.reason} routeSource=${r.recoveryHandoff.source}`)); tickRecoveryHandoff(bot,owner,r,now);
 }
 function tickRecoveryHandoff(bot,owner,r,now) {
@@ -13010,7 +13056,7 @@ function tickRecoveryHandoff(bot,owner,r,now) {
   const c=h.point&&cellOfLiquidEscape(h.point);
   if(h.to==="safety" && !grounded && now<h.until && c && dist(bot.location,h.point)<=2 && simFloatSpace(bot.dimension,c.x,c.y,c.z)&&simFloatSpace(bot.dimension,c.x,c.y+1,c.z)&&!moveFailedFor(r,h.point)) {r.target=h.point;return true;}
   if(h.to!=="rescue_wait") {h.to="rescue_wait";noteFail(bot,"liquid:terminal_handoff",new Error(`to=rescue_wait reason=${h.reason} routeSource=${h.source}`));}
-  r.target=null; r.work=null; r.excWalk=null; r.digUp=null; r.moveAct="stay_anchor"; try{r.body?.sim?.stopMoving();}catch{} return true;
+  r.target=null; r.work=null; r.excWalk=null; r.digUp=null; r.moveAct="stay_anchor"; try{bodies.cancelMotion(r,"stay_anchor");}catch{} return true;
 }
 function rememberLiquidIngress(bot,r) {
   const goal=r.liquidRecovery?.toward, leg=r.longtask?.legs?.[r.longtask.legIdx]||r.mission;
@@ -13209,7 +13255,7 @@ function registerGatherCleanup(bot,r,s) {
     if(key==='pendingConditionOrder' && ref!==undefined && (r[key]===null || r[key]===ref))clearPendingCondition(bot,r);
     const dpKey={pendingAfterTool:'cb_pending_tool',pendingGearSet:'cb_pending_gear',pendingConditionOrder:'cb_pending_condition'}[key];if(dpKey && ref!==undefined && r[key]===null && dp(bot,dpKey,'')!=='')return false;
   },GATHER_PENDING_KEYS.includes(key)?'pending':'execution');
-  s.registerCleanup('body',()=>{if(r.body){r.body.sim.stopMoving?.();r.body.goalKey=null;r.body.waypoint=null;r.body.walk=null;}r.excavationMove=null;r.mTargetKey='';r.tunnelExiting=false;},'execution');
+  s.registerCleanup('body',()=>{bodies.cancelMotion(r,'cancel:gather_cleanup',{goal:true,walk:true});r.excavationMove=null;r.mTargetKey='';r.tunnelExiting=false;},'execution');
   s.registerCleanup('mission',record=>{if(r.mission?.gatherOrderId===s.orderId){r.mission=null;clearPlanRecords(r);persistMission(bot,r,true);dps(bot,'cb_order','');}if(record.route==='cancel'&&r.longtask?.gatherTaskId===s.taskId){r.longtask=null;r.ltLegActive=false;saveLongTask(bot,r);}},'pending');
 }
 function claimGatherState(bot,r,s) {
@@ -13367,3 +13413,290 @@ function cancelHeldGather(bot,owner,r) {
 }
 
 world.afterEvents.playerLeave.subscribe(ev=>{const bot=botByOwner.get(ev.playerId)?.bot;const r=bot&&bots.get(bot.id);if(r&&isOwnedGather(r))suspendGather(bot,null,r,'owner_absent','owner_present');});
+
+// ===== CAVE-APPROACH-01 (v0.5.377 移動1本化 単位D: 洞窟エピソードの一括移行) =====
+// 設計: brain_parts/solutions/unified-approach/INTEGRATED_DESIGN.md §3.7・§6 単位D・§7 J-I2/J-I8。純粋部品は cave_approach.js、接近核は approach.js。
+// 洞窟セッション (caveSession 系) の移動要求を全て ApproachRequest として接近核へ渡し、結果 (ARRIVED/BLOCKED ...) でセッションを進める。
+// 身体指令は使用権 (body_lease) 経由のみ (接近核が gate を通す)。CAVE_APPROACH.ENABLED=false で 376 の経路 (各関数の本体側) へ切り戻せる。
+// 新しい main.js 側の部品はここへまとめる (既存の caveSession 系関数は先頭の委譲か局所の呼び出しだけを足し、本体は 376 のまま残す)。
+let caveApproachCore = null; // 接近核 (遅延生成: 単位D)。身体使用権は bodies の単一発行口を共有する
+function caveAp() { return caveApproachCore || (caveApproachCore = createApproach({ cfg: CAVE_APPROACH.CORE_CFG, lease: { gate: (r, cmd) => bodies.acquireLease(r, cmd), release: (r, reason, o) => bodies.leaseRelease(r, reason, o) }, ev: (r, key, owner, f) => approachEv(r, key, owner, f) })); }
+const caveExitOff = new WeakMap();
+const CAVE_NOOP_WALK = Object.freeze({ found: false, detail: Object.freeze({ state: "unknown", via: "cave_walk" }) });
+function caveMigrated(r) { return CAVE_APPROACH.ENABLED === true; }
+function caveApRunning(r) { const q = r && r.caveS && r.caveS.apReq; return !!q && q.state === "running"; }
+// 観測空間 (観測済みだけ typeId、他は UNKNOWN) と版。広域の getBlock は読まない
+function caveApView(bot, r) {
+  try {
+    if (!perceptionShadow || typeof perceptionShadow.spaceFor !== "function") return null;
+    const space = perceptionShadow.spaceFor(bot, r, system.currentTick); if (!space) return null;
+    const v = viewFromObservedSpace(space, bot.dimension.id); return { read: v.read, revision: v.revision() };
+  } catch { return null; }
+}
+// 身体ネイティブの設置 (place_gate の作法: 空気を確認 → 設置 → 検証 → 材料消費。消費できなければ巻き戻す)。teleport は使わない
+function caveApPlace(bot, r, cell, o) {
+  try {
+    const dim = bot.dimension, loc = { x: cell.x, y: cell.y, z: cell.z }, b = dim.getBlock(loc);
+    if (!b) return { status: "failed", reason: "no_block" };
+    const prev = b.typeId; // 巻き戻しは設置前の型へ戻す (空気への書き込みを新設しない)
+    if (prev !== "minecraft:air" && prev !== "minecraft:cave_air") return { status: "failed", reason: "not_air" };
+    const inv = countInv(bot), blk = PILLAR_BLOCKS.find((id) => (inv[id] || 0) > 0);
+    if (!blk) return { status: "failed", reason: "no_blocks" };
+    b.setType(blk);
+    const after = dim.getBlock(loc);
+    if (!after || after.typeId !== blk) { try { b.setType(prev); } catch {} return { status: "failed", reason: "verify_failed" }; }
+    if (!takeFromInv(bot, blk, 1)) { try { b.setType(prev); } catch {} return { status: "failed", reason: "consume_failed" }; }
+    return { status: "done" };
+  } catch { return { status: "failed", reason: "api_error" }; }
+}
+function caveApCtx(bot, r, now) {
+  const v = caveApView(bot, r); if (!v) return null;
+  try { noteFirstPersonCells(bot, r); } catch {} // 一人称の事実 (自分の足元と近傍) を観測として確実に入れる
+  let blocks = 0; try { const inv = countInv(bot); for (const b of PILLAR_BLOCKS) blocks += inv[b] || 0; } catch {}
+  const p = bot.location;
+  return { nowMs: now, tick: system.currentTick, pose: { x: p.x, y: p.y, z: p.z, onGround: bot.isOnGround !== false }, read: v.read, revision: v.revision, inventory: { blocks }, caps: { climb: false }, body: bodyAdapter(bodies, bot, r, { placeBlock: caveApPlace }), budget: 1500, exposed: (c) => { try { noteDugCellsFirstPerson(bot, r, c); } catch {} } };
+}
+// セッションの要求を畳む (理由つき)。active なら CANCELLED を出し、保持中の終端結果は受領して捨てる。他の持ち主の要求には触れない
+function caveApDrop(r, why) {
+  try { const h = caveAp().holderOf(r); if (h && h.ownerId === CAVE_APPROACH.OWNER) { if (h.state === "active" || h.state === "suspended") caveAp().cancel(r, CAVE_APPROACH.OWNER, why, Date.now()); caveAp().ack(r, null, CAVE_APPROACH.OWNER); } } catch {}
+  try { if (r.caveS) r.caveS.apReq = null; } catch {}
+}
+function caveApReset(r, why) { caveApDrop(r, why); }
+// 目標 spec (cave_approach.goalSpec / returnSpec) を接近核へ渡して 1 tick 進める。同じ目標の再呼び出しは履歴 (失敗・ペナルティ) を保ったまま続行する
+function caveApGo(bot, r, spec, now) {
+  const cs = r.caveS;
+  if (!cs.apReq || cs.apReq.key !== spec.key) {
+    caveApDrop(r, "goal_changed");
+    const q = caveAp().request(r, { ...spec.req, legId: r.mineLeg ? "mineLeg" : null }, now);
+    if (!q.accepted) return { status: "BUSY", reason: q.why || q.status, holder: q.holder || null };
+    cs.apReq = { key: spec.key, kind: spec.kind, cell: spec.cell || null, requestId: q.requestId, since: now, state: "running" };
+  }
+  const ctx = caveApCtx(bot, r, now);
+  if (!ctx) return { status: "WAITING", reason: "no_observation" };
+  const res = caveAp().tick(r, ctx);
+  if (!res) { cs.apReq = null; return { status: "CANCELLED", reason: "no_request" }; }
+  if (res.status === "CANCELLED") { cs.apReq = null; return res; }
+  cs.apReq.state = res.status === "ARRIVED" ? "arrived" : res.status === "BLOCKED" ? "blocked" : "running";
+  return res;
+}
+// 一般の所有権検査: 接近スロットを持つ要求 (active、または受領前の ARRIVED) の目標がこのブロックか。375 の SESSION-GOAL-GUARD の置き換え
+function approachOwnsCell(r, loc) {
+  try {
+    if (!loc) return false;
+    const h = caveAp().holderOf(r); if (!h || !h.targetKey) return false;
+    if (h.state === "result" && h.status !== "ARRIVED") return false;
+    return h.targetKey === targetKeyOf({ kind: "block", cell: { x: Math.floor(loc.x), y: Math.floor(loc.y), z: Math.floor(loc.z) } });
+  } catch { return false; }
+}
+// 明示的な解放: セッション状態を畳む唯一の「理由つき」入口 (下位の都合で無言に消さない)
+function caveSessionRelease(bot, r, why) {
+  try { noteCaveEpisodeEnd(bot, r, why); } catch {}
+  try { bodies.leaseRelease(r, "session_released:" + why, { owner: "approach" }); } catch {}
+  caveApDrop(r, "session_released:" + why);
+  try { eventLog.ev("cave:session_release", { why }); } catch {}
+  r.cave = null; r.caveS = null;
+}
+// 登り迂回 (下位の復帰処理) は、洞窟セッションが接近層の所有者である間は上位状態 (r.cave / r.work / r.spiral) を消さない (G2)
+function caveDetourRefuse(bot, r, walk) {
+  if (!(caveMigrated(r) && r.cave && r.cave.session && r.caveS)) return false;
+  try { approachEv(r, "lease_conflict", "climb_detour", { holder: "cave_session", intruder: "climb_detour", outcome: "refused", reason: walk.reason, kept: `cave,${r.work ? "work," : ""}${r.spiral ? "spiral" : ""}` }); } catch {}
+  return true;
+}
+// 出口ルール (exitTunnelIfNeeded) の無効化: 洞窟エピソードに干渉する範囲 (セッション・洞窟状態・入洞保留中) だけを切る。坑道 leg 本体は単位H まで現行のまま
+function caveExitRuleOff(bot, r) {
+  if (!caveMigrated(r)) return false;
+  const scope = r.caveS ? "session" : r.cave ? "cave" : (r.caveDefer || r.caveEntryHold) ? "entry_pending" : null;
+  if (!scope) return false;
+  const was = !!r.tunnelExiting;
+  r.tunnelExiting = false; r.tunnelExitHold = null;
+  try { const n = (caveExitOff.get(r) || 0) + 1; caveExitOff.set(r, n); if (n === 1 || n % 100 === 0 || was) approachEv(r, "exit_rule_disabled", "exit_rule", { scope, n, wasExiting: was ? 1 : 0, path: r.tunnelPath ? r.tunnelPath.length : 0, flag: "cave_approach" }); } catch {}
+  return true;
+}
+// 入洞保留の区画単位の累積 (G3)
+function caveDeferSpent(r, key, now) { return caveMigrated(r) && deferSpent(deferLedgerOf(r), key, now); }
+function caveDeferNoteCap(r, key, count, now) { if (!caveMigrated(r)) return; const e = noteDeferCap(deferLedgerOf(r), key, count, now); try { if (e) eventLog.ev("cave:defer_ledger", { key, caps: e.caps, defers: e.defers }); } catch {} }
+
+// ---- 入洞 (APPROACHING_ENTRY → ENTERED → EXPLORING) ----
+function caveEntryEnter(bot, owner, r, now, basis, c = {}) {
+  const cs = r.caveS, st = r.cave, dim = bot.dimension, pos = bot.location;
+  const t = enterCave(cs.entry, { basis, pose: pos, now }); // 実身体の姿勢が証拠。これが ok を返すまで cave:enter は記録しない
+  if (!t.ok) return t;
+  const entry = { x: pos.x, y: pos.y, z: pos.z };
+  st.entry = entry; st.entered = true; st.startedAt = now; cs.route = caveCreateRoute(entry);
+  try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(entry, dim.id, { source: "event" }); } catch {}
+  const waited = now - (cs.entry.since ?? now);
+  caveLog(bot, "cave:enter", `session ${cs.entry.why || ""} shallow=${st.shallow} torches=${c.torches ?? ""} basis=${basis}`, { anchor: st.anchorKey || null, anchorCell: st.anchorCell ? `${st.anchorCell.x},${st.anchorCell.y},${st.anchorCell.z}` : null, span: cs.entry.span || null, handover: cs.entry.handover ? 1 : 0, basis, entryState: t.to, approachMs: waited, deferSpent: cs.entry.deferSpent ? 1 : 0 });
+  try { approachOpen(r, "cave_session", `${Math.floor(entry.x)},${Math.floor(entry.y)},${Math.floor(entry.z)}`, "occupy", { legacy: "cave:enter", anchor: st.anchorKey || null, bodyDist: 0, basis }); } catch {}
+  try { eventLog.ev("cave:entry_state", { from: t.from, to: t.to, basis, approachMs: waited }); } catch {}
+  cavePlaceTorch(bot, r, "entry");
+  try { if (owner && (!r.caveSayAt || now - r.caveSayAt > 120000)) { r.caveSayAt = now; say(owner, bot, "洞窟を見つけたので、中を探してみます", true); } } catch {}
+  return t;
+}
+// 入洞を取り下げる (一度も ENTERED にならなかった): 記録上の入洞は残らない
+function caveEntryAbandon(bot, r, why, now, detail = {}) {
+  const st = r.cave;
+  caveLog(bot, "cave:skip", `session entry_abandoned ${why}`, { reason: "entry_abandoned", why, anchor: st && st.anchorKey || null, ...detail });
+  try { eventLog.ev("cave:entry_abandoned", { why, anchor: st && st.anchorKey || null, ...detail }); } catch {}
+  caveSessionRelease(bot, r, "entry_abandoned:" + why);
+  r.caveCoolUntil = now + 60000;
+  return null;
+}
+// 戻り値: undefined = 探索へ進む / それ以外 (null や結果) = この tick の戻り値
+function caveEntryTick(bot, owner, r, now) {
+  const cs = r.caveS, st = r.cave, e = cs.entry;
+  if (!e || e.state === ENTRY.EXPLORING) return undefined;
+  if (e.state === ENTRY.ENTERED) { const t = startExploring(e); if (t.ok) { try { eventLog.ev("cave:entry_state", { from: t.from, to: t.to }); } catch {} } return undefined; }
+  if (now - e.since > CAVE_APPROACH.ENTRY_MAX_MS) return caveEntryAbandon(bot, r, "entry_timeout", now, { waitedMs: now - e.since });
+  if (bodyInsideCompartment(e.cellSet, bot.location) || !st.anchorCell) { caveApDrop(r, "inside_compartment"); caveEntryEnter(bot, owner, r, now, st.anchorCell ? "inside_compartment" : "already_inside"); return caveEntryTick(bot, owner, r, now); }
+  const res = caveApGo(bot, r, goalSpec({ kind: "frontier", cell: st.anchorCell }, { portal: true, taskId: r.mission?.id ?? null }), now);
+  const k = caveApClassify(res);
+  if (k === "arrived") { caveApDrop(r, "portal_arrived"); caveEntryEnter(bot, owner, r, now, "portal_arrived"); return caveEntryTick(bot, owner, r, now); }
+  if (k === "blocked") return caveEntryAbandon(bot, r, "entry_unreachable", now, { reason: res.reason || null, replans: res.replans ?? null, methods: (res.attemptedMethods || []).join(",") });
+  return { found: false, detail: { state: "unknown", via: "cave_entry" } };
+}
+// 作業中 (r.work) はセッションが移動を持たないが、実身体が区画へ入った (作業側の移動で入った) ことは ENTERED として成立させる
+function caveEntryWatch(bot, owner, r, now) {
+  const cs = r.caveS, e = cs && cs.entry; if (!e || e.state !== ENTRY.APPROACHING_ENTRY) return;
+  if (now - e.since > CAVE_APPROACH.ENTRY_MAX_MS) { caveEntryAbandon(bot, r, "entry_timeout", now, { waitedMs: now - e.since, work: 1 }); return; }
+  if (bodyInsideCompartment(e.cellSet, bot.location)) caveEntryEnter(bot, owner, r, now, "inside_compartment");
+}
+// 発見 → セッション開始 (caveSessionDiscover の入洞判断が通った後)。r.cave / r.caveS は作るが、ENTERED は実身体が成立させるまで記録しない
+function caveEnterA(bot, owner, r, step, now, c) {
+  const { pos, dec, effFound, cand, headKey, handover, torches, want } = c;
+  caveApDrop(r, "new_session");
+  const entry = { x: pos.x, y: pos.y, z: pos.z }, feet = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+  const anchorCell = cand && cand.anchorCell ? { x: cand.anchorCell.x, y: cand.anchorCell.y, z: cand.anchorCell.z } : null;
+  r.cave = { entry, startedAt: now, lastFindAt: null, shallow: dec.shallow, path: [], visited: new Set(), visitedXZ: new Set(), skip: {}, goal: null, torchDist: 0, found: 0, mission: r.mission?.id ?? null, session: true, anchorKey: headKey || null, anchorCell, entered: false };
+  const enteredUseful = effFound.ores.filter((o) => want(o.typeId)).length;
+  const spent = caveDeferSpent(r, headKey, now);
+  r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null, oreStall: null, frontierStall: null, rescans: 0, exhaustDeferrals: 0, rescanAt: 0, giveUps: 0, noUseful: enteredUseful === 0, portalPending: false, anchorLost: 0, apReq: null, entry: newEntry(now, { why: dec.why, handover: !!handover, span: effFound.span ? effFound.span.join("x") : null, cellSet: effFound.cellSet || null, deferSpent: spent }) };
+  const inside = !anchorCell || caveTargetInCompartment(effFound, feet);
+  if (inside) caveEntryEnter(bot, owner, r, now, "already_inside", { torches });
+  else {
+    const ad = Math.round(Math.hypot(pos.x - (anchorCell.x + 0.5), pos.y - anchorCell.y, pos.z - (anchorCell.z + 0.5)) * 10) / 10;
+    caveLog(bot, "cave:entry_approach", `session ${dec.why} anchor=${anchorCell.x},${anchorCell.y},${anchorCell.z} dist=${ad}`, { anchor: headKey || null, anchorCell: `${anchorCell.x},${anchorCell.y},${anchorCell.z}`, bodyDist: ad, handover: handover ? 1 : 0, deferSpent: spent ? 1 : 0, state: ENTRY.APPROACHING_ENTRY });
+  }
+  return caveSessionExploreA(bot, owner, r, step, now);
+}
+
+// ---- 探索 (frontier・鉱石・接続口の目標を接近要求にして、結果で進める) ----
+function caveApClassify(res) { return classifyApproach(res); }
+function caveGiveUp(bot, owner, r, g, gk, res, now) {
+  const s = r.gather.active, cs = r.caveS, st = r.cave;
+  if (g.kind === "ore") { st.skip[gk] = true; if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now); } else cs.blocked[gk] = "approach:" + (res.reason || "blocked");
+  cs.giveUps = (cs.giveUps || 0) + 1; // G1: 鉱石・frontier を区別なく同じ集約に数える
+  caveLog(bot, "cave:skip", `session goal_unreachable ${g.kind} ${gk}`, { reason: "goal_unreachable", cell: gk, kind: g.kind, approach: res.reason || null, giveUps: cs.giveUps, replans: res.replans ?? null, penalties: res.penalties ?? null, methods: (res.attemptedMethods || []).join(",") });
+  caveApDrop(r, "goal_blocked");
+  st.goal = null; cs.goalAt = 0;
+  if (caveGiveUpAbortDue(cs.giveUps)) { cs.phase = "return"; cs.doneWhy = "frontier_unreachable"; try { approachEv(r, "remedy", "cave_session", { via: "abort_to_return", why: "frontier_unreachable", giveUps: cs.giveUps || 0, kind: g.kind }); } catch {} caveLog(bot, "cave:return", `start why=frontier_unreachable giveups=${cs.giveUps} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
+  return { found: false, detail: { state: "unknown", via: "cave_skip" } };
+}
+function caveSessionExploreA(bot, owner, r, step, now) {
+  const s = r.gather.active, cs = r.caveS, st = r.cave, dim = bot.dimension, pos = bot.location;
+  if (st.mission !== (r.mission?.id ?? null)) { cs.phase = "return"; if (!cs.doneWhy) cs.doneWhy = "mission_changed"; }
+  if (cs.phase === "return") return caveSessionReturn(bot, owner, r);
+  const ent = caveEntryTick(bot, owner, r, now); if (ent !== undefined) return ent; // 入洞: 実身体が接続口を通るまで探索しない
+  if (!r.cave || !r.caveS) return null;
+  const want = caveWantOre(step);
+  const feet = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+  try { if (dryStandOk(dim, feet.x, feet.y, feet.z) && caveNoteStep(cs.route, pos)) { st.torchDist += 2; st.visited.add(`${feet.x},${feet.y},${feet.z}`); st.visitedXZ.add(`${feet.x},${feet.z}`); } } catch {}
+  if (st.torchDist >= CAVE.TORCH_EVERY) { st.torchDist = 0; cavePlaceTorch(bot, r, `path#${cs.route.path.length}`); }
+  const observedAt = caveObservedAt(bot, r);
+  if (!observedAt) return null;
+  if (st.goal && st.goal.kind === "ore") { const id = observedAt(st.goal.cell.x, st.goal.cell.y, st.goal.cell.z); if (id != null && !isOreId(id)) { st.found++; st.lastFindAt = now; cs.giveUps = 0; const k = `${st.goal.cell.x},${st.goal.cell.y},${st.goal.cell.z}`; caveLog(bot, "cave:collect", `${st.goal.typeId} at=${k} total=${st.found}`); s.arrive("cave-ore", k); gatherAttempt(bot, r, `cave:ore:${k}`, "cave", "observed"); caveApDrop(r, "ore_collected"); st.goal = null; } }
+  // 作業側の失敗 (hold 枯渇・到達後の停滞) の見張り。接近中は接近層の無進捗上限 (60 秒) が持つので評価しない
+  if (!caveApRunning(r) && caveOreStallTick(bot, r, now)) { caveApDrop(r, "ore_stalled"); return { found: false, detail: { state: "unknown", via: "cave_skip" } }; }
+  if (!st.goal && cs.rescanAt && now < cs.rescanAt) return { found: false, detail: { state: "unknown", via: "cave_sweep" } };
+  if ((!st.goal || now - (cs.goalAt || 0) > 4000) && now >= (cs.rescanAt || 0)) {
+    let found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) });
+    const classifiedE = typeof detectCaveClassified === "function" ? detectCaveClassified(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) }) : null;
+    if (classifiedE) {
+      // J-I8 錨の厳格化: 錨を含む区画が再確認できなければ別区画で代用せず、理由つきで申告する
+      const rs = resolveCompartment(classifiedE, st, pos), an = noteAnchorStatus(cs, rs);
+      if (rs.status === "anchor_unconfirmed") {
+        caveLog(bot, "cave:skip", `session anchor_unconfirmed lost=${an.lost} anchor=${rs.anchorCell}`, { reason: "anchor_unconfirmed", why: rs.reason, anchor: rs.anchorKey, anchorCell: rs.anchorCell, lost: an.lost });
+        try { eventLog.ev("cave:anchor_unconfirmed", { n: cs.rescans || 0, lost: an.lost, anchor: rs.anchorKey, anchorCell: rs.anchorCell, why: rs.reason, substituted: 0 }); } catch {}
+        st.goal = null; cs.goalAt = now; cs.rescanAt = now + CAVE_EPISODE_GRACE.RESCAN_MS;
+        if (an.abort) { cs.phase = "return"; cs.doneWhy = "anchor_unconfirmed"; caveLog(bot, "cave:return", `start why=anchor_unconfirmed found=${st.found}`); return caveSessionReturn(bot, owner, r); }
+        return { found: false, detail: { state: "unknown", via: "cave_sweep" } };
+      }
+      if (rs.comp) found = rs.comp;
+    }
+    cs.rescans = (cs.rescans || 0) + 1;
+    try { eventLog.ev("cave:rescan", { n: cs.rescans, air: found.air, frontier: (found.frontier || []).length, ores: (found.ores || []).length, anchor: st.anchorKey || null, anchorMatch: st.anchorCell && found.cellSet ? (found.cellSet.has(`${st.anchorCell.x},${st.anchorCell.y},${st.anchorCell.z}`) ? 1 : 0) : null }); } catch {}
+    for (const o of found.ores) s.expose("candidate", `ore:${o.x},${o.y},${o.z}`);
+    const comp = caveCompletion(found, want, st.skip);
+    if (comp.done && caveExhaustGraceDue(cs, comp, now, st.startedAt)) {
+      cs.exhaustDeferrals = (cs.exhaustDeferrals || 0) + 1;
+      cs.rescanAt = now + CAVE_EPISODE_GRACE.RESCAN_MS; cs.goalAt = now; st.goal = null;
+      try { if (!r.lookSweepState && typeof createLookSweepState === "function") r.lookSweepState = createLookSweepState(); if (r.lookSweepState && !r.lookSweepState.active && typeof startLookSweep === "function") { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(r.lookSweepState, now, by); } } catch {}
+      caveLog(bot, "cave:skip", `session exhaust_deferred_sweep n=${cs.exhaustDeferrals} air=${found.air}`, { reason: "exhaust_deferred_sweep", air: found.air });
+      return { found: false, detail: { state: "unknown", via: "cave_sweep" } };
+    }
+    if (comp.done) { cs.phase = "return"; cs.doneWhy = comp.why; caveLog(bot, "cave:return", `start why=${comp.why} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
+    const g = nextGoalObserved({ skip: st.skip, attempts: cs.attempts }, found, pos, want, { belowIdAt: observedAt });
+    const gk = g.cell ? `${g.kind}:${g.cell.x},${g.cell.y},${g.cell.z}` : g.kind;
+    if (gk !== cs.goalKey) caveLog(bot, "cave:goal", `session ${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`, { kind: g.kind, typeId: g.typeId || null, cell: g.cell ? `${g.cell.x},${g.cell.y},${g.cell.z}` : null, ores: (found.ores || []).map((o) => `${o.x},${o.y},${o.z}`), oreList: caveOreFieldList(found.ores, caveOwnCells(r)), oreChoice: caveOreChoiceSummary(found, g, want, st.skip, pos), portal: 0 });
+    st.goal = g.kind === "none" ? null : g; cs.goalKey = gk; cs.goalAt = now;
+    if (g.kind === "none") { cs.phase = "return"; cs.doneWhy = "no_goal"; caveLog(bot, "cave:return", `start why=no_goal found=${st.found}`); return caveSessionReturn(bot, owner, r); }
+  }
+  const g = st.goal; if (!g || !g.cell) return CAVE_NOOP_WALK;
+  const gk = `${g.cell.x},${g.cell.y},${g.cell.z}`;
+  if (g.kind === "frontier") { const atGoal = observedAt(g.cell.x, g.cell.y, g.cell.z), below = observedAt(g.cell.x, g.cell.y - 1, g.cell.z); if ((atGoal && /lava/.test(atGoal)) || (below && /lava/.test(below))) { cs.blocked[gk] = "lava"; caveApDrop(r, "goal_lava"); caveLog(bot, "cave:skip", `session goal_lava ${gk}`, { reason: "goal_lava", cell: gk }); st.goal = null; return { found: false, detail: { state: "unknown", via: "cave_skip" } }; } }
+  const spec = goalSpec(g, { taskId: r.mission?.id ?? null });
+  // 作業側へ渡している鉱石 (ARRIVED の結果を保持中): 実身体が作業距離に居る間は保持を続ける。離れていたら再要求する
+  if (g.kind === "ore" && cs.apReq && cs.apReq.key === spec.key && cs.apReq.state === "arrived") {
+    if (oreHoldValid({ x: pos.x, y: pos.y, z: pos.z }, g.cell, caveAp().cfg.WORK_REACH)) return { found: true, kind: "block", loc: g.cell, typeId: g.typeId, detail: { state: "present", via: "cave" } };
+    caveApDrop(r, "ore_hold_lost");
+  }
+  const res = caveApGo(bot, r, spec, now), k = caveApClassify(res);
+  if (k === "arrived") {
+    if (g.kind === "ore") return { found: true, kind: "block", loc: g.cell, typeId: g.typeId, detail: { state: "present", via: "cave" } }; // via は呼び出し側の契約: 鉱石目標は "cave" (結果は受領せず保持し、鉱石を回収/見送るまで所有権の印にする)
+    st.visited.add(gk); st.visitedXZ.add(`${g.cell.x},${g.cell.z}`); cs.attempts[gk] = (cs.attempts[gk] || 0) + 1; cs.giveUps = 0;
+    caveLog(bot, "cave:frontier_reached", `session ${gk} tries=${cs.attempts[gk]}`); s.arrive("cave-frontier", gk); gatherAttempt(bot, r, `cave:frontier:${gk}:${cs.attempts[gk]}`, "cave", "observed");
+    caveApDrop(r, "frontier_arrived"); st.goal = null; cs.goalAt = 0;
+    return CAVE_NOOP_WALK;
+  }
+  if (k === "blocked") return caveGiveUp(bot, owner, r, g, gk, res, now);
+  return CAVE_NOOP_WALK;
+}
+
+// ---- 帰還: 入口を目標とする通常の接近 (経由点グラフは記憶＋費用ヒント) ----
+function caveSessionReturnA(bot, owner, r) {
+  const s = r.gather?.active, cs = r.caveS, st = r.cave, dim = bot.dimension, pos = bot.location, now = Date.now();
+  if (!cs || !st) { caveApDrop(r, "no_session"); r.cave = null; r.caveS = null; return null; }
+  const feet = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+  try { if (dryStandOk(dim, feet.x, feet.y, feet.z)) caveArriveReturn(cs.route, feet); } catch {} // 帰還中は既知の経由点の上に立った時だけ現在地を進める (接近層が通る未記録のセルを新しい経由点にして、目標が行き戻りしないようにする)
+  // まだ一度も ENTERED でないなら帰還すべき入洞は無い: 取り下げ (記録上の入洞は残らない)
+  if (cs.entry && cs.entry.state === ENTRY.APPROACHING_ENTRY) return caveEntryAbandon(bot, r, "return_before_entered", now, { doneWhy: cs.doneWhy || "" });
+  const nxt = caveNextReturn(cs.route);
+  const nearEntry = Math.abs(feet.x - Math.floor(st.entry.x)) <= 2 && Math.abs(feet.y - Math.floor(st.entry.y)) <= 2 && Math.abs(feet.z - Math.floor(st.entry.z)) <= 2;
+  if (nxt.done || nearEntry) {
+    try { approachClose(r, "cave_session", "arrived", { why: cs.doneWhy || "", nearEntry: nearEntry && !nxt.done ? 1 : 0, found: st.found || 0, legacy: "caveSessionReturn", basis: "real_pose" }); } catch {} caveLog(bot, "cave:return", `session done why=${cs.doneWhy || ""}${cs.noUseful ? ":no_useful" : ""} found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s${nearEntry && !nxt.done ? " near_entry=1" : ""}`, { why: cs.doneWhy || "", noUseful: cs.noUseful ? 1 : 0, blocked: Object.keys(cs.blocked || {}).length, giveUps: cs.giveUps || 0 });
+    if (cs.doneWhy === "exhausted" || cs.doneWhy === "blocked_remain") { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, dim.id, st.found || 0); } catch {} }
+    const why = cs.doneWhy;
+    caveApDrop(r, "return_done"); r.cave = null; r.caveS = null; r.caveCoolUntil = now + 30000;
+    if (s && s.status === "active" && s.strategy === 0 && (why === "exhausted" || why === "blocked_remain")) { if (s.exhaustStrategy(why)) s.relocateRequested = true; }
+    return null;
+  }
+  const direct = !!nxt.blocked; // 使える経由点が無い: 経由点のヒントを使わず、入口そのものを目標にした通常の接近で解く
+  const spec = returnSpec({ entry: st.entry, waypoint: direct ? null : nxt.goal, taskId: r.mission?.id ?? null });
+  const res = caveApGo(bot, r, spec, now), k = caveApClassify(res);
+  if (k === "arrived") {
+    if (spec.isEntry) caveArriveReturn(cs.route, { x: Math.floor(st.entry.x), y: Math.floor(st.entry.y), z: Math.floor(st.entry.z) }); else caveArriveReturn(cs.route, nxt.goal);
+    caveApDrop(r, "return_waypoint_arrived"); cs.wpKey = null;
+  } else if (k === "blocked") {
+    const wk = nxt.goal ? caveRouteKey(nxt.goal) : "entry";
+    try { approachEv(r, "blocked", "cave_return", { reason: res.reason || "blocked", edge: wk, climb: nxt.edge && nxt.edge.kind === "climb" ? 1 : 0, direct: direct ? 1 : 0 }); } catch {}
+    caveApDrop(r, "return_blocked");
+    if (direct) {
+      // 入口への通常の接近でも尽きた: 受け手を残して安全に止める (静止経路は作らない)
+      try { approachClose(r, "cave_session", "blocked", { reason: "no_usable_route_edge", why: cs.doneWhy || "return_blocked", approach: res.reason || null }); } catch {}
+      caveLog(bot, "cave:return", `session blocked: no usable route edge why=${cs.doneWhy || ""}`, { why: cs.doneWhy || "return_blocked", approach: res.reason || null });
+      if (s && s.status === "active") suspendGather(bot, owner, r, "safety", "safe");
+      return { found: false, detail: { state: "unknown", via: "cave_return_blocked" } };
+    }
+    caveFailReturnEdge(cs.route, res.reason || "blocked"); caveLog(bot, "cave:return", `session edge_failed ${wk} ${res.reason || "blocked"}`); cs.wpKey = null;
+  }
+  return { found: false, detail: { state: "unknown", via: "cave_return" } };
+}
