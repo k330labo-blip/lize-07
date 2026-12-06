@@ -1318,14 +1318,14 @@ function startWork(bot, r, target, opts = {}) {
       if (res && res.kind === "dig_first" && res.cell && res.block) {
         r.workChain = { key, n: chain + 1 };
         r.work = { loc: { x: res.cell.x, y: res.cell.y, z: res.cell.z }, typeId: res.block.typeId, left: takeStashedLeft(r, res.cell, res.block.typeId, hardOf(res.block.typeId), Date.now()) ?? hardOf(res.block.typeId), main: { loc: { x: target.x, y: target.y, z: target.z }, typeId: target.typeId }, via: res.via || null, stand: accessStand, gateVia: opts.skipAccess ? "tunnel" : "work" }; // A06-03: 退避済み進捗があれば復元
-        try { eventLog.ev("work:start", { kind: "dig_first", cell: `${res.cell.x},${res.cell.y},${res.cell.z}`, typeId: res.block.typeId, main: `${target.x},${target.y},${target.z}`, via: res.via || null }); } catch {} // WORK-EVENT-01 (v0.5.372, F4): 作業生成の記録 (生成経路・対象・主対象)。s371-c では生成経路が記録に無く、支持セルへの差し替えが startWork 由来か swap 由来か判別できなかった
+        try { noteOreWorkStart(r, `${res.cell.x},${res.cell.y},${res.cell.z}`, `${target.x},${target.y},${target.z}`); } catch {} try { eventLog.ev("work:start", { kind: "dig_first", cell: `${res.cell.x},${res.cell.y},${res.cell.z}`, typeId: res.block.typeId, main: `${target.x},${target.y},${target.z}`, via: res.via || null }); } catch {} // WORK-EVENT-01 (v0.5.372, F4): 作業生成の記録 (生成経路・対象・主対象)。s371-c では生成経路が記録に無く、支持セルへの差し替えが startWork 由来か swap 由来か判別できなかった
         return true;
       }
       if (res && res.kind === "work") r.workChain = { key, n: 0 };
     }
   } catch {}
   r.work = { loc: { x: target.x, y: target.y, z: target.z }, typeId: target.typeId, left: takeStashedLeft(r, target, target.typeId, hard, Date.now()) ?? hard, stand: accessStand, gateVia: opts.skipAccess ? "tunnel" : "work" }; // A06-03: 退避済み進捗があれば復元
-  try { eventLog.ev("work:start", { kind: "work", cell: `${target.x},${target.y},${target.z}`, typeId: target.typeId, main: null, via: opts.skipAccess ? "tunnel" : "work" }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
+  try { noteOreWorkStart(r, `${target.x},${target.y},${target.z}`, null); } catch {} try { eventLog.ev("work:start", { kind: "work", cell: `${target.x},${target.y},${target.z}`, typeId: target.typeId, main: null, via: opts.skipAccess ? "tunnel" : "work" }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
   return true;
 }
 // v0.4.56 (外部レビュー指摘3): 掘削の道具等級。バニラの必要等級に合わせ、足りない道具では掘らず理由つきで止まる
@@ -1382,7 +1382,7 @@ function swapWorkToOccluder(bot, r, w, gate) {
   r.workChain = { key, n: chain + 1 };
   stashWorkProgress(r, workHardOf, Date.now()); // A06-03 (cycle0224): 差替前の本対象の進捗を退避
   r.work = { loc: { x: cell.x, y: cell.y, z: cell.z }, typeId: block.typeId, left: takeStashedLeft(r, cell, block.typeId, workHardOf(block.typeId), Date.now()) ?? workHardOf(block.typeId), main, via: gate.why || "occluded", stand: w.stand || null, gateVia: w.gateVia || "work" };
-  try { eventLog.ev("work:start", { kind: "swap", cell: `${cell.x},${cell.y},${cell.z}`, typeId: block.typeId, main: `${main.loc.x},${main.loc.y},${main.loc.z}`, via: gate.why || "occluded" }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
+  try { noteOreWorkStart(r, `${cell.x},${cell.y},${cell.z}`, `${main.loc.x},${main.loc.y},${main.loc.z}`); } catch {} try { eventLog.ev("work:start", { kind: "swap", cell: `${cell.x},${cell.y},${cell.z}`, typeId: block.typeId, main: `${main.loc.x},${main.loc.y},${main.loc.z}`, via: gate.why || "occluded" }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
   return true;
 }
 function workStandPoint(bot, loc) {
@@ -1439,16 +1439,16 @@ function restoreWorkToMain(bot, r, w, now) {
   r.work = { loc: { x: main.loc.x, y: main.loc.y, z: main.loc.z }, typeId: main.typeId, left: takeStashedLeft(r, main.loc, main.typeId, workHardOf(main.typeId), now) ?? workHardOf(main.typeId), stand: w.stand || null, gateVia: w.gateVia || "work" };
   r.workHoldLeg = null;
   r.lastDigHold = { why: "self_support", loc: { ...w.loc }, at: now };
-  try { eventLog.ev("work:start", { kind: "restore_main", cell: mk, typeId: main.typeId, main: mk, via: "self_support", from: `${w.loc.x},${w.loc.y},${w.loc.z}` }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
+  try { noteOreWorkStart(r, mk, mk); } catch {} try { eventLog.ev("work:start", { kind: "restore_main", cell: mk, typeId: main.typeId, main: mk, via: "self_support", from: `${w.loc.x},${w.loc.y},${w.loc.z}` }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
   return true;
 }
 function tickWork(bot, owner, r, ctx) {
   if (!r.work) return false;
   const w = r.work;
   w.touchedAt = Date.now(); // v0.4.68: 最後に実際に掘った時刻 (途中で止まった古い作業を見分ける)
-  if (ctx.danger.safetyNearestDist < 4 || ctx.x?.bossNear) { r.work = null; return false; } // 0-O2: 作業中断は確認できた危険だけ
+  try { noteOreWorkRun(r, w); } catch {} if (ctx.danger.safetyNearestDist < 4 || ctx.x?.bossNear) { try { noteOreWorkDrop(r, w, "danger"); } catch {} r.work = null; return false; } // 0-O2: 作業中断は確認できた危険だけ
   let b = null; try { b = bot.dimension.getBlock(w.loc); } catch {}
-  if (!b || b.typeId !== w.typeId) { r.work = null; return false; }
+  if (!b || b.typeId !== w.typeId) { try { noteOreWorkDrop(r, w, "type_mismatch"); } catch {} r.work = null; return false; }
   // cycle1543 収穫A-F1: 作物の成熟は BREAK の前提条件 (単一の正は crop_maturity.js)。
   // 選定経路ごとに足すと漏れるため、全経路の合流点である掘進直前で fail-closed に塞ぐ。
   // 未成熟なら掘らず、固定対象がその株なら固定も外して探索へ戻す (45秒固着の増幅を断つ)。
@@ -1499,7 +1499,7 @@ function tickWork(bot, owner, r, ctx) {
   try { if ((w.gateVia || "work") === "work" && lavaNear(bot.dimension, w.loc)) { r.lastLavaGuard = { ...w.loc, at: Date.now(), via: "work" }; r.lastDigHold = { why: "lava_adjacent", loc: { ...w.loc }, at: Date.now() }; try { if (!r.workBan) r.workBan = createWorkBanState(); const bt = w.main || w; recordWorkBan(r.workBan, bt.loc || bt, bt.typeId, Date.now(), 120000); pruneWorkBans(r.workBan, Date.now()); } catch {} noteFail(bot, "work:lava_adjacent", new Error(`${w.loc.x},${w.loc.y},${w.loc.z}`)); r.work = null; r.workHoldLeg = null; return false; } } catch {}
   let gate = null;
   try { gate = evaluateDig(digBlockAt(bot), eye, w.loc, { reach: WORK_REACH, feetCell: { x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) }, via: w.gateVia || "work" }); } catch { gate = { action: "hold", why: "gate_error" }; } // 要望バッチA GAP-1 (cycle0821): ゲート例外時は fail-closed (距離のみで掘らない)
-  if (gate?.action === "hold" && gate.why === "self_support" && w.gateVia !== "tunnel" && w.main && (w.main.loc.x !== w.loc.x || w.main.loc.y !== w.loc.y || w.main.loc.z !== w.loc.z) && restoreWorkToMain(bot, r, w, Date.now())) return true; // SUPPORT-RESTORE-01 (v0.5.372, F1): 作業対象が自分の支持セルになったら主対象へ戻す (miningStand 拦截より手前で処理し、approach の形で永久化させない)
+  try { noteOreWorkGate(r, w, gate); } catch {} if (gate?.action === "hold" && gate.why === "self_support" && w.gateVia !== "tunnel" && w.main && (w.main.loc.x !== w.loc.x || w.main.loc.y !== w.loc.y || w.main.loc.z !== w.loc.z) && restoreWorkToMain(bot, r, w, Date.now())) return true; // SUPPORT-RESTORE-01 (v0.5.372, F1): 作業対象が自分の支持セルになったら主対象へ戻す (miningStand 拦截より手前で処理し、approach の形で永久化させない)
   if (gate?.action !== "dig" && gate?.action !== "dig_first" && w.gateVia !== "tunnel" && typeof resolveWoodHold === "function" && resolveWoodHold(bot, owner, r, w)) return true; if (gate?.action !== "dig" && w.gateVia !== "tunnel") { const stand = miningStand(bot, r, w); if (stand && dist(bot.location, stand) > 0.35) { r.target = stand; r.lastDigHold = { why: "approach", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "approach")) { r.work = null; r.workHoldLeg = null; return false; } return true; } } if (!gate) { r.lastDigHold = { why: "gate_error", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "gate_error")) { r.work = null; r.workHoldLeg = null; return false; } return true; }
   else if (gate.action === "hold") {
     // cycle0922 キュー0残件: 1マス縦穴では横の立ち位置が無く、via=work の self_support が永久 hold になり
@@ -9219,7 +9219,7 @@ function tickAnimState(bot, r) {
 
 // CAVE-EXPLORE-01 + REACH-ASSIST-01 (v0.5.336): 洞窟に出たら探索する / 目標に届かない時の行動を一本化する。
 // 判断は cave_explore.js / reach_assist.js (純粋)。ここは見えているセルの読み取り・実行・記録だけ。記録は全部 noteFail の "cave:*" / "reach:*"。
-import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE, caveEntryDeferDecision, selectCompartmentByAnchor, cavePortalGoalDue, caveGiveUpAbortDue, caveDirectOres, caveMergeDirectOres, caveDiscoverDriveDue, caveCollectFactFor, caveCollectCheck } from "./cave_explore.js";
+import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE, caveEntryDeferDecision, selectCompartmentByAnchor, cavePortalGoalDue, caveGiveUpAbortDue, caveDirectOres, caveMergeDirectOres, caveDiscoverDriveDue, caveCollectFactFor, caveCollectCheck } from "./cave_explore.js"; import { ORE_WATCH, oreCellKey, createOreWatch, workTargetsGoal, noteWorkStart, noteWorkDrop, noteWorkGate, noteWorkRun, oreWatchSnapshot, oreCluster, createUnreachLedger, unreachBasis, recordUnreach, activeUnreach, mergeSkip, stickyOreDecision } from "./cave_ore_watch_math.js"; // v0.5.380: VIS-380 / ORE-RESTART-LOOP-01 / ORE-STICKY-01 / ORE-CLUSTER-01 / ORE-UNREACH-AGG-01 の純粋核
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
@@ -9526,7 +9526,7 @@ function caveOreStallTick(bot, r, now) {
   if (!st.goal || st.goal.kind !== "ore" || !st.goal.cell) { cs.oreStall = null; return false; }
   const g = st.goal, gk = `${g.cell.x},${g.cell.y},${g.cell.z}`, pos = bot.location;
   if (typeof caveCollectCheck === "function" && caveCollectCheck(g, r.caveCollectFact || null, null, now).collect) { cs.oreStall = null; return false; } // COLLECT-WORK-01 (v0.5.379): 作業が目標セルを掘り終えた事実があるなら、停滞降格より先に collect 判定 (探索側) へ渡す (b19 石炭: 降格が collect 検出に勝っていた)
-  const d = Math.hypot(g.cell.x + 0.5 - pos.x, g.cell.y + 0.5 - pos.y, g.cell.z + 0.5 - pos.z);
+  if (typeof caveOreLoopDemote === "function" && caveOreLoopDemote(bot, r, st, cs, g, gk, now)) return true; const d = Math.hypot(g.cell.x + 0.5 - pos.x, g.cell.y + 0.5 - pos.y, g.cell.z + 0.5 - pos.z); // ORE-RESTART-LOOP-01 (v0.5.380): work:start の反復は 60 秒を待たず別クラス (work_restart_loop) で降格
   const os = cs.oreStall;
   if (!os || os.key !== gk) { cs.oreStall = { key: gk, at: now, best: d }; return false; }
   if (d < os.best - 0.5) { os.best = d; os.at = now; return false; }
@@ -9540,9 +9540,9 @@ function caveOreStallTick(bot, r, now) {
   const holdFired = !!(he && he.main === gk && he.at >= os.at);
   if (!holdFired && now - os.at <= CAVE_ORE_STALL_MS) return false;
   if (holdFired) r.lastWorkHoldExhausted = null;
-  st.skip[gk] = true;
-  caveLog(bot, "cave:skip", `session ${holdFired ? "ore_hold_exhausted" : "ore_stalled"} ${gk} ${Math.round((now - os.at) / 1000)}s`, { reason: holdFired ? "ore_hold_exhausted" : "ore_stalled", cell: gk });
-  if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now);
+  const snap380 = typeof caveOreSkipFields === "function" ? caveOreSkipFields(bot, r, st, cs, g, now, os) : null; // VIS-380 (v0.5.380): 降格の瞬間の作業スナップショット (降格イベントにだけ載せる)
+  caveLog(bot, "cave:skip", `session ${holdFired ? "ore_hold_exhausted" : "ore_stalled"} ${gk} ${Math.round((now - os.at) / 1000)}s`, { reason: holdFired ? "ore_hold_exhausted" : "ore_stalled", cell: gk, ...snap380 });
+  if (typeof caveOreDemoteCluster === "function") caveOreDemoteCluster(bot, r, st, cs, g, gk, now); else { st.skip[gk] = true; if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now); } // ORE-CLUSTER-01 (v0.5.380): セル単位の skip/ban を観測済みの同一鉱石クラスタへ広げる (st.skip[gk] と rejectCaveOre は中で従来どおり行う)
   st.goal = null; cs.oreStall = null;
   if (r.work) { const w = r.work, main = w.main || w, wl = main.loc || main; if (wl && wl.x === g.cell.x && wl.y === g.cell.y && wl.z === g.cell.z) { r.work = null; r.workHoldLeg = null; } }
   return true;
@@ -9964,14 +9964,14 @@ function caveSessionExplore(bot, owner, r, step, now) { if (typeof caveMigrated 
     const classifiedE = typeof detectCaveClassified === "function" ? detectCaveClassified(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) }) : null;
     if (classifiedE) { const compA = st.anchorCell && typeof selectCompartmentByAnchor === "function" ? selectCompartmentByAnchor(classifiedE, st.anchorCell) : null; const compE = compA || selectCompartment(classifiedE, { x: Math.floor(st.entry.x), y: Math.floor(st.entry.y), z: Math.floor(st.entry.z) }) || selectCompartment(classifiedE, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }); if (compE) found = compE; } // ANCHOR-ENTRY-01 (v0.5.376, work-v374-goal/ANALYSIS §6-1): 探索側の区画選択は認定候補の錨を含む区画を最優先にする。入口セル基準の従来選択は、入洞時点でたまたま立っていた別区画 (自分の縦坑) を無言で「入洞区画」にしていた。錨が今回の分類に無い (未観測で区画が取れない) 場合だけ従来選択へ倒す
     if (st.direct) found = caveDirectRefresh(r, st, found, classifiedE, observedAt, want, pos); // ORE-DIRECT-01 (v0.5.379): 直接目標化したエピソードは、観測済みの対象種の露出鉱石を目標選択へ足す (最優先の鉱石目標)
-    cs.rescans = (cs.rescans || 0) + 1;
+    cs.rescans = (cs.rescans || 0) + 1; cs.oreObs = found.ores;
     // VIS-373 (v0.5.373, work-v372-ores/ANALYSIS §5.3-1): 再走査ごとの材料の実数を
     // 残す。従来は目標が変わった時の cave:goal と ores 一覧だけで、frontier がどの
     // 再走査で何件から何件へ減ったかが追えず、372 の即枯渇の内訳 (観測が閉じたのか
     // 区画の合体・切替が起きたか) が確定できなかった。記録のみで判定には使わない。
     try { if (typeof eventLog !== "undefined" && eventLog && typeof eventLog.ev === "function") eventLog.ev("cave:rescan", { n: cs.rescans, air: found.air, frontier: (found.frontier || []).length, ores: (found.ores || []).length, anchor: st.anchorKey || null, anchorMatch: st.anchorCell && found.cellSet ? (found.cellSet.has(`${st.anchorCell.x},${st.anchorCell.y},${st.anchorCell.z}`) ? 1 : 0) : null }); } catch {} // VIS-376 (v0.5.376, work-v374-goal/ANALYSIS §7-2): 再走査がどの区画のものか (錨) と、認定候補と一致しているか (anchorMatch) を残す。数だけでは発見側と探索側の突き合わせができなかった
     for (const o of found.ores) s.expose("candidate", `ore:${o.x},${o.y},${o.z}`);
-    const comp = caveCompletion(found, want, st.skip);
+    const skv380 = typeof caveSkipView === "function" ? caveSkipView(bot, r, st, cs, now) : st.skip; const comp =caveCompletion(found, want, skv380); // ORE-UNREACH-AGG-01 (v0.5.380): 有効な到達不能記録を skip へ合成
     if (comp.done && caveExhaustGraceDue(cs, comp, now, st.startedAt)) {
       // EPISODE-GRACE-01 (v0.5.373, work-v372-ores/ANALYSIS §5.1-2): 開始直後の
       // frontier 空は、観測途中の部分区画で閉じただけの可能性がある (372: 入洞した
@@ -9993,10 +9993,10 @@ function caveSessionExplore(bot, owner, r, step, now) { if (typeof caveMigrated 
     // (cavePortalGoalDue が due を返さない)。
     const portal = typeof cavePortalGoalDue === "function" ? cavePortalGoalDue(cs, found, feet, st.anchorCell) : { due: false, inside: false };
     if (portal.inside) cs.portalPending = false;
-    const g = portal.due ? { kind: "frontier", cell: { x: st.anchorCell.x, y: st.anchorCell.y, z: st.anchorCell.z }, portal: true } : nextGoalObserved({ skip: st.skip, attempts: cs.attempts }, found, pos, want, { belowIdAt: observedAt }); // FRONTIER-FLOOR-01 (v0.5.374): 直下に観測済みの床がある frontier を優先する (nextGoalObserved 側の並べ替え)
+    const g = portal.due ? { kind: "frontier", cell: { x: st.anchorCell.x, y: st.anchorCell.y, z: st.anchorCell.z }, portal: true } : ((g0) => typeof caveStickyGoal === "function" ? caveStickyGoal(bot, r, st, cs, g0, now, want, skv380) : g0)(nextGoalObserved({ skip: skv380, attempts: cs.attempts }, found, pos, want, { belowIdAt: observedAt })); // FRONTIER-FLOOR-01 (v0.5.374): 直下に観測済みの床がある frontier を優先する (nextGoalObserved 側の並べ替え)
     const gk = g.cell ? `${g.kind}:${g.cell.x},${g.cell.y},${g.cell.z}` : g.kind;
-    if (gk !== cs.goalKey) caveLog(bot, "cave:goal", `session ${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`, { kind: g.kind, typeId: g.typeId || null, cell: g.cell ? `${g.cell.x},${g.cell.y},${g.cell.z}` : null, ores: (found.ores || []).map((o) => `${o.x},${o.y},${o.z}`), oreList: caveOreFieldList(found.ores, caveOwnCells(r)), oreChoice: caveOreChoiceSummary(found, g, want, st.skip, pos), portal: g.portal ? 1 : 0 }); // WORK-EVENT-01 (v0.5.372, F4): 再走査で得た ores 一覧 (座標) を目標変更時に残す。s371-c では再選択で近い鉱石が外れた理由が再走査結果の記録に無く判別できなかった。oreList は VIS-374 (v0.5.374): typeId・via・own まで含めた同じ一覧。kind/typeId/cell は VIS-375 (v0.5.375): 目標自体の種別と座標 (373 では DEBUG 行にしか無く、EV だけでは鉱石目標か frontier 目標か区別が付かなかった)。oreChoice は VIS-375B (v0.5.375): 有用鉱石が候補にいたかと選ばれなかった理由 (s374-b で「鉄が帰属したのに鉱石目標が立たなかった」を EV から追えなかったため)
-    st.goal = g.kind === "none" ? null : g; cs.goalKey = gk; cs.goalAt = now;
+    if (gk !== cs.goalKey) caveLog(bot, "cave:goal", `session ${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`, { kind: g.kind, typeId: g.typeId || null, cell: g.cell ? `${g.cell.x},${g.cell.y},${g.cell.z}` : null, ores: (found.ores || []).map((o) => `${o.x},${o.y},${o.z}`), oreList: caveOreFieldList(found.ores, caveOwnCells(r)), oreChoice: caveOreChoiceSummary(found, g, want, skv380, pos), portal: g.portal ? 1 : 0 }); // WORK-EVENT-01 (v0.5.372, F4): 再走査で得た ores 一覧 (座標) を目標変更時に残す。s371-c では再選択で近い鉱石が外れた理由が再走査結果の記録に無く判別できなかった。oreList は VIS-374 (v0.5.374): typeId・via・own まで含めた同じ一覧。kind/typeId/cell は VIS-375 (v0.5.375): 目標自体の種別と座標 (373 では DEBUG 行にしか無く、EV だけでは鉱石目標か frontier 目標か区別が付かなかった)。oreChoice は VIS-375B (v0.5.375): 有用鉱石が候補にいたかと選ばれなかった理由 (s374-b で「鉄が帰属したのに鉱石目標が立たなかった」を EV から追えなかったため)
+    st.goal = g.kind === "none" ? null : g; cs.goalKey = gk; cs.goalAt = now; try { caveOreWatchBegin(r, st.goal); } catch {}
     if (g.kind === "none") { cs.phase = "return"; cs.doneWhy = "no_goal"; caveLog(bot, "cave:return", `start why=no_goal found=${st.found}`); return caveSessionReturn(bot, owner, r); }
   }
   const g = st.goal; const gk = `${g.cell.x},${g.cell.y},${g.cell.z}`;
@@ -10005,7 +10005,7 @@ function caveSessionExplore(bot, owner, r, step, now) { if (typeof caveMigrated 
   try { approachOpen(r, "cave_goal", gk, g.kind === "ore" ? "work_ready" : "occupy", { legacy: "caveSessionExplore", kind: g.kind, giveUps: cs.giveUps || 0 }); } catch {} // APPROACH-OBS-01
   const ra = reachAssist(bot, owner, r, g.cell, `cave_${g.kind}`);
   if (ra === "give_up") {
-    if (g.kind === "ore") { st.skip[gk] = true; if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now); }
+    if (g.kind === "ore") { st.skip[gk] = true; if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now); if (typeof caveOreUnreachNote === "function") caveOreUnreachNote(bot, r, st, cs, g, now); } // ORE-UNREACH-AGG-01 (v0.5.380)
     else { cs.blocked[gk] = "unreachable"; cs.giveUps = (cs.giveUps || 0) + 1; }
     try { approachClose(r, "cave_goal", "blocked", { reason: "goal_unreachable", kind: g.kind, giveUps: cs.giveUps || 0 }); } catch {} caveLog(bot, "cave:skip", `session goal_unreachable ${g.kind} ${gk}`, { reason: "goal_unreachable", cell: gk });
     st.goal = null;
@@ -13667,9 +13667,9 @@ function caveEnterA(bot, owner, r, step, now, c) {
 function caveApClassify(res) { return classifyApproach(res); }
 function caveGiveUp(bot, owner, r, g, gk, res, now) {
   const s = r.gather.active, cs = r.caveS, st = r.cave;
-  if (g.kind === "ore") { st.skip[gk] = true; if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now); } else cs.blocked[gk] = "approach:" + (res.reason || "blocked");
+  let uc380 = null; if (g.kind === "ore") { st.skip[gk] = true; if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now); uc380 = typeof caveOreUnreachNote === "function" ? caveOreUnreachNote(bot, r, st, cs, g, now) : null; } else cs.blocked[gk] = "approach:" + (res.reason || "blocked"); // ORE-UNREACH-AGG-01 (v0.5.380)
   cs.giveUps = (cs.giveUps || 0) + 1; // G1: 鉱石・frontier を区別なく同じ集約に数える
-  caveLog(bot, "cave:skip", `session goal_unreachable ${g.kind} ${gk}`, { reason: "goal_unreachable", cell: gk, kind: g.kind, approach: res.reason || null, giveUps: cs.giveUps, replans: res.replans ?? null, penalties: res.penalties ?? null, methods: (res.attemptedMethods || []).join(",") });
+  caveLog(bot, "cave:skip", `session goal_unreachable ${g.kind} ${gk}`, { reason: "goal_unreachable", cell: gk, kind: g.kind, cluster: uc380 ? uc380.n : null, approach: res.reason || null, giveUps: cs.giveUps, replans: res.replans ?? null, penalties: res.penalties ?? null, methods: (res.attemptedMethods || []).join(",") });
   caveApDrop(r, "goal_blocked");
   st.goal = null; cs.goalAt = 0;
   if (caveGiveUpAbortDue(cs.giveUps)) { cs.phase = "return"; cs.doneWhy = "frontier_unreachable"; try { approachEv(r, "remedy", "cave_session", { via: "abort_to_return", why: "frontier_unreachable", giveUps: cs.giveUps || 0, kind: g.kind }); } catch {} caveLog(bot, "cave:return", `start why=frontier_unreachable giveups=${cs.giveUps} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
@@ -13707,10 +13707,10 @@ function caveSessionExploreA(bot, owner, r, step, now) {
       if (rs.comp) found = rs.comp;
     }
     if (st.direct) found = caveDirectRefresh(r, st, found, classifiedE, observedAt, want, pos); // ORE-DIRECT-01 (v0.5.379): 同上 (移行側)
-    cs.rescans = (cs.rescans || 0) + 1;
+    cs.rescans = (cs.rescans || 0) + 1; cs.oreObs = found.ores;
     try { eventLog.ev("cave:rescan", { n: cs.rescans, air: found.air, frontier: (found.frontier || []).length, ores: (found.ores || []).length, anchor: st.anchorKey || null, anchorMatch: st.anchorCell && found.cellSet ? (found.cellSet.has(`${st.anchorCell.x},${st.anchorCell.y},${st.anchorCell.z}`) ? 1 : 0) : null }); } catch {}
     for (const o of found.ores) s.expose("candidate", `ore:${o.x},${o.y},${o.z}`);
-    const comp = caveCompletion(found, want, st.skip);
+    const skv380 = typeof caveSkipView === "function" ? caveSkipView(bot, r, st, cs, now) : st.skip; const comp =caveCompletion(found, want, skv380); // ORE-UNREACH-AGG-01 (v0.5.380): 有効な到達不能記録を skip へ合成
     if (comp.done && caveExhaustGraceDue(cs, comp, now, st.startedAt)) {
       cs.exhaustDeferrals = (cs.exhaustDeferrals || 0) + 1;
       cs.rescanAt = now + CAVE_EPISODE_GRACE.RESCAN_MS; cs.goalAt = now; st.goal = null;
@@ -13719,10 +13719,10 @@ function caveSessionExploreA(bot, owner, r, step, now) {
       return { found: false, detail: { state: "unknown", via: "cave_sweep" } };
     }
     if (comp.done) { cs.phase = "return"; cs.doneWhy = comp.why; caveLog(bot, "cave:return", `start why=${comp.why} found=${st.found}`); return caveSessionReturn(bot, owner, r); }
-    const g = nextGoalObserved({ skip: st.skip, attempts: cs.attempts }, found, pos, want, { belowIdAt: observedAt });
+    const g0 = nextGoalObserved({ skip: skv380, attempts: cs.attempts }, found, pos, want, { belowIdAt: observedAt }), g = typeof caveStickyGoal === "function" ? caveStickyGoal(bot, r, st, cs, g0, now, want, skv380) : g0; // ORE-STICKY-01 (v0.5.380): 接近中・到達保持中の鉱石目標は別の鉱石で即差し替えない
     const gk = g.cell ? `${g.kind}:${g.cell.x},${g.cell.y},${g.cell.z}` : g.kind;
-    if (gk !== cs.goalKey) caveLog(bot, "cave:goal", `session ${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`, { kind: g.kind, typeId: g.typeId || null, cell: g.cell ? `${g.cell.x},${g.cell.y},${g.cell.z}` : null, ores: (found.ores || []).map((o) => `${o.x},${o.y},${o.z}`), oreList: caveOreFieldList(found.ores, caveOwnCells(r)), oreChoice: caveOreChoiceSummary(found, g, want, st.skip, pos), portal: 0 });
-    st.goal = g.kind === "none" ? null : g; cs.goalKey = gk; cs.goalAt = now;
+    if (gk !== cs.goalKey) caveLog(bot, "cave:goal", `session ${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`, { kind: g.kind, typeId: g.typeId || null, cell: g.cell ? `${g.cell.x},${g.cell.y},${g.cell.z}` : null, ores: (found.ores || []).map((o) => `${o.x},${o.y},${o.z}`), oreList: caveOreFieldList(found.ores, caveOwnCells(r)), oreChoice: caveOreChoiceSummary(found, g, want, skv380, pos), portal: 0 });
+    st.goal = g.kind === "none" ? null : g; cs.goalKey = gk; cs.goalAt = now; try { caveOreWatchBegin(r, st.goal); } catch {}
     if (g.kind === "none") { cs.phase = "return"; cs.doneWhy = "no_goal"; caveLog(bot, "cave:return", `start why=no_goal found=${st.found}`); return caveSessionReturn(bot, owner, r); }
   }
   const g = st.goal; if (!g || !g.cell) return CAVE_NOOP_WALK;
@@ -13784,4 +13784,125 @@ function caveSessionReturnA(bot, owner, r) {
     caveFailReturnEdge(cs.route, res.reason || "blocked"); caveLog(bot, "cave:return", `session edge_failed ${wk} ${res.reason || "blocked"}`); cs.wpKey = null;
   }
   return { found: false, detail: { state: "unknown", via: "cave_return" } };
+}
+
+// ===== v0.5.380: VIS-380 / ORE-RESTART-LOOP-01 / ORE-STICKY-01 / ORE-CLUSTER-01 / ORE-UNREACH-AGG-01 =====
+// 根拠: work-v380-analysis/ANALYSIS.md (379 の chosen→collect の落ち) と CODE_INVESTIGATION.md §7〜§8。
+// 純粋核は cave_ore_watch_math.js。ここは main 側の配線 (既存関数からは行内の呼び出しだけを足し、本体は 379 のまま)。
+// 知覚原則: クラスタは直近の再走査が観測済みと報告した鉱石 (cs.oreObs) の連結成分だけで作る。新しい広域走査は無い。
+// 到達不能台帳の根拠署名も観測空間の読み (クラスタ×6 近傍) だけを使い、UNKNOWN を不在とは扱わない。
+
+// goal (鉱石) の開始時にカウンタを新しくする。同じセルが保たれる間は引き継ぐ (再走査が同じセルを選び直しても消さない)
+function caveOreWatchBegin(r, goal) {
+  try {
+    if (!goal || goal.kind !== "ore" || !goal.cell) { r.caveOreWatch = null; return; }
+    if (r.caveOreWatch && r.caveOreWatch.key === oreCellKey(goal.cell)) return;
+    r.caveOreWatch = createOreWatch(goal, Date.now(), r.bodyActionStats || null);
+  } catch {}
+}
+// 現在の洞窟鉱石目標に対応する見張り (目標が別セルへ移っていれば null)
+function caveOreWatchOf(r) {
+  const w = r && r.caveOreWatch, g = r && r.cave && r.cave.goal;
+  return w && g && g.kind === "ore" && g.cell && oreCellKey(g.cell) === w.key ? w : null;
+}
+function noteOreWorkStart(r, cell, main) {
+  const w = caveOreWatchOf(r); if (!w) return;
+  const now = Date.now();
+  if (noteWorkStart(w, { cell, main }, now)) { try { eventLog.ev("work:restart_loop", { cell: w.key, typeId: w.typeId, starts: w.cellStarts, max: ORE_WATCH.RESTART_LOOP_MAX, ageMs: now - w.since }); } catch {} }
+}
+function noteOreWorkDrop(r, work, why) { const w = caveOreWatchOf(r); if (w && workTargetsGoal(w, work)) noteWorkDrop(w, why); }
+function noteOreWorkGate(r, work, gate) { const w = caveOreWatchOf(r); if (w && workTargetsGoal(w, work)) noteWorkGate(w, gate); }
+function noteOreWorkRun(r, work) { const w = caveOreWatchOf(r); if (w && workTargetsGoal(w, work)) noteWorkRun(w); }
+
+// 降格イベント (cave:skip) に載せるフィールド。降格の瞬間だけ作る (毎 tick は出さない)。
+//   VIS-380: workStarts / dropWhy / workLeft / gateWhy / bodyBreak / distMin / distNow / tickWorkRuns  + ORE-CLUSTER-01: cluster (セル数)
+function caveOreSkipFields(bot, r, st, cs, g, now, os) {
+  const out = {};
+  try {
+    const pos = bot.location, w = caveOreWatchOf(r);
+    const distNow = Math.hypot(g.cell.x + 0.5 - pos.x, g.cell.y + 0.5 - pos.y, g.cell.z + 0.5 - pos.z);
+    const snap = oreWatchSnapshot(w, { work: r.work || null, bodyStats: r.bodyActionStats || null, distNow, distMin: os ? os.best : null, now });
+    if (snap) Object.assign(out, snap);
+    out.cluster = oreCluster(g.cell, g.typeId, cs.oreObs || []).cells.length;
+  } catch {}
+  return out;
+}
+// 降格 (ore_stalled / ore_hold_exhausted / work_restart_loop) の見送りを、観測済みの同一鉱石クラスタへ広げる。
+// 目標セルは従来どおり skip + rejectCaveOre (作業 ban 300 秒・oreRouteFailures の加算は 1 降格につき 1 回)。
+// 隣セルは skip と作業 ban だけ (rejectCaveOre は呼ばない = 失敗回数を水増ししない)。
+function caveOreDemoteCluster(bot, r, st, cs, g, gk, now) {
+  st.skip[gk] = true;
+  let cl = null; try { cl = oreCluster(g.cell, g.typeId, cs.oreObs || []); } catch {}
+  if (typeof rejectCaveOre === "function") rejectCaveOre(bot, r, st, g, now);
+  if (!cl) return 1;
+  for (const c of cl.list) {
+    const k = `${c.x},${c.y},${c.z}`; if (k === gk) continue;
+    st.skip[k] = true;
+    try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, c, g.typeId, now, 300000); } catch {}
+  }
+  try { if (r.workBan) pruneWorkBans(r.workBan, now); } catch {}
+  return cl.cells.length;
+}
+// work:start の反復 (同一 goal・同一セルへ RESTART_LOOP_MAX 回超) を別失敗クラスとして降格する。降格経路は停滞降格と同じ (skip + rejectCaveOre + クラスタ)
+function caveOreLoopDemote(bot, r, st, cs, g, gk, now) {
+  const w = caveOreWatchOf(r);
+  if (!w || !w.loop) return false;
+  const f = caveOreSkipFields(bot, r, st, cs, g, now, cs.oreStall);
+  caveLog(bot, "cave:skip", `session work_restart_loop ${gk} starts=${w.cellStarts}`, { reason: "work_restart_loop", cell: gk, ...f });
+  caveOreDemoteCluster(bot, r, st, cs, g, gk, now);
+  st.goal = null; cs.oreStall = null;
+  if (r.work) { const wk = r.work, main = wk.main || wk, wl = main.loc || main; if (wl && wl.x === g.cell.x && wl.y === g.cell.y && wl.z === g.cell.z) { r.work = null; r.workHoldLeg = null; } }
+  return true;
+}
+// 到達不能 (goal_unreachable) の記録をクラスタ単位で台帳へ。有効な間は caveSkipView が skip へ合成する (TTL・観測根拠の変化で失効)
+function caveOreUnreachNote(bot, r, st, cs, g, now) {
+  try {
+    const observedAt = caveObservedAt(bot, r);
+    const cl = oreCluster(g.cell, g.typeId, cs.oreObs || []);
+    if (!cs.unreach) cs.unreach = createUnreachLedger();
+    recordUnreach(cs.unreach, { cells: cl.cells, typeId: g.typeId || null, basis: observedAt ? unreachBasis(cl.cells, observedAt) : 0, now, reason: "goal_unreachable" });
+    return { n: cl.cells.length };
+  } catch { return { n: 1 }; }
+}
+// 目標選択に渡す skip: st.skip + 有効な到達不能記録 (台帳が空なら st.skip そのもの)。失効はここで確定し、EV に残す
+function caveSkipView(bot, r, st, cs, now) {
+  try {
+    const L = cs.unreach; if (!L || !L.entries.length) return st.skip;
+    const observedAt = caveObservedAt(bot, r); if (!observedAt) return st.skip;
+    const a = activeUnreach(L, now, (cells) => unreachBasis(cells, observedAt));
+    for (const e of a.expired) { try { eventLog.ev("cave:unreach_expired", e); } catch {} }
+    return mergeSkip(st.skip, a.skip);
+  } catch { return st.skip; }
+}
+// 目標の粘着性: 再走査が別の鉱石を選んでも、接近中 (running) または到達保持中 (arrived かつ oreHoldValid) の鉱石目標は保つ。
+// 差し替える場合は旧目標の接近要求について approach:cancelled (goal_changed、旧セル・新セル) を必ず残す。legacy 経路は同じ判定を cave_goal スロットで行う
+function caveStickyGoal(bot, r, st, cs, next, now, want, skip) {
+  try {
+    const cur = st.goal;
+    if (!cur || cur.kind !== "ore" || !cur.cell) return next;
+    const ck = oreCellKey(cur.cell);
+    let held = null, hadRequest = false, reqState = null;
+    if (caveMigrated(r)) {
+      const q = cs.apReq;
+      if (q && q.kind === "ore" && q.cell && oreCellKey(q.cell) === ck) {
+        hadRequest = true; reqState = q.state;
+        const pos = bot.location;
+        if (q.state === "running") held = "running";
+        else if (q.state === "arrived" && oreHoldValid({ x: pos.x, y: pos.y, z: pos.z }, cur.cell, caveAp().cfg.WORK_REACH)) held = "arrived";
+      }
+    } else {
+      const o = approachSlot(r)["cave_goal"];
+      if (o && o.key === ck) { hadRequest = true; reqState = "open"; held = "running"; }
+    }
+    const dec = stickyOreDecision({ cur, next, held, curSkipped: !!(skip || st.skip)[ck], curWanted: !!(typeof want === "function" ? want(cur.typeId) : true), hadRequest });
+    if (dec.keep) {
+      try { eventLog.ev("cave:goal_keep", { cell: ck, held: dec.why, candidate: next && next.cell ? oreCellKey(next.cell) : null }); } catch {}
+      return cur;
+    }
+    if (dec.replace) {
+      if (caveMigrated(r)) approachEv(r, "cancelled", CAVE_APPROACH.OWNER, { reason: dec.replace.reason, from: dec.replace.from, to: dec.replace.to, state: reqState, src: "cave_rescan" });
+      else approachClose(r, "cave_goal", "cancelled", { reason: dec.replace.reason, from: dec.replace.from, to: dec.replace.to, state: reqState, src: "cave_rescan" });
+    }
+  } catch {}
+  return next;
 }
