@@ -52,8 +52,21 @@ export function noteWorkStart(watch, { cell = null, main = null } = {}, now = 0)
 }
 export function noteWorkDrop(watch, why) {
   if (!watch) return;
-  const k = why === "danger" ? "danger" : "type_mismatch";
-  watch.dropWhy[k]++;
+  // v0.5.381 (A2): 理由 replaced = 別作業に無言で差し替えられた、を足す。
+  // 既存の 2 理由 (danger / type_mismatch) は初期値 0 のまま、replaced は初めて起きた時だけキーが現れる (降格イベントの形を広げない)。
+  const k = why === "danger" || why === "replaced" ? why : "type_mismatch";
+  watch.dropWhy[k] = (watch.dropWhy[k] || 0) + 1;
+}
+// v0.5.381 (A1): セッション所有の鉱石作業があるため leg (螺旋・ブランチ) が掘削発行を見送った回数
+export function noteLegDefer(watch) { if (!watch) return 0; watch.legDeferred = (watch.legDeferred || 0) + 1; return watch.legDeferred; }
+// v0.5.381 (B4): 到達保持が成立する前の作業発行の見送り (kind=defer) と、保持前の hold を停滞信号へ算入しなかった回数 (kind=hold, why=ゲート理由)。
+// 保持ゼロ・掘削開始ゼロのまま hold が積まれた形 (形C) を、降格スナップショットで区別できるようにする。
+export function notePreReach(watch, kind, why = null, now = 0) {
+  if (!watch) return 0;
+  const p = watch.preReach || (watch.preReach = { defers: 0, holds: 0, drops: 0, why: {}, firstAt: now });
+  if (kind === "defer") p.defers++; else if (kind === "drop") p.drops++; else p.holds++;
+  if (why) { const w = String(why); if (w in p.why || Object.keys(p.why).length < ORE_WATCH.GATE_LABEL_MAX) p.why[w] = (p.why[w] || 0) + 1; else p.why.other = (p.why.other || 0) + 1; }
+  return p.defers + p.holds + p.drops;
 }
 export function gateLabel(gate) {
   if (!gate || !gate.action) return "none";
@@ -88,6 +101,8 @@ export function oreWatchSnapshot(watch, { work = null, bodyStats = null, distNow
     dropWhy: { ...watch.dropWhy }, workLeft, gateWhy: { ...watch.gateWhy },
     bodyBreak: bodyBreakDelta(watch.bodyBase, bodyStats),
     distMin: r1(distMin), distNow: r1(distNow), tickWorkRuns: watch.runs, ageMs: Math.max(0, Math.round(now - (watch.since || now))),
+    ...(watch.legDeferred ? { legDeferred: watch.legDeferred } : {}),
+    ...(watch.preReach ? { preReach: { defers: watch.preReach.defers, holds: watch.preReach.holds, drops: watch.preReach.drops || 0, why: { ...watch.preReach.why }, noDig: Object.keys(bodyBreakDelta(watch.bodyBase, bodyStats)).length === 0 ? 1 : 0 } } : {}),
   };
 }
 
@@ -167,6 +182,6 @@ export function stickyOreDecision({ cur = null, next = null, held = null, curSki
   if (!cur || cur.kind !== "ore" || !cur.cell || !next || !next.cell) return { keep: false, replace: null };
   const ck = oreCellKey(cur.cell), nk = oreCellKey(next.cell);
   if (next.kind === "ore" && ck === nk) return { keep: false, replace: null };
-  if (next.kind === "ore" && !curSkipped && curWanted && (held === "running" || held === "arrived")) return { keep: true, why: held };
+  if (next.kind === "ore" && !curSkipped && curWanted && (held === "running" || held === "arrived" || held === "reapproach")) return { keep: true, why: held };
   return { keep: false, replace: hadRequest ? { reason: "goal_changed", from: ck, to: nk, state: held || null } : null };
 }
