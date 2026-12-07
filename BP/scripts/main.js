@@ -3368,7 +3368,7 @@ function tickLiquidEscape(bot, owner, r) {
       const why = liquidEscapeEnd(bot, r, e, pos, busy, now);
       if (!why) return true; if (why === "arrived" && r.body?.floatRise?.escape === e && now < e.until && !(recoveryFooting(dim, cellOfLiquidEscape(pos)) && r.body?.sim?.isOnGround === true)) return true; if (e.zone) noteFail(bot, "liquid:zone_arrive", new Error(`why=${why} left=${Math.round(dist(pos, e.dest))} took=${Math.round((now - e.startedAt) / 1000)}s`)); if (busy && why !== "arrived") rejectLiquidDestination(bot, r, e.dest, why); r.liquidEscape = null;
     }
-    if (r.digUp?.why === "liquid_no_dest" && typeof tickLiquidDig === "function") return tickLiquidDig(bot, owner, r, now); const wet = standOnLiquid(dim, pos) || !!r.liquidRecovery && !(recoveryFooting(dim,cellOfLiquidEscape(pos)) && r.body?.sim?.isOnGround === true); if (busy && !wet && r.liquidRecovery && typeof recoveryFooting === "function" && recoveryFooting(dim,cellOfLiquidEscape(pos))) { if (typeof queueRecoveryTerminal === "function") queueRecoveryTerminal(r,"resume"); noteFail(bot,"liquid:recovery_resume",new Error("kind=transit_or_recovered via=initial_escape")); } if (!busy || !wet) { r.liquidRecovery = null; r.liquidSince = null; r.headWetSince = 0; return false; } if (typeof liquidEscapeNeeded === "function" && !liquidEscapeNeeded(bot, r, pos, now) && !r.liquidRecovery) { r.liquidSince = null; return false; }
+    if (r.digUp?.why === "liquid_no_dest" && typeof tickLiquidDig === "function") return tickLiquidDig(bot, owner, r, now); const wet = standOnLiquid(dim, pos) || !!r.liquidRecovery && !(recoveryFooting(dim,cellOfLiquidEscape(pos)) && r.body?.sim?.isOnGround === true); if (busy && !wet && r.liquidRecovery && typeof recoveryFooting === "function" && recoveryFooting(dim,cellOfLiquidEscape(pos))) { if (typeof queueRecoveryTerminal === "function") queueRecoveryTerminal(r,"resume"); noteFail(bot,"liquid:recovery_resume",new Error("kind=transit_or_recovered via=initial_escape")); } if (!busy || !wet) { r.liquidRecovery = null; r.liquidSince = null; r.headWetSince = 0; r.swimEp = null; return false; } if (typeof liquidEscapeNeeded === "function" && !liquidEscapeNeeded(bot, r, pos, now) && !r.liquidRecovery) { r.liquidSince = null; return false; }
     if (r.liquidWhy !== "drown" && !r.liquidRecovery && (!r.liquidSince || Math.hypot(pos.x - r.liquidSince.x, pos.z - r.liquidSince.z) > 3)) { r.liquidSince = { at: now, x: pos.x, z: pos.z }; return false; }
     if (r.liquidWhy !== "drown" && !r.liquidRecovery && now - r.liquidSince.at < 4000) return false;
     r.liquidSince = null; const recovery = r.liquidRecovery ??= { at: now, rejected: new Set(), tries: 0, dug: false, origin: { ...pos }, cause: r.liquidWhy, toward: r.target && { ...r.target }, task:r.longtask, mission:r.mission }; if (recovery.tries >= 6 || now - recovery.at >= 60000) return finishFailedLiquidEscape(bot, owner, r, recovery); if (r.liquidWhy === "footing" && !recovery.filled && fillLiquidNear(bot, r, cellOfLiquidEscape(pos), "escape_footing")) { recovery.filled = true; r.target = { ...pos }; return true; }
@@ -9220,7 +9220,7 @@ function tickAnimState(bot, r) {
 
 // CAVE-EXPLORE-01 + REACH-ASSIST-01 (v0.5.336): 洞窟に出たら探索する / 目標に届かない時の行動を一本化する。
 // 判断は cave_explore.js / reach_assist.js (純粋)。ここは見えているセルの読み取り・実行・記録だけ。記録は全部 noteFail の "cave:*" / "reach:*"。
-import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE, caveEntryDeferDecision, selectCompartmentByAnchor, cavePortalGoalDue, caveGiveUpAbortDue, caveDirectOres, caveMergeDirectOres, caveDiscoverDriveDue, caveCollectFactFor, caveCollectCheck } from "./cave_explore.js"; import { ORE_WATCH, oreCellKey, createOreWatch, workTargetsGoal, noteWorkStart, noteWorkDrop, noteLegDefer, noteWorkGate, noteWorkRun, oreWatchSnapshot, oreCluster, createUnreachLedger, unreachBasis, recordUnreach, activeUnreach, mergeSkip, stickyOreDecision, notePreReach, oreProgressOf, oreProgressAdvanced, noteWorkMismatch, noteChildBreakDone, createCollectLedger, noteCollectedCell, collectBlockedByLedger, noteCollectBlocked, collectedSkip, releaseObservedCells, releaseByFreshOres } from "./cave_ore_watch_math.js"; import { ESCALATE, createEscalateState, noteAttempt as escNoteAttempt, evalProgress as escEvalProgress, escalateDecision, markFired as escMarkFired, isSafetyKey as escIsSafetyKey } from "./session_escalate.js"; import { createSelfDug, noteSelfDugCell, selfDugCompartment, SELFDUG } from "./cave_selfdug_math.js"; // v0.5.380: VIS-380 / ORE-RESTART-LOOP-01 / ORE-STICKY-01 / ORE-CLUSTER-01 / ORE-UNREACH-AGG-01 の純粋核
+import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE, caveEntryDeferDecision, selectCompartmentByAnchor, cavePortalGoalDue, caveGiveUpAbortDue, caveDirectOres, caveMergeDirectOres, caveDiscoverDriveDue, caveCollectFactFor, caveCollectCheck } from "./cave_explore.js"; import { ORE_WATCH, oreCellKey, createOreWatch, workTargetsGoal, noteWorkStart, noteWorkDrop, noteLegDefer, noteWorkGate, noteWorkRun, oreWatchSnapshot, oreCluster, createUnreachLedger, unreachBasis, recordUnreach, activeUnreach, mergeSkip, stickyOreDecision, notePreReach, oreProgressOf, oreProgressAdvanced, noteWorkMismatch, noteChildBreakDone, createCollectLedger, noteCollectedCell, collectBlockedByLedger, noteCollectBlocked, collectedSkip, releaseObservedCells, releaseByFreshOres } from "./cave_ore_watch_math.js"; import { ESCALATE, createEscalateState, noteAttempt as escNoteAttempt, evalProgress as escEvalProgress, escalateDecision, markFired as escMarkFired, isSafetyKey as escIsSafetyKey, consumeAttempts as escConsume, shouldNoteSkip as escShouldNoteSkip } from "./session_escalate.js"; import { createSelfDug, noteSelfDugCell, selfDugCompartment, SELFDUG } from "./cave_selfdug_math.js"; // v0.5.380: VIS-380 / ORE-RESTART-LOOP-01 / ORE-STICKY-01 / ORE-CLUSTER-01 / ORE-UNREACH-AGG-01 の純粋核
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
@@ -10140,7 +10140,7 @@ function liquidEscapeNeeded(bot, r, pos, now) {
     if (!r.drownNoteAt || now - r.drownNoteAt > 10000) { r.drownNoteAt = now; try { noteFail(bot, "liquid:drown_escape", new Error(`${c.x},${c.y},${c.z} head_ms=${r.headWetSince ? now - r.headWetSince : 0} hp_low=${hpLow}`)); } catch {} }
     return true;
   }
-  if (footing) { r.liquidWhy = "footing"; return true; } if (!r.swimNoteAt || now - r.swimNoteAt > 30000) { r.swimNoteAt = now; try { noteFail(bot, "liquid:swim_through", new Error(`${c.x},${c.y},${c.z} head=${head}`)); } catch {} }
+  if (footing) { r.liquidWhy = "footing"; r.swimEp = null; return true; } if (typeof escalateSwimEpisode === "function") escalateSwimEpisode(bot, r, c, head); if (!r.swimNoteAt || now - r.swimNoteAt > 30000) { r.swimNoteAt = now; try { noteFail(bot, "liquid:swim_through", new Error(`${c.x},${c.y},${c.z} head=${head}`)); } catch {} }
   return false;
 }
 // 水の中から上がる先: 泳いで上がれるので上 4〜6 も探す (std 狩り: 水たまりの底 y=59・地面 62〜63)
@@ -14120,6 +14120,7 @@ function escalateStateOf(r) { return r.escalate || (r.escalate = createEscalateS
 // noteFail から呼ばれる: ミッション層サブタスクの試行を数える。安全系 recovery は数えず、発火を止めるフラグだけ立てる (安全判定は弱めない)
 function escalateNoteAttempt(bot, r, where, err) {
   if (escIsSafetyKey(where)) { r.escalateSafetyFlag = true; return; }
+  if (where === "liquid:swim_through" && r.swimEp) { if (r.swimEp.counted) return; r.swimEp.counted = true; } // v0.5.384: 1 回の水没エピソードで swim 由来は最大 1 試行 (立ち上がりで数え済みなら、同エピソード中の 30 秒間引きの再発行は数えない)
   const st = escalateStateOf(r);
   if (!escNoteAttempt(st, where, err && err.message ? String(err.message) : "")) return;
   if (st.attempts === 3) { // VIS-383: 進捗ゼロの試行が 3 に達した時に 1 回だけ、理由と進捗シグナルの基準値を残す (通常は 1 ストレッチにつき 1 件)
@@ -14135,20 +14136,23 @@ function escalateTick(bot, owner, r, ctx, leg, g) {
   const ar = r.gatherEscalate;
   if (ar && ar.armed) { if (leg && leg.item === ar.item) return "armed"; ar.armed = false; }
   const step = m && m.steps ? m.steps[m.currentStep] : null, pos = bot.location;
-  const cur = { missionId: (m && m.id) ?? (lt && lt.id) ?? null, stepIdx: `${m ? m.currentStep : ""}|${lt ? lt.legIdx : ""}`, have: step && Number.isFinite(step.have) ? step.have : null, breaks: r.lastBreak && r.lastBreak.ok === true && Number.isFinite(r.lastBreak.at) ? r.lastBreak.at : 0, dist: r.target && Number.isFinite(r.target.x) ? dist(pos, r.target) : null, wet: bot.isInWater === true || bot.isSwimming === true };
+  const cur = { missionId: (m && m.id) ?? (lt && lt.id) ?? null, stepIdx: `${m ? m.currentStep : ""}|${lt ? lt.legIdx : ""}`, have: step && Number.isFinite(step.have) ? step.have : null, breaks: r.lastBreak && r.lastBreak.ok === true && Number.isFinite(r.lastBreak.at) ? r.lastBreak.at : 0, dist: r.target && Number.isFinite(r.target.x) ? dist(pos, r.target) : null, wet: bot.isInWater === true || bot.isSwimming === true, targetKey: r.target && Number.isFinite(r.target.x) ? `${Math.floor(r.target.x)},${Math.floor(r.target.y)},${Math.floor(r.target.z)}` : null, liq: !!(r.liquidEscape || r.liquidRecovery) }; // v0.5.384: 目標の同一性と液体脱出中の評価停止
   const prog = escEvalProgress(st, cur);
+  if (prog.progressed && prog.prevAttempts > 0) { try { eventLog.ev("gather:escalate_progress", { signal: prog.signals.join("+"), attempts: prog.prevAttempts, last: prog.prevLast || null }); } catch {} } // VIS-384: 試行が積まれた状態からの進捗リセットだけ記録 (attempts=0 の通常の進捗は記録しない)
   const safe = ctx?.x?.hpKnown !== false && !(ctx?.self?.hpPct < 0.5) && !((ctx?.danger?.safetyNearestDist ?? 999) < 6) && !r.escalateSafetyFlag;
   r.escalateSafetyFlag = false;
-  const owned = leg && ownsGatherLeg({ ...leg, type: leg.type || "gather" }, requiredLevelFor(leg.item)) && !r.mineLeg?.sustain ? (leg.gatherLegId || `${leg.item}:${(m && m.id) ?? ""}:${lt ? lt.legIdx : m ? m.currentStep : 0}`) : null;
+  const legKey = leg ? (leg.gatherLegId || `${leg.item}:${(m && m.id) ?? ""}:${lt ? lt.legIdx : m ? m.currentStep : 0}`) : null; // v0.5.384: leg の同一性 (所有可否と無関係。見送り記録のラッチ単位)
+  const owned = leg && ownsGatherLeg({ ...leg, type: leg.type || "gather" }, requiredLevelFor(leg.item)) && !r.mineLeg?.sustain ? legKey : null;
   const d = escalateDecision(st, { sessionActive: false, ownedLegId: owned, safe, progressed: prog.progressed });
-  if (d.why === "no_owned_leg" && !st.skipNoted) { st.skipNoted = true; try { eventLog.ev("gather:escalate_skipped", { reason: "no_owned_leg", attempts: st.attempts, leg: leg ? leg.item || null : null, byKey: JSON.stringify(st.byKey) }); } catch {} } // 採取セッションを持てない leg (原木など) ではエスカレーションしない。理由を 1 回だけ残す
+  // 閾値到達・進捗ゼロで発火しなかった理由 (no_owned_leg / unsafe / already_fired) は同じ (理由, leg) で 1 回だけ残す (leg が変われば再記録)。採取セッションを持てない leg (原木など) ではエスカレーションしない
+  if ((d.why === "no_owned_leg" || d.why === "unsafe" || d.why === "already_fired") && escShouldNoteSkip(st, d.why, legKey)) { try { eventLog.ev("gather:escalate_skipped", { reason: d.why, attempts: st.attempts, leg: leg ? leg.item || null : null, byKey: JSON.stringify(st.byKey) }); } catch {} }
+  if (d.why === "no_owned_leg") { escalateSkipHalf(bot, r); escConsume(st); return null; } // SKIP-HALF-01: セッションは始めないがループ側の見送りだけは実行し、試行を消費する (発火済み扱いにはしない)
   if (!d.fire) return null;
-  escMarkFired(st, owned); st.skipNoted = false;
+  escMarkFired(st, owned); st.skipKey = null;
   r.gatherEscalate = { armed: true, item: leg.item, legId: owned, at: Date.now(), attempts: d.attempts };
   // (b) ミッション層サブタスクの見送り: 環境脱出は 10 分再開しない (既存の biomeEscapeOffUntil)、地表脱出は畳む。進捗が無かったことが前提なので割り込みにならない
-  try { r.biomeEscape = null; r.biomeEscapeOffUntil = Math.max(r.biomeEscapeOffUntil || 0, Date.now() + 600000); } catch {}
-  try { if (r.surfaceExit && typeof clearSurfaceExit === "function") clearSurfaceExit(bot, r, "escalate"); } catch {}
-  try { eventLog.ev("gather:escalate", { reason: d.why, attempts: d.attempts, byKey: JSON.stringify(d.byKey), leg: leg.item, wet: cur.wet ? 1 : 0, bestDist: st.prog && Number.isFinite(st.prog.bestDist) ? Math.round(st.prog.bestDist * 10) / 10 : null, n: ESCALATE.ATTEMPTS }); } catch {}
+  escalateSkipHalf(bot, r);
+  try { eventLog.ev("gather:escalate", { liq: r.liquidEscape || r.liquidRecovery ? 1 : 0, reason: d.why, attempts: d.attempts, byKey: JSON.stringify(d.byKey), leg: leg.item, wet: cur.wet ? 1 : 0, bestDist: st.prog && Number.isFinite(st.prog.bestDist) ? Math.round(st.prog.bestDist * 10) / 10 : null, n: ESCALATE.ATTEMPTS }); } catch {}
   return "armed";
 }
 // DEFER-ANCHOR-01: 自分で壊したセルの記録 (実行時のみ・自分の行為の事実だけ)
@@ -14176,4 +14180,19 @@ function caveUnreachCarryOf(bot, r) {
 function caveUnreachCellsChanged(cells, observedAt) {
   for (const k of cells || []) { const [x, y, z] = String(k).split(",").map(Number); let id = null; try { id = observedAt(x, y, z); } catch {} if (id != null && !isOreId(id)) return true; }
   return false;
+}
+
+// ===== v0.5.384: ESCALATE-KEYS-02 / PROGRESS-IDENTITY-01 / SKIP-HALF-01 / VIS-384 =====
+// 設計と根拠は PATCH_v0.5.384_README.md。数え上げの detail フィルタ・目標同一性・消費は session_escalate.js (純粋)。ここは薄い配線だけ。
+// 水没エピソードの立ち上がり (前回は足場があった／水から出ていた → 今は足場が無く水の中) で swim 由来の試行を 1 回だけ数える。
+// 30 秒間引き (r.swimNoteAt) は EV 量の制御なので触れず、間引きに隠れた失敗事実をここで拾う。ラッチ r.swimEp は足場を得た時・水から出た時に main の既存分岐で解除される。tick ごとの生カウントはしない
+function escalateSwimEpisode(bot, r, c, head) {
+  if (r.swimEp) return;
+  r.swimEp = { counted: false };
+  try { escalateNoteAttempt(bot, r, "liquid:swim_through", new Error(`${c.x},${c.y},${c.z} head=${head} episode=start`)); } catch {}
+}
+// ループ側サブタスクの見送り (発火時と no_owned_leg 時で共通): 環境脱出は 10 分再開しない (既存の biomeEscapeOffUntil)、地表脱出は畳む。進捗が無かったことが前提なので割り込みにならない
+function escalateSkipHalf(bot, r) {
+  try { r.biomeEscape = null; r.biomeEscapeOffUntil = Math.max(r.biomeEscapeOffUntil || 0, Date.now() + 600000); } catch {}
+  try { if (r.surfaceExit && typeof clearSurfaceExit === "function") clearSurfaceExit(bot, r, "escalate"); } catch {}
 }
