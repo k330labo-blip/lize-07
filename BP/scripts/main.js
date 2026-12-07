@@ -3352,8 +3352,8 @@ function shouldTunnel(bot, r, loc) {
   return !workStandPoint(bot, loc) || isUnderground(bot, loc);
 }
 // LIQUID-STAND-ESCAPE-01 (v0.5.269): 水・溶岩の上/中で採掘系の処理が止まる問題の一般解。
-// 液体判定は水・溶岩を区別せず (isLiquid または typeId)、乾いた立ち位置 (足・頭が空気、足元が液体でない固体、
-// 足・足元の水平4近傍に液体なし) を近傍から探して退避する。採掘の起点を液体の上に置かない。
+// 液体判定は水・溶岩を区別せず (isLiquid または typeId)、乾いた立ち位置 (足・頭が空気、直下が液体でない固体、
+// 足元レベルの水平4近傍に液体なし。直下レベルの隣は問わない = v0.5.388、段差1の岸の水際列も可) を近傍から探して退避する。採掘の起点を液体の上に置かない。
 function cellLiquidAt(dim, x, y, z) { try { const b = dim.getBlock({ x, y, z }); if (!b) return null; if (b.isLiquid) return true; const id = b.typeId || ""; return (/(^|:)(flowing_)?(water|lava)$/.test(id)); } catch { return null; } }
 function standOnLiquid(dim, pos) {
   const x = Math.floor(pos.x), y = Math.floor(pos.y), z = Math.floor(pos.z);
@@ -3365,17 +3365,17 @@ function dryStandOk(dim, x, y, z) {
     if (!f || !h || !b) return false;
     if (f.typeId !== "minecraft:air" || h.typeId !== "minecraft:air") return false;
     if (b.isLiquid || !solidOfTypeId(b.typeId)) return false;
-    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { if (cellLiquidAt(dim, x + dx, y, z + dz) === true || cellLiquidAt(dim, x + dx, y - 1, z + dz) === true) return false; }
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { if (cellLiquidAt(dim, x + dx, y, z + dz) === true) return false; }
     return true;
   } catch { return false; }
 }
-function findDryStand(dim, near, radius = 8, accept = () => true) {
+function findDryStand(dim, near, radius = 8, accept = () => true, dys = [0, 1, -1, 2, -2, 3]) {
   const cx = Math.floor(near.x), cy = Math.floor(near.y), cz = Math.floor(near.z);
   for (let rr = 1; rr <= radius; rr++) {
     let best = null;
     for (let dx = -rr; dx <= rr; dx++) for (let dz = -rr; dz <= rr; dz++) {
       if (Math.max(Math.abs(dx), Math.abs(dz)) !== rr) continue;
-      for (const dy of [0, 1, -1, 2, -2, 3]) {
+      for (const dy of dys) {
         if (accept({ x: cx + dx + 0.5, y: cy + dy, z: cz + dz + 0.5 }) && dryStandOk(dim, cx + dx, cy + dy, cz + dz)) { const d = Math.hypot(dx, dz) + Math.abs(dy) * 0.5; if (!best || d < best.d) best = { x: cx + dx + 0.5, y: cy + dy, z: cz + dz + 0.5, d }; break; }
       }
     }
@@ -3424,7 +3424,7 @@ function abandonTunnel(bot, owner, r, why) {
 }
 // 掘った道をたどって地上へ戻る。掘り作業中でなく、地中にいて、行き先が 6 ブロック以上先のときだけ
 function exitTunnelIfNeeded(bot, r) {
-  try { if (typeof noteBreadcrumb === "function") noteBreadcrumb(bot, r); if (r.excWalk || r.waterExit || r.liquidEscape) return; if (typeof tickDigUp === "function" && tickDigUp(bot, r)) return; // B1
+  try { if (typeof noteBreadcrumb === "function") noteBreadcrumb(bot, r); if (r.excWalk || r.waterExit || r.liquidEscape || r.recoveryHoldSeekDig && r.digUp) return; if (typeof tickDigUp === "function" && tickDigUp(bot, r)) return; // B1
     if (!r.tunnelPath || !r.tunnelPath.length) { if (r.tunnelExiting) { try { try { approachClose(r, "exit_rule", "arrived", { steps: r.exitSteps || 0, legacy: "exit_done" }); } catch {} noteFail(bot, "tunnel:exit_done", new Error(`steps=${r.exitSteps || 0} climbs=${r.exitClimbs || 0}`)); } catch {} } r.tunnelExiting = false; r.tunnelExitHold = null; return; }
     if (typeof caveExitRuleOff === "function" && caveExitRuleOff(bot, r)) return; // 単位D: 洞窟エピソードに干渉する範囲では出口ルールを無効化 (approach:exit_rule_disabled を記録)。足跡の記録 (noteBreadcrumb) は上で済み
     if (r.tunnelExiting && r.work) r.work = null; // 戻る間は掘りかけを捨てる
@@ -13166,7 +13166,7 @@ function tickRecoveryHandoff(bot,owner,r,now) {
   const c=h.point&&cellOfLiquidEscape(h.point);
   if(h.to==="safety" && !grounded && now<h.until && c && simFloatSpace(bot.dimension,c.x,c.y,c.z)&&simFloatSpace(bot.dimension,c.x,c.y+1,c.z)&&!moveFailedFor(r,h.point)) {r.target=h.point;return true;}
   if(h.to!=="rescue_wait") {h.to="rescue_wait";noteFail(bot,"liquid:terminal_handoff",new Error(`to=rescue_wait reason=${h.reason} routeSource=${h.source}`));}
-  if(!grounded&&r.gather?.held?.memory?.recoveryHold&&r.recoveryHoldSeek?.point){r.target=r.recoveryHoldSeek.point;return true;} r.target=null; r.work=null; r.excWalk=null; r.digUp=null; r.moveAct="stay_anchor"; try{bodies.cancelMotion(r,"stay_anchor");}catch{} return true;
+  if(!grounded&&r.gather?.held?.memory?.recoveryHold&&r.recoveryHoldSeekDig&&r.digUp&&typeof tickDigUp==="function"&&tickDigUp(bot,r)){r.excavationMove="dig_up";return true;} if(!grounded&&r.gather?.held?.memory?.recoveryHold&&r.recoveryHoldSeek?.point){r.target=r.recoveryHoldSeek.point;return true;} r.target=null; r.work=null; r.excWalk=null; r.digUp=null; r.moveAct="stay_anchor"; try{bodies.cancelMotion(r,"stay_anchor");}catch{} return true;
 }
 function rememberLiquidIngress(bot,r) {
   const goal=r.liquidRecovery?.toward, leg=r.longtask?.legs?.[r.longtask.legIdx]||r.mission;
@@ -14550,8 +14550,8 @@ function recoveryHoldTry(bot, owner, r, result) {
   const resumes = Math.max(r.longtask?.recoveryHoldCount || 0, r.mission?.recoveryHoldCount || 0);
   const d = recoveryHoldDecision({ reason: result.reason, leg, resumes, slotsFree: !g.active && !g.held });
   if (d.action !== "hold") {
-    if (d.why === "cap") noteFail(bot, "mission:recovery_hold_exhausted", new Error(`reason=${result.reason} resumes=${resumes} item=${leg.item}`));
-    else if (d.why === "slot") noteFail(bot, "mission:recovery_hold_skip", new Error(`why=slot reason=${result.reason} item=${leg.item}`));
+    if (d.why === "cap") noteFail(bot, "mission:recovery_hold_exhausted", new Error(`reason=${result.reason} resumes=${resumes} item=${leg.item}`), { evFields: { reason: result.reason, resumes, item: leg.item } });
+    else if (d.why === "slot") noteFail(bot, "mission:recovery_hold_skip", new Error(`why=slot reason=${result.reason} item=${leg.item}`), { evFields: { why: "slot", reason: result.reason, item: leg.item } });
     return false;
   }
   // 失敗した水場 ingress は、後段で退避状態が消える前に捕捉する (無ければ null)
@@ -14570,7 +14570,7 @@ function recoveryHoldTry(bot, owner, r, result) {
   if (r.mission) r.mission.recoveryHoldCount = resumes + 1;
   if (!suspendGather(bot, owner, r, "safety", "safe")) {
     releaseRecoveryCarrier(bot, r);
-    noteFail(bot, "mission:recovery_hold_skip", new Error(`why=save reason=${result.reason} item=${leg.item}`));
+    noteFail(bot, "mission:recovery_hold_skip", new Error(`why=save reason=${result.reason} item=${leg.item}`), { evFields: { why: "save", reason: result.reason, item: leg.item } });
     return false;
   }
   g.held = g.active; g.active = null;
@@ -14579,7 +14579,7 @@ function recoveryHoldTry(bot, owner, r, result) {
   clearPlanRecords(r); clearPendingCondition(bot, r); clearPendingTool(bot, r); clearPendingGearSet(bot, r);
   r.workHoldLeg = null; r.workChain = null; r.dialogRetreat = null; r.dialogDraft = null; r.tunnel = null; r.d2Anchor = null;
   persistMission(bot, r, true); dps(bot, "cb_order", ""); saveLongTask(bot, r); saveGather(bot, r);
-  noteFail(bot, "mission:recovery_hold", new Error(`reason=${result.reason} resumes=${resumes + 1} item=${leg.item}`));
+  noteFail(bot, "mission:recovery_hold", new Error(`reason=${result.reason} resumes=${resumes + 1} item=${leg.item}`), { evFields: { reason: result.reason, resumes: resumes + 1, item: leg.item } });
   return true;
 }
 // 運び役のセッションを終端記録なしで外す (注文は終わっていないので tombstone を作らない)
@@ -14604,18 +14604,18 @@ function recoveryHoldDrive(bot, owner, r, ctx) {
     return false;
   }
   const h = g.held, memo = h?.memory?.recoveryHold;
-  if (c || !memo || r.mission || r.longtask || h.dimension !== bot.dimension.id) { r.recoveryHoldSeek = r.recoveryHoldWaitNote = null; return false; }
+  if (c || !memo || r.mission || r.longtask || h.dimension !== bot.dimension.id) { r.recoveryHoldSeek = r.recoveryHoldWaitNote = r.recoveryHoldSeekScan = null; recoveryHoldStopDig(r); if (!memo) r.recoveryHoldDigUsed = false; return false; }
   const input = { grounded: recoveryFooting(bot.dimension, cellOfLiquidEscape(bot.location)) && r.body?.sim?.isOnGround === true, hpKnown: ctx.x?.hpKnown, hpPct: ctx.self?.hpPct, dangerDist: ctx.danger?.safetyNearestDist, ownerPresent: !!ctx.owner?.present };
   if (!recoveryResumeReady(input)) { if (typeof recoveryResumeBlockers === "function") recoveryHoldBlocked(bot, r, memo, input); return false; }
   r.recoveryHoldSeek = null;
   if (!resumeGatherOrder(bot, owner, r)) return false;
-  r.ltLegActive = !!(r.longtask && r.mission); r.recoveryStatus = null;
+  r.ltLegActive = !!(r.longtask && r.mission); r.recoveryStatus = null; r.recoveryHoldSeekScan = null; r.recoveryHoldDigUsed = false; recoveryHoldStopDig(r);
   persistMission(bot, r, true); saveLongTask(bot, r);
   if (r.pendingAfterTool) savePendingTool(bot, r);
   if (r.pendingGearSet) savePendingGearSet(bot, r);
   if (r.pendingConditionOrder) setPendingCondition(bot, r, r.pendingConditionOrder);
   seedRecoveryIngress(bot, r, memo);
-  noteFail(bot, "mission:recovery_hold_resume", new Error(`resumes=${memo.count} item=${h.item} reason=${memo.reason}`));
+  noteFail(bot, "mission:recovery_hold_resume", new Error(`resumes=${memo.count} item=${h.item} reason=${memo.reason}`), { evFields: { resumes: memo.count, item: h.item, reason: memo.reason } });
   return true;
 }
 // 失敗した水場 ingress を、復元した leg の却下済み経路へ足す (rejectedLiquidIngress と同じキー形式)
@@ -14638,13 +14638,14 @@ function noteOreWorkSupport(r, watch, work, pos) {
 function recoveryHoldBlocked(bot, r, memo, input) {
   const blockers = recoveryResumeBlockers(input), now = Date.now();
   if (blockers.length === 1 && blockers[0] === "not_grounded") recoveryHoldSeekStep(bot, r, memo, now);
-  else r.recoveryHoldSeek = null;
+  else { r.recoveryHoldSeek = null; recoveryHoldStopDig(r); }
   const why = blockers.join("+"), last = r.recoveryHoldWaitNote;
   if (last && last.why === why && now - last.at < 30000) return;
   r.recoveryHoldWaitNote = { why, at: now };
-  noteFail(bot, "mission:recovery_hold_wait", new Error(`why=${why} seek=${r.recoveryHoldSeek ? 1 : 0}`));
+  noteFail(bot, "mission:recovery_hold_wait", new Error(`why=${why} seek=${r.recoveryHoldSeek ? 1 : 0}`), { evFields: { why, seek: r.recoveryHoldSeek ? 1 : 0, stage: r.recoveryHoldSeekScan?.stage ?? 0 } });
 }
 function recoveryHoldSeekStep(bot, r, memo, now) {
+  if (r.recoveryHoldSeekDig) { if (r.digUp) return; r.recoveryHoldSeekDig = false; } // v0.5.388: dig の最中は走査しない
   const s = r.recoveryHoldSeek;
   if (s) {
     const d = dist(bot.location, s.point);
@@ -14657,7 +14658,39 @@ function recoveryHoldSeekStep(bot, r, memo, now) {
   }
   if (now < (r.recoveryHoldSeekRetryAt || 0)) return;
   const ban = r.recoveryHoldSeekBan?.until > now ? r.recoveryHoldSeekBan.key : null;
-  const point = findDryStand(bot.dimension, bot.location, 10, (p) => { const key = liquidEscapeKey(p); return key !== memo.ingressGoal && key !== ban; });
-  if (point) r.recoveryHoldSeek = { point, at: now, best: dist(bot.location, point) };
-  else r.recoveryHoldSeekRetryAt = now + 5000; // 見つからない時の全域走査は 5 秒に 1 回 (DEV_RULES §1)
+  const scan = (r.recoveryHoldSeekScan ??= { stage: 0, fails: 0 }), { radius, dys } = RECOVERY_HOLD_SEEK.STAGES[scan.stage];
+  const point = findDryStand(bot.dimension, bot.location, radius, (p) => { const key = liquidEscapeKey(p); return key !== memo.ingressGoal && key !== ban; }, dys);
+  if (point) { scan.fails = 0; r.recoveryHoldSeek = { point, at: now, best: dist(bot.location, point) }; return; }
+  r.recoveryHoldSeekRetryAt = now + 5000; // 見つからない時の全域走査は 5 秒に 1 回 (DEV_RULES §1)
+  scan.fails++;
+  if (scan.stage >= RECOVERY_HOLD_SEEK.STAGES.length - 1) recoveryHoldSeekFallback(bot, r, memo, ban, now);
+  else if (scan.fails >= RECOVERY_HOLD_SEEK.FAILS_PER_STAGE) { scan.stage++; scan.fails = 0; }
+}
+
+// ===== v0.5.388: RESUME-HELD-03 =====
+// 根拠は BRIEF_v388.md。seek の候補が枯れる対策: 探索範囲を段階的に広げ、最大でも無ければ隣接の接地セル、それも無ければ保留中 1 回だけ掘って上がる。
+// 値は設計値 (実測の校正前)。再開条件は変えない。
+const RECOVERY_HOLD_SEEK = Object.freeze({
+  FAILS_PER_STAGE: 3,
+  STAGES: Object.freeze([
+    { radius: 10, dys: [0, 1, -1, 2, -2, 3] },
+    { radius: 16, dys: [0, 1, -1, 2, -2, 3, -3, 4, -4] },
+    { radius: 24, dys: [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6] },
+  ]),
+});
+function recoveryHoldSeekFallback(bot, r, memo, ban, now) {
+  // recoverySwimGoal は隣接が無いと真上の遊泳点も返すので、接地できるセルだけを採る (遊泳点を採ると dig に到達しない)
+  const dest = typeof recoverySwimGoal === "function" ? recoverySwimGoal(bot, bot.location, new Set([memo.ingressGoal, ban].filter(Boolean))) : null;
+  if (dest && recoveryFooting(bot.dimension, cellOfLiquidEscape(dest))) { r.recoveryHoldSeek = { point: dest, at: now, best: dist(bot.location, dest) }; return; }
+  // dig を駆動するのは handoff の rescue_wait だけ。それ以外で始めると駆動されずに 1 回分を失う
+  if (r.recoveryHandoff?.to !== "rescue_wait" || r.digUp || r.recoveryHoldDigUsed || typeof startDigUp !== "function") return;
+  if (startDigUp(bot, r, "liquid_no_dest")) r.recoveryHoldDigUsed = r.recoveryHoldSeekDig = true;
+}
+// 保留側が始めた dig だけを止める (他の文脈の digUp は触らない)
+function recoveryHoldStopDig(r) {
+  if (!r.recoveryHoldSeekDig) return;
+  r.recoveryHoldSeekDig = false;
+  if (r.digUp?.why !== "liquid_no_dest") return;
+  r.digUp = null;
+  if (r.excWalk?.reason === "dig_up") r.excWalk = null;
 }
