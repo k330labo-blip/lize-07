@@ -14,7 +14,7 @@
 //   UNREACH_TTL_MS    到達不能記録の上限寿命。rejectCaveOre の作業 ban (300 秒) と揃える
 //   UNREACH_MAX       台帳の最大件数 (古い順に捨てる)
 //   GATE_LABEL_MAX    gateWhy の異なるラベルの最大数 (超過分は "other" へ)
-export const ORE_WATCH = Object.freeze({ RESTART_LOOP_MAX: 5, CLUSTER_MAX: 64, UNREACH_TTL_MS: 300000, UNREACH_MAX: 16, GATE_LABEL_MAX: 12 });
+export const ORE_WATCH = Object.freeze({ RESTART_LOOP_MAX: 5, CLUSTER_MAX: 64, UNREACH_TTL_MS: 300000, UNREACH_TTL_HITS_MAX: 3, UNREACH_MAX: 16, GATE_LABEL_MAX: 12 }); // UNREACH_TTL_HITS_MAX (v0.5.383): 繰り返し到達不能のクラスタの TTL を最大何倍まで延ばすか (3 = 15 分。それ以上は延ばさない)
 
 const K = (x, y, z) => `${x},${y},${z}`;
 export const oreCellKey = (c) => (c ? K(Math.floor(c.x), Math.floor(c.y), Math.floor(c.z)) : null);
@@ -184,21 +184,27 @@ export function recordUnreach(ledger, { cells, typeId = null, basis = 0, now = 0
   if (!ledger || !cells || !cells.length) return null;
   const set = new Set(cells);
   // 既存エントリと重なるなら置き換える (同じクラスタの再記録で件数が増えない)
+  // UNREACH-LEARN-01 (v0.5.383): 同じクラスタの再記録は hits を引き継いで数える (繰り返し到達不能だった事実を TTL へ反映する)
+  let hits = 0; for (const o of ledger.entries) if (o.cells.some((c) => set.has(c))) hits = Math.max(hits, o.hits || 1);
   ledger.entries = ledger.entries.filter((e) => !e.cells.some((c) => set.has(c)));
-  const e = { id: ++ledger.seq, cells: [...set], typeId, basis, at: now, reason };
+  const e = { id: ++ledger.seq, cells: [...set], typeId, basis, at: now, reason, hits: hits + 1 };
   ledger.entries.push(e);
   while (ledger.entries.length > ORE_WATCH.UNREACH_MAX) ledger.entries.shift();
   return e;
 }
 // 有効な記録のセルを skip 形 ({key:true}) で返す。TTL 超過・根拠の変化は失効させて消す (basisOf(cells) は現在の署名)。
-export function activeUnreach(ledger, now, basisOf, ttl = ORE_WATCH.UNREACH_TTL_MS) {
+// UNREACH-LEARN-01 (v0.5.383): ledger はエピソードを跨いで保持される。TTL は基本 300 秒 (rejectCaveOre の作業 ban と同じ) を、繰り返し到達不能だった
+// クラスタ (hits) に限り最大 UNREACH_TTL_HITS_MAX 倍まで延ばす (無期限の粘着はしない)。観測による失効は従来どおり (basis_changed) に加え、
+// changedOf(cells) が true (クラスタのセルが今は鉱石でないと観測された = 地形変化 / 掘り尽くし) なら "cell_changed" で外す。
+export function activeUnreach(ledger, now, basisOf, ttl = ORE_WATCH.UNREACH_TTL_MS, changedOf = null) {
   const skip = {}; const expired = [];
   if (!ledger || !ledger.entries.length) return { skip, expired };
   const keep = [];
   for (const e of ledger.entries) {
     let why = null;
-    if (now - e.at > ttl) why = "ttl";
-    else { let b = e.basis; try { b = basisOf(e.cells); } catch {} if (b !== e.basis) why = "basis_changed"; }
+    const life = ttl * Math.max(1, Math.min(e.hits || 1, ORE_WATCH.UNREACH_TTL_HITS_MAX));
+    if (now - e.at > life) why = "ttl";
+    else { let b = e.basis; try { b = basisOf(e.cells); } catch {} if (b !== e.basis) why = "basis_changed"; else if (changedOf) { let ch = false; try { ch = changedOf(e.cells) === true; } catch {} if (ch) why = "cell_changed"; } }
     if (why) expired.push({ id: e.id, why, n: e.cells.length, typeId: e.typeId }); else { keep.push(e); for (const c of e.cells) skip[c] = true; }
   }
   ledger.entries = keep;

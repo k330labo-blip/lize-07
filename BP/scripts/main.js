@@ -243,7 +243,7 @@ function approachObserveBodies(raw) {
 function noteFail(bot, where, err, opts) {
   if (!opts?.eventCounted) eventLog.ev(where, opts?.evFields); failStats.total++; failStats.byWhere[where] = (failStats.byWhere[where] || 0) + 1;
   const msg = err && err.message ? String(err.message).slice(0, 120) : String(err || "");
-  const r = bot ? bots.get(bot.id) : null;
+  const r = bot ? bots.get(bot.id) : null; try { if (r && typeof escalateNoteAttempt === "function") escalateNoteAttempt(bot, r, where, err); } catch {} // SESSION-ESCALATE-01 (v0.5.383): ミッション層サブタスクの試行を数える (記録のみ)
   if (r) { r.failCount = (r.failCount || 0) + 1; r.lastFail = { where, msg, at: Date.now() }; (r.failLog = r.failLog || []).push(r.lastFail); if (r.failLog.length > 20) r.failLog.shift(); try { r.trace?.recordFail({ where, msg }, { g: r.goal ?? null, p: mapPlanEvent(r.lastPlan, r.lastGoal)?.p ?? null, a: r.lastAction?.act ?? null }); } catch {} try { if (r.failAgg) recordNote(r.failAgg, where, msg, Date.now()); } catch {} try { if (r.expStore && !opts?.expDone) { const er = buildExpFromNoteFail(where, msg, { at: Date.now(), pack: VERSION }); if (er) addExpRecord(r.expStore, er); } } catch {} } // 6-ML: fail軸の記録 (内部キーはモジュール側で落ちる)
   if (LIZE_DEBUG) { const n = failStats.byWhere[where]; if (LIZE_DEBUG_ALL || n <= 3 || n % 20 === 0) console.warn(`[LIZE DEBUG] v${VERSION} ${where} failed (${n}): ${msg}`); }
 }
@@ -1566,7 +1566,7 @@ function tickWork(bot, owner, r, ctx) {
     const seedId = w.typeId === "minecraft:wheat" ? "minecraft:wheat_seeds" : w.typeId === "minecraft:beetroot" ? "minecraft:beetroot_seeds" : gain[0];
     if (takeFromInv(bot, seedId, 1)) { try { b.setType(w.typeId); try { sfxPlace(bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId); } catch {} } catch {} } // POLISH-SND-PLACE-01 残件 (cycle2036): 植え直しへの設置音配線 (表示層のみ)
   }
-  r.lastBreak = { act: "BREAK", ok: true, reason: null, item: w.typeId, gained: gain && viaBody !== "done" ? gain[1] : 0, via: viaBody, at: Date.now() }; commitLastAction(r, r.lastBreak);
+  r.lastBreak = { act: "BREAK", ok: true, reason: null, item: w.typeId, gained: gain && viaBody !== "done" ? gain[1] : 0, via: viaBody, at: Date.now() }; commitLastAction(r, r.lastBreak); try { if (typeof noteSelfDugBreak === "function") noteSelfDugBreak(r, w.loc); } catch {} // DEFER-ANCHOR-01 (v0.5.383): 自分で壊したセルの記録
   rememberExposedVein(bot, r, w); if(typeof shadowTerrainChanged === "function") shadowTerrainChanged(bot,r);
   try { if (typeof noteOreWorkChildDone === "function") noteOreWorkChildDone(r, w); } catch {} try { if (typeof noteCaveWorkCollect === "function") noteCaveWorkCollect(r, w); } catch {} // DIGFIRST-CELL-01 (v0.5.382): dig_first 子作業の完了を数える / COLLECT-WORK-01 (v0.5.379, ANALYSIS §3 原因5): 洞窟の鉱石目標のセルを掘り終えた事実をセッションの collect 判定へ直接渡す (再観測待ちにしない)
   try { if (typeof noteDugCellsFirstPerson === "function") noteDugCellsFirstPerson(bot, r, w.loc); } catch {} // SUPPLY-01 (v0.5.368): 掘ったセルと露出した面を一人称の記録として観測空間へ (リクエスト予算に依らず確実に入れる)
@@ -2133,7 +2133,7 @@ function breakForPath(bot, r, c, opts = {}) {
   try { sfxDigBreak(bot.dimension, { x: c.x + 0.5, y: c.y + 0.5, z: c.z + 0.5 }, id); } catch {} // cycle1807 (lize-sound DESIGN §6.2 #3): 経路掘り・救済・坑道の破壊音 (tickWork とは排他経路のため二重音なし・実機確認待ち)
   const drop = viaBodyP === "done" ? null : pathBlockDrop(id);
   if (drop) { try { const cont = invOf(bot); const rest = cont ? cont.addItem(new ItemStack(drop[0], drop[1])) : new ItemStack(drop[0], drop[1]); if (rest) bot.dimension.spawnItem(rest, bot.location); } catch {} }
-  try { r.lastBreak = { act: "BREAK", ok: true, reason: "PATH", item: id, gained: drop ? drop[1] : 0, at: Date.now() }; commitLastAction(r, r.lastBreak); } catch {}
+  try { r.lastBreak = { act: "BREAK", ok: true, reason: "PATH", item: id, gained: drop ? drop[1] : 0, at: Date.now() }; commitLastAction(r, r.lastBreak); try { if (typeof noteSelfDugBreak === "function") noteSelfDugBreak(r, c); } catch {} } catch {}
   try { if (typeof noteDugCellsFirstPerson === "function") noteDugCellsFirstPerson(bot, r, c); } catch {} // SUPPLY-01 (v0.5.368): 経路掘りでも、掘ったセルと露出した面を一人称の記録として観測空間へ
   return true;
 }
@@ -9034,7 +9034,7 @@ function isHuntChase(r) {
 //   stand_liquid = 液体の上なので掘り始めず乾いた所へ / spiral_cell_liquid = 螺旋の次の段が液体 (溶岩の近接も含む) で作り直し。
 //   同じ理由は 10 秒に 1 回だけ記録する。
 function noteDiveBlock(bot, r, why, at, moved) {
-  try { const now = Date.now(); const k = `dive:${why}`; r.diveNoteAt ??= {}; const st = r.diveBlockStats ??= {}; st[why] = (st[why] || 0) + 1; if (now - (r.diveNoteAt[k] || 0) < 10000) return; r.diveNoteAt[k] = now; noteFail(bot, "branchmine:dive_block", new Error(`why=${why} at=${Math.floor(at.x)},${Math.floor(at.y)},${Math.floor(at.z)} moved=${moved ? 1 : 0} n=${st[why]}`)); } catch {}
+  try { const now = Date.now(); const k = `dive:${why}`; r.diveNoteAt ??= {}; const st = r.diveBlockStats ??= {}; st[why] = (st[why] || 0) + 1; if (now - (r.diveNoteAt[k] || 0) < 10000) return; r.diveNoteAt[k] = now; noteFail(bot, "branchmine:dive_block", new Error(`why=${why} at=${Math.floor(at.x)},${Math.floor(at.y)},${Math.floor(at.z)} moved=${moved ? 1 : 0} n=${st[why]}`), { evFields: { why, at: `${Math.floor(at.x)},${Math.floor(at.y)},${Math.floor(at.z)}`, moved: moved ? 1 : 0, n: st[why] } }); } catch {} // VIS-383 (v0.5.383): why を EV フィールドへ
 }
 // v0.5.328 §C (S313-001): 製作 leg が落ちた所を確定させるための記録 (規則は変えない)。
 //   何の leg で / 理由 / 足りない品目と数 / その品目の手持ち (同じ ID・同じ群) / 作業台の所持と近く (6 以内) の設置 / 工程の位置と並び。
@@ -9220,7 +9220,7 @@ function tickAnimState(bot, r) {
 
 // CAVE-EXPLORE-01 + REACH-ASSIST-01 (v0.5.336): 洞窟に出たら探索する / 目標に届かない時の行動を一本化する。
 // 判断は cave_explore.js / reach_assist.js (純粋)。ここは見えているセルの読み取り・実行・記録だけ。記録は全部 noteFail の "cave:*" / "reach:*"。
-import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE, caveEntryDeferDecision, selectCompartmentByAnchor, cavePortalGoalDue, caveGiveUpAbortDue, caveDirectOres, caveMergeDirectOres, caveDiscoverDriveDue, caveCollectFactFor, caveCollectCheck } from "./cave_explore.js"; import { ORE_WATCH, oreCellKey, createOreWatch, workTargetsGoal, noteWorkStart, noteWorkDrop, noteLegDefer, noteWorkGate, noteWorkRun, oreWatchSnapshot, oreCluster, createUnreachLedger, unreachBasis, recordUnreach, activeUnreach, mergeSkip, stickyOreDecision, notePreReach, oreProgressOf, oreProgressAdvanced, noteWorkMismatch, noteChildBreakDone, createCollectLedger, noteCollectedCell, collectBlockedByLedger, noteCollectBlocked, collectedSkip, releaseObservedCells, releaseByFreshOres } from "./cave_ore_watch_math.js"; // v0.5.380: VIS-380 / ORE-RESTART-LOOP-01 / ORE-STICKY-01 / ORE-CLUSTER-01 / ORE-UNREACH-AGG-01 の純粋核
+import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE, caveEntryDeferDecision, selectCompartmentByAnchor, cavePortalGoalDue, caveGiveUpAbortDue, caveDirectOres, caveMergeDirectOres, caveDiscoverDriveDue, caveCollectFactFor, caveCollectCheck } from "./cave_explore.js"; import { ORE_WATCH, oreCellKey, createOreWatch, workTargetsGoal, noteWorkStart, noteWorkDrop, noteLegDefer, noteWorkGate, noteWorkRun, oreWatchSnapshot, oreCluster, createUnreachLedger, unreachBasis, recordUnreach, activeUnreach, mergeSkip, stickyOreDecision, notePreReach, oreProgressOf, oreProgressAdvanced, noteWorkMismatch, noteChildBreakDone, createCollectLedger, noteCollectedCell, collectBlockedByLedger, noteCollectBlocked, collectedSkip, releaseObservedCells, releaseByFreshOres } from "./cave_ore_watch_math.js"; import { ESCALATE, createEscalateState, noteAttempt as escNoteAttempt, evalProgress as escEvalProgress, escalateDecision, markFired as escMarkFired, isSafetyKey as escIsSafetyKey } from "./session_escalate.js"; import { createSelfDug, noteSelfDugCell, selfDugCompartment, SELFDUG } from "./cave_selfdug_math.js"; // v0.5.380: VIS-380 / ORE-RESTART-LOOP-01 / ORE-STICKY-01 / ORE-CLUSTER-01 / ORE-UNREACH-AGG-01 の純粋核
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
@@ -9256,7 +9256,7 @@ function caveOreFieldList(ores, ownSet) {
 function caveOreMissFields(classified, found) {
   const m = classified && classified.oreMiss ? classified.oreMiss : null;
   const fm = found && found.oreMiss ? found.oreMiss : null;
-  return { oreMissOwn: m ? m.own : null, oreMissNoComp: m ? m.noComp : null, oreMissOther: m ? m.other : null, oreRegistered: classified && Number.isFinite(classified.oreRegistered) ? classified.oreRegistered : null, oreViaOwn: classified && Number.isFinite(classified.oreViaOwn) ? classified.oreViaOwn : null, flatOreViaOwn: found && Number.isFinite(found.oreViaOwn) ? found.oreViaOwn : null, flatOreMiss: fm ? (fm.own || 0) + (fm.other || 0) : null };
+  return { oreMissOwn: m ? m.own : null, oreMissNoComp: m ? m.noComp : null, oreMissOther: m ? m.other : null, oreRegistered: classified && Number.isFinite(classified.oreRegistered) ? classified.oreRegistered : null, oreViaOwn: classified && Number.isFinite(classified.oreViaOwn) ? classified.oreViaOwn : null, flatOreViaOwn: found && Number.isFinite(found.oreViaOwn) ? found.oreViaOwn : null, flatOreMiss: fm ? (fm.own || 0) + (fm.other || 0) : null, ...(classified && classified.oreMissCells && (classified.oreMissCells.own.length || classified.oreMissCells.noComp.length || classified.oreMissCells.other.length) ? { missCells: { own: classified.oreMissCells.own.join(";"), noComp: classified.oreMissCells.noComp.join(";"), other: classified.oreMissCells.other.join(";") } } : {}) }; // VIS-383 (v0.5.383): miss セルの先頭数件 (理由別・上限 ORE_MISS_CELLS_MAX)。miss が無ければ載せない
 }
 // VIS-375B (v0.5.375, s374-b 分析の追加指定): cave:goal の発行時点で、帰属済みの
 // 有用鉱石 (wantOre を満たすもの) が候補に存在したかと、選ばれなかった場合は
@@ -9782,7 +9782,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // 最優先の鉱石目標にする (caveDirectRefresh)。外した鉱石 (workBan) は再目標化しない。登録済みの観測済み露出鉱石
   // だけが対象で、観測空間に無い鉱石・隠れた鉱石の座標は参照しない (知覚原則)。
   let directOres = [];
-  try { directOres = caveDirectOres(classified && Array.isArray(classified.ores) ? classified.ores : found.ores, caveWantOre(step), { banned: (o) => !!(r.workBan && isWorkBanned(r.workBan, { x: o.x, y: o.y, z: o.z }, o.typeId, now)) || !!(r.caveCollectedCells && collectBlockedByLedger(r.caveCollectedCells, o)), pos }); } catch { directOres = []; } // COLLECT-ONCE-01 (v0.5.382): 入洞時の直接目標にも回収済みセルを入れない
+  try { directOres = caveDirectOres(classified && Array.isArray(classified.ores) ? classified.ores : found.ores, caveWantOre(step), { banned: (o) => !!(r.workBan && isWorkBanned(r.workBan, { x: o.x, y: o.y, z: o.z }, o.typeId, now)) || !!(r.caveCollectedCells && collectBlockedByLedger(r.caveCollectedCells, o)), pos, farD: CAVE.SHALLOW_RADIUS }); } catch { directOres = []; } /* UNREACH-LEARN-01 (v0.5.383): 遠方 (>16) の鉱石は直接目標にしない */ // COLLECT-ONCE-01 (v0.5.382): 入洞時の直接目標にも回収済みセルを入れない
   const directEligible = directOres.length > 0 && !(cand && cand.labels && cand.labels.target === "target");
   if (cand && cand.labels.target !== "target") {
     // 対象でない区画が候補: 理由は分類器の根拠 (C1〜C6 の3値 + 多軸ラベル) で記録する。
@@ -9845,7 +9845,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // mTarget の有無を EV に残す。372 の分析では「認定時に作業があったか / 目標が
   // 立っていたか」が events.jsonl 側の推定に頼り、競合の確定に余分な照合が要った。
   caveLog(bot, "cave:found", `session at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${effFound.air} span=${effFound.span.join("x")} ores=${effFound.ores.length} frontier=${effFound.frontier.length}`, { ...(cand ? { ...caveDetectFields(effFound), ...caveClassifyFields(cand) } : caveDetectFields(effFound)), work: r.work && r.work.loc ? `${r.work.loc.x},${r.work.loc.y},${r.work.loc.z}` : null, mTarget: r.mTargetLoc ? `${Math.floor(r.mTargetLoc.x)},${Math.floor(r.mTargetLoc.y)},${Math.floor(r.mTargetLoc.z)}` : null, mTargetIn: targetIn, oreList: caveOreFieldList(effFound.ores, caveOwnCells(r)), direct: directList ? 1 : 0 }); // direct は ORE-DIRECT-01 (v0.5.379): 認定でなく直接目標化の入口で入洞判断へ進んだ評価。oreList は VIS-374 (v0.5.374): 帰属鉱石の typeId・via・own を残す (caveOreFieldList)
-  const dec = decideEnter(effFound, { enabled: true, hostiles: visibleHostileCount(r), lavaNear: lava, hpPct, freeSlots, torches }, want);
+  if (cand && typeof caveSelfDugSkip === "function" && caveSelfDugSkip(bot, r, cand, headKey, now)) return null; /* DEFER-ANCHOR-01 (v0.5.383): 認定対象が自分で掘った空間そのもの (確定できる時だけ) なら入洞の対象にしない */ const dec = decideEnter(effFound, { enabled: true, hostiles: visibleHostileCount(r), lavaNear: lava, hpPct, freeSlots, torches }, want);
   if (!dec.enter) { caveLog(bot, "cave:skip", `session ${dec.why}`, { reason: caveReasonCategory(dec.why) }); r.caveCoolUntil = now + 60000; return null; }
   // ANCHOR-ENTRY-01 / DEFER-CAP-01 (v0.5.376, work-v374-goal/ANALYSIS §6-2):
   // 保留と引き継ぎの判定材料。holdKey は従来 ENTRY-HOLD が使っていた区画の
@@ -9880,9 +9880,9 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
       return null;
     }
     if (deferDec.action === "start") r.caveDefer = { key: holdKey, count: 1, since: now };
-    else if (deferDec.action === "continue" && r.caveDefer) r.caveDefer.count = deferDec.count;
+    else if (deferDec.action === "continue" && r.caveDefer) { r.caveDefer.count = deferDec.count; r.caveDefer.key = holdKey; /* DEFER-ANCHOR-01 (v0.5.383): 錨が前線と共に動いたら追従する (近傍の連鎖で同一区画) */ }
     r.cavePendingAt = now;
-    caveLog(bot, "cave:skip", `session entry_deferred_work air=${found.air} span=${found.span.join("x")}`, { reason: "entry_deferred_work", air: found.air, span: found.span.join("x"), key: holdKey, defers: deferDec.count }); // 366 の配線リテラルを保持 (defer の印は flat 側の数値。区画の数値は直前の cave:found にある)。key/defers は VIS-376 (v0.5.376, ANALYSIS §7-3): 保留がどの区画に何回続いたか
+    caveLog(bot, "cave:skip", `session entry_deferred_work air=${found.air} span=${found.span.join("x")}`, { reason: "entry_deferred_work", air: found.air, span: found.span.join("x"), key: holdKey, defers: deferDec.count, ...(typeof caveWorkKindFields === "function" ? caveWorkKindFields(r) : {}) }); /* VIS-383: 保留を塞いでいる作業の種別 */ // 366 の配線リテラルを保持 (defer の印は flat 側の数値。区画の数値は直前の cave:found にある)。key/defers は VIS-376 (v0.5.376, ANALYSIS §7-3): 保留がどの区画に何回続いたか
     return null;
   }
   // ENTRY-HOLD-01 (v0.5.373, work-v372-ores/ANALYSIS §5.1-1): 注文目標が認定区画内に
@@ -9932,7 +9932,7 @@ function caveDirectRefresh(r, st, found, classifiedE, observedAt, want, pos) {
     const skip = typeof caveLedgerMergeSkip === "function" ? caveLedgerMergeSkip(r, st.skip || {}) : (st.skip || {}), now = Date.now(); // COLLECT-ONCE-01 (v0.5.382): 回収済み台帳のセルも直接目標へ戻さない
     const banned = (o) => !!skip[`${o.x},${o.y},${o.z}`] || !!(r.workBan && isWorkBanned(r.workBan, { x: o.x, y: o.y, z: o.z }, o.typeId, now));
     const have = new Set(st.direct.map((o) => `${o.x},${o.y},${o.z}`));
-    for (const o of caveDirectOres(classifiedE && Array.isArray(classifiedE.ores) ? classifiedE.ores : [], want, { banned, pos })) { const k = `${o.x},${o.y},${o.z}`; if (!have.has(k)) { have.add(k); st.direct.push({ x: o.x, y: o.y, z: o.z, typeId: o.typeId, via: o.via || null, viaOwn: !!o.viaOwn }); } }
+    for (const o of caveDirectOres(classifiedE && Array.isArray(classifiedE.ores) ? classifiedE.ores : [], want, { banned, pos, farD: CAVE.SHALLOW_RADIUS })) { const k = `${o.x},${o.y},${o.z}`; if (!have.has(k)) { have.add(k); st.direct.push({ x: o.x, y: o.y, z: o.z, typeId: o.typeId, via: o.via || null, viaOwn: !!o.viaOwn }); } }
     return caveMergeDirectOres(found, st.direct.filter((o) => !banned(o)), observedAt, want, skip);
   } catch { return found; }
 }
@@ -13412,8 +13412,8 @@ function tickGatherSupervisor(bot,owner,r,ctx) {
   restoreGather(bot,r);const g=r.gather;if(g.quarantined)return;
   const task=r.longtask||r.mission;
   const step=r.mission?.steps?.[r.mission.currentStep];
-  const leg=r.longtask?.legs?.[r.longtask.legIdx] || (step?.type==='gather_block'?{type:'gather',item:step.target,need:step.need}:null) || r.mineLeg;
-  const eligible=leg && ownsGatherLeg({...leg,type:leg.type||'gather'},requiredLevelFor(leg.item)) && !r.mineLeg?.sustain && !task?.sustainToolRemake && !!(r.mineLeg || r.oreSearch || Number.isFinite(leg.depth));
+  const leg=r.longtask?.legs?.[r.longtask.legIdx] || (step?.type==='gather_block'?{type:'gather',item:step.target,need:step.need}:null) || r.mineLeg; const escArmed=typeof escalateTick==="function"&&escalateTick(bot,owner,r,ctx,leg,g)==="armed"; // SESSION-ESCALATE-01 (v0.5.383): 毎回進捗を評価する (セッションが無い間だけ有効)
+  const eligible=leg && ownsGatherLeg({...leg,type:leg.type||'gather'},requiredLevelFor(leg.item)) && !r.mineLeg?.sustain && !task?.sustainToolRemake && !!(r.mineLeg || r.oreSearch || Number.isFinite(leg.depth) || escArmed); // SESSION-ESCALATE-01 (v0.5.383): 進捗なしのミッション層ループが続いた時だけ、mineLeg 等の前提なしでもセッションを始める
   if(!g.active&&eligible){
     const taskId=task?.gatherTaskId || `${bot.id}:gather:${Date.now()}:${++gatherSerial}`;
     if(task)task.gatherTaskId=taskId;
@@ -13860,7 +13860,7 @@ function caveOreUnreachNote(bot, r, st, cs, g, now) {
   try {
     const observedAt = caveObservedAt(bot, r);
     const cl = oreCluster(g.cell, g.typeId, cs.oreObs || []);
-    if (!cs.unreach) cs.unreach = createUnreachLedger();
+    if (!cs.unreach) cs.unreach = typeof caveUnreachCarryOf === "function" ? caveUnreachCarryOf(bot, r) : createUnreachLedger(); // UNREACH-LEARN-01 (v0.5.383): 台帳はエピソードを跨いで r に保持する (cs は入洞ごとに作り直される)
     recordUnreach(cs.unreach, { cells: cl.cells, typeId: g.typeId || null, basis: observedAt ? unreachBasis(cl.cells, observedAt) : 0, now, reason: "goal_unreachable" });
     return { n: cl.cells.length };
   } catch { return { n: 1 }; }
@@ -13868,9 +13868,9 @@ function caveOreUnreachNote(bot, r, st, cs, g, now) {
 // 目標選択に渡す skip: st.skip + 有効な到達不能記録 (台帳が空なら st.skip そのもの)。失効はここで確定し、EV に残す
 function caveSkipView(bot, r, st, cs, now) {
   try {
-    const base = typeof caveLedgerSkipBase === "function" ? caveLedgerSkipBase(bot, r, st) : st.skip; const L = cs.unreach; if (!L || !L.entries.length) return base; // COLLECT-ONCE-01 (v0.5.382): 回収済み台帳のセルを skip へ合成 (解除判定も同じ点)
+    const base = typeof caveLedgerSkipBase === "function" ? caveLedgerSkipBase(bot, r, st) : st.skip; const L = (cs && cs.unreach) || (r.caveUnreachCarry && r.caveUnreachCarry.dim === bot.dimension.id ? r.caveUnreachCarry : null); if (!L || !L.entries.length) return base; // COLLECT-ONCE-01 (v0.5.382): 回収済み台帳のセルを skip へ合成 (解除判定も同じ点)
     const observedAt = caveObservedAt(bot, r); if (!observedAt) return base;
-    const a = activeUnreach(L, now, (cells) => unreachBasis(cells, observedAt));
+    const a = activeUnreach(L, now, (cells) => unreachBasis(cells, observedAt), undefined, typeof caveUnreachCellsChanged === "function" ? (cells) => caveUnreachCellsChanged(cells, observedAt) : null); // UNREACH-LEARN-01: クラスタのセルが鉱石でないと観測されたら失効
     for (const e of a.expired) { try { eventLog.ev("cave:unreach_expired", e); } catch {} }
     return mergeSkip(base, a.skip);
   } catch { return st.skip; }
@@ -14112,4 +14112,68 @@ function caveLedgerLegacySt(r, st, found) {
   for (const k of releaseByFreshOres(L, found && found.ores)) { try { eventLog.ev("cave:collect_released", { cell: k }); } catch {} }
   const sk = collectedSkip(L); if (!sk) return st;
   return { ...st, skip: mergeSkip(st.skip || {}, sk) };
+}
+
+// ===== v0.5.383: SESSION-ESCALATE-01 / DEFER-ANCHOR-01 / UNREACH-LEARN-01 / VIS-383 =====
+// 設計と根拠は PATCH_v0.5.383_README.md。進捗判定・試行数えは session_escalate.js (純粋)。ここは薄い配線だけ。
+function escalateStateOf(r) { return r.escalate || (r.escalate = createEscalateState()); }
+// noteFail から呼ばれる: ミッション層サブタスクの試行を数える。安全系 recovery は数えず、発火を止めるフラグだけ立てる (安全判定は弱めない)
+function escalateNoteAttempt(bot, r, where, err) {
+  if (escIsSafetyKey(where)) { r.escalateSafetyFlag = true; return; }
+  const st = escalateStateOf(r);
+  if (!escNoteAttempt(st, where, err && err.message ? String(err.message) : "")) return;
+  if (st.attempts === 3) { // VIS-383: 進捗ゼロの試行が 3 に達した時に 1 回だけ、理由と進捗シグナルの基準値を残す (通常は 1 ストレッチにつき 1 件)
+    try { eventLog.ev("gather:escalate_watch", { attempts: st.attempts, last: where, detail: err && err.message ? String(err.message).slice(0, 80) : "", byKey: JSON.stringify(st.byKey), step: st.prog ? st.prog.stepIdx : null, bestDist: st.prog && Number.isFinite(st.prog.bestDist) ? Math.round(st.prog.bestDist * 10) / 10 : null, have: st.prog ? st.prog.have : null }); } catch {}
+  }
+}
+// tickGatherSupervisor から毎回呼ぶ。戻り値 "armed" = 今 tick でセッション開始を許す (eligible へ合流)。進捗があれば何もしない
+function escalateTick(bot, owner, r, ctx, leg, g) {
+  const st = escalateStateOf(r);
+  if (g.active) { if (r.gatherEscalate) r.gatherEscalate.armed = false; st.attempts = 0; st.byKey = {}; st.prog = null; return null; }
+  const m = r.mission, lt = r.longtask;
+  if (!m && !lt) { st.attempts = 0; st.byKey = {}; st.prog = null; return null; }
+  const ar = r.gatherEscalate;
+  if (ar && ar.armed) { if (leg && leg.item === ar.item) return "armed"; ar.armed = false; }
+  const step = m && m.steps ? m.steps[m.currentStep] : null, pos = bot.location;
+  const cur = { missionId: (m && m.id) ?? (lt && lt.id) ?? null, stepIdx: `${m ? m.currentStep : ""}|${lt ? lt.legIdx : ""}`, have: step && Number.isFinite(step.have) ? step.have : null, breaks: r.lastBreak && r.lastBreak.ok === true && Number.isFinite(r.lastBreak.at) ? r.lastBreak.at : 0, dist: r.target && Number.isFinite(r.target.x) ? dist(pos, r.target) : null, wet: bot.isInWater === true || bot.isSwimming === true };
+  const prog = escEvalProgress(st, cur);
+  const safe = ctx?.x?.hpKnown !== false && !(ctx?.self?.hpPct < 0.5) && !((ctx?.danger?.safetyNearestDist ?? 999) < 6) && !r.escalateSafetyFlag;
+  r.escalateSafetyFlag = false;
+  const owned = leg && ownsGatherLeg({ ...leg, type: leg.type || "gather" }, requiredLevelFor(leg.item)) && !r.mineLeg?.sustain ? (leg.gatherLegId || `${leg.item}:${(m && m.id) ?? ""}:${lt ? lt.legIdx : m ? m.currentStep : 0}`) : null;
+  const d = escalateDecision(st, { sessionActive: false, ownedLegId: owned, safe, progressed: prog.progressed });
+  if (d.why === "no_owned_leg" && !st.skipNoted) { st.skipNoted = true; try { eventLog.ev("gather:escalate_skipped", { reason: "no_owned_leg", attempts: st.attempts, leg: leg ? leg.item || null : null, byKey: JSON.stringify(st.byKey) }); } catch {} } // 採取セッションを持てない leg (原木など) ではエスカレーションしない。理由を 1 回だけ残す
+  if (!d.fire) return null;
+  escMarkFired(st, owned); st.skipNoted = false;
+  r.gatherEscalate = { armed: true, item: leg.item, legId: owned, at: Date.now(), attempts: d.attempts };
+  // (b) ミッション層サブタスクの見送り: 環境脱出は 10 分再開しない (既存の biomeEscapeOffUntil)、地表脱出は畳む。進捗が無かったことが前提なので割り込みにならない
+  try { r.biomeEscape = null; r.biomeEscapeOffUntil = Math.max(r.biomeEscapeOffUntil || 0, Date.now() + 600000); } catch {}
+  try { if (r.surfaceExit && typeof clearSurfaceExit === "function") clearSurfaceExit(bot, r, "escalate"); } catch {}
+  try { eventLog.ev("gather:escalate", { reason: d.why, attempts: d.attempts, byKey: JSON.stringify(d.byKey), leg: leg.item, wet: cur.wet ? 1 : 0, bestDist: st.prog && Number.isFinite(st.prog.bestDist) ? Math.round(st.prog.bestDist * 10) / 10 : null, n: ESCALATE.ATTEMPTS }); } catch {}
+  return "armed";
+}
+// DEFER-ANCHOR-01: 自分で壊したセルの記録 (実行時のみ・自分の行為の事実だけ)
+function noteSelfDugBreak(r, cell) { if (!r || !cell) return; if (!r.caveSelfDug) r.caveSelfDug = createSelfDug(); noteSelfDugCell(r.caveSelfDug, cell); }
+// 認定候補が自己掘削空間そのものと確定できる時だけ入洞の対象から外す (確定できなければ false = 従来どおり)
+function caveSelfDugSkip(bot, r, cand, headKey, now) {
+  try {
+    const res = selfDugCompartment(r.caveSelfDug, cand); if (!res.own) return false;
+    if (r.caveSelfDugNoted !== headKey) { r.caveSelfDugNoted = headKey; caveLog(bot, "cave:skip", `session own_origin n=${res.n} hit=${res.hit}`, { reason: "own_origin", key: headKey, n: res.n, hit: res.hit }); }
+    r.caveDefer = null; r.cavePendingAt = null; r.caveCoolUntil = now + 60000;
+    return true;
+  } catch { return false; }
+}
+// VIS-383: 保留を塞いでいる作業の種別 (r.work の via / main 有無 / 対象種)
+function caveWorkKindFields(r) {
+  const w = r && r.work; if (!w) return { workKind: "none" };
+  return { workKind: w.main ? "child" : "main", workVia: w.via || w.gateVia || null, workType: w.typeId || null, workCell: w.loc ? `${w.loc.x},${w.loc.y},${w.loc.z}` : null };
+}
+// UNREACH-LEARN-01: エピソードを跨ぐ到達不能台帳 (r に保持。次元が変わったら作り直す)
+function caveUnreachCarryOf(bot, r) {
+  if (!r.caveUnreachCarry || r.caveUnreachCarry.dim !== bot.dimension.id) { const L = createUnreachLedger(); L.dim = bot.dimension.id; r.caveUnreachCarry = L; }
+  return r.caveUnreachCarry;
+}
+// クラスタのセルのどれかが「今は鉱石でない」と観測されているか (UNKNOWN は変化とみなさない)
+function caveUnreachCellsChanged(cells, observedAt) {
+  for (const k of cells || []) { const [x, y, z] = String(k).split(",").map(Number); let id = null; try { id = observedAt(x, y, z); } catch {} if (id != null && !isOreId(id)) return true; }
+  return false;
 }

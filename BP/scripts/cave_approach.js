@@ -12,7 +12,7 @@
 //   resolveCompartment    錨の厳格化 (J-I8): 錨が再確認できなければ別区画で代用せず申告する
 //   deferGate 系          入洞保留の区画単位の累積上限 (G3)
 
-import { caveEntryDeferDecision, caveTargetInCompartment, selectCompartmentByAnchor, selectCompartment } from "./cave_explore.js";
+import { caveDeferSameKey, caveEntryDeferDecision, caveTargetInCompartment, selectCompartmentByAnchor, selectCompartment } from "./cave_explore.js";
 
 export const CAVE_APPROACH = Object.freeze({
   ENABLED: true,                 // false: 単位D の移行を切り、376 の経路 (reachAssist・bodies.walkTo 直接) へ戻す
@@ -111,20 +111,27 @@ export function noteAnchorStatus(cs, res) {
 // 376 の上限 (10 回/45 秒) は上限に達すると状態を消すため、同じ区画が再認定されるたびに 1 から数え直していた。
 // 台帳 (ledger) は区画 (錨) 単位に「上限へ達した回数」を保持し、DEFER_MAX_CAPS を超えたら保留しない (=入洞へ進む)。
 export function deferLedgerOf(holder) { return holder.caveDeferLedger || (holder.caveDeferLedger = {}); }
+// DEFER-ANCHOR-01 (v0.5.383): 台帳のキーも完全一致でなく近傍 (caveDeferSameKey) で引く。錨が掘削前線と共に動いても同じ区画の累積を引き継ぐ。
+export function deferLedgerKey(ledger, key) {
+  if (!key || !ledger) return null;
+  if (ledger[key]) return key;
+  for (const k of Object.keys(ledger)) if (caveDeferSameKey(k, key)) return k;
+  return null;
+}
 export function deferSpent(ledger, key, now) {
   if (!key || !ledger) return false;
-  const e = ledger[key]; if (!e) return false;
+  const lk = deferLedgerKey(ledger, key); if (lk == null) return false; const e = ledger[lk]; key = lk;
   if (now - (e.at || 0) > CAVE_APPROACH.DEFER_LEDGER_TTL_MS) { delete ledger[key]; return false; }
   return (e.caps || 0) >= CAVE_APPROACH.DEFER_MAX_CAPS;
 }
 export function noteDeferCap(ledger, key, count, now) {
   if (!key || !ledger) return null;
-  const e = ledger[key] || (ledger[key] = { caps: 0, defers: 0, at: now });
+  const lk = deferLedgerKey(ledger, key); const e = ledger[lk != null ? lk : key] || (ledger[key] = { caps: 0, defers: 0, at: now });
   e.caps++; e.defers += count || 0; e.at = now; return e;
 }
 // 保留の判定: 台帳が使い切りなら保留しない (spent)。そうでなければ 376 の判定をそのまま使う。cap に当たったら台帳へ積む
 export function deferGate(ledger, state, key, now) {
-  if (deferSpent(ledger, key, now)) return { defer: false, action: "spent", count: ledger[key].defers, spent: true };
+  if (deferSpent(ledger, key, now)) return { defer: false, action: "spent", count: ledger[deferLedgerKey(ledger, key)].defers, spent: true }; // DEFER-ANCHOR-01 (v0.5.383): 近傍キーで使い切りになった場合も台帳の実キーで引く
   const d = caveEntryDeferDecision(state || null, key, now);
   if (!d.defer && d.action === "cap") noteDeferCap(ledger, key, d.count, now);
   return d;

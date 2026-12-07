@@ -512,15 +512,15 @@ export function detectCaveClassified(observedAt, origin, { ignore = null, blocke
   //   noComp = via が非 own なのにどの自然区画にも属さなかった
   //   other  = その他 (via セルが今回の BFS の空気セルに無い等)
   const attributed = new Set(); for (const comp of comps) for (const ore of comp.ores) attributed.add(key(ore.x, ore.y, ore.z));
-  const oreMiss = { own: 0, noComp: 0, other: 0 }; let oreViaOwn = 0;
+  const oreMiss = { own: 0, noComp: 0, other: 0 }; let oreViaOwn = 0; const oreMissCells = { own: [], noComp: [], other: [] }; // VIS-383 (v0.5.383): miss セル内訳 (理由別 先頭 ORE_MISS_CELLS_MAX 件)
   for (const ore of ores.values()) {
     if (ore.viaOwn) oreViaOwn++;
     if (attributed.has(key(ore.x, ore.y, ore.z))) continue;
-    if (ore.viaOwn) oreMiss.own++;
-    else if (cells.has(key(ore.via.x, ore.via.y, ore.via.z))) oreMiss.noComp++;
-    else oreMiss.other++;
+    const kind = ore.viaOwn ? "own" : cells.has(key(ore.via.x, ore.via.y, ore.via.z)) ? "noComp" : "other";
+    oreMiss[kind]++;
+    if (oreMissCells[kind].length < ORE_MISS_CELLS_MAX) oreMissCells[kind].push(`${ore.x},${ore.y},${ore.z}`); // VIS-383: 理由別の先頭数件の座標 (記録のみ)
   }
-  return { compartments: comps, originComp, originOwn: !!(originCell && originCell.own), ownCells: ownCount, truncated, ores: [...ores.values()], frontier: frontierAll, oreMiss, oreRegistered: ores.size, oreViaOwn };
+  return { compartments: comps, originComp, originOwn: !!(originCell && originCell.own), ownCells: ownCount, truncated, ores: [...ores.values()], frontier: frontierAll, oreMiss, oreMissCells, oreRegistered: ores.size, oreViaOwn };
 }
 
 // 分類結果から、指定セルを含む区画 → そのセルに隣接する区画 (空気の大きい順) の順で1つ選ぶ。
@@ -650,6 +650,7 @@ export function caveGiveUpAbortDue(giveUps) {
 //     下記の上限で見送る。
 //   - 偵察の窓 (370) と EPISODE-GRACE (373) は保留ではなく観測・判定の猶予で、
 //     ここでは触らない。
+export const ORE_MISS_CELLS_MAX = 3; // VIS-383: discover_eval の miss セル座標の上限 (理由別・EV 肥大の防止)
 export const CAVE_ENTRY_DEFER = {
   // 回数の上限 10: 371-c で観測の蓄積に有益だった保留の窓は6回だった。10 は
   // その窓に余裕を持たせた上限で、これを超えて同じ区画を保留し続けるのは
@@ -659,7 +660,22 @@ export const CAVE_ENTRY_DEFER = {
   // 問題と判定する」と同桁、ENTRY-HOLD (15秒) の3倍。強制評価 (見回し完了後
   // の評価保証) で回数だけが速く積み上がる場合に備え、回数と時間の両方で縛る。
   MS: 45000,
+  // DEFER-ANCHOR-01 (v0.5.383): 同じ区画とみなす錨キーの近傍半径 (ブロック・各軸)。E1 では錨 (接続口の区画側セル) が Bot の掘削前線と
+  // 共に動き、保留 73 回でもキー完全一致の通算が 1 に戻り続けた。1 回の評価 (RESCAN 2 秒) の間に前線が進むのは掘削 1〜2 セルで、
+  // 回数上限 10 の窓 (最短でも数秒〜45 秒) に対し 1 評価あたりの移動は 4 以内に収まる。通算は「前回のキー」との近傍で連鎖させる
+  // (総移動量の上限ではなく 1 歩あたりの半径) ため、前線が動き続けても同じ保留として数え続ける。
+  NEAR: 4,
 };
+
+// 保留キー ("p:x,y,z" 錨 / "c:x,y,z" 最小隅 / "t:x,y,z" 目標) が同じ区画か (純粋)。完全一致、または同じ種類で各軸 NEAR 以内。
+// 種類が違うキー同士・解釈できないキーは完全一致のみ (近傍とみなさない = 別区画を巻き込まない)。
+export function caveDeferSameKey(a, b, near = CAVE_ENTRY_DEFER.NEAR) {
+  if (a === b) return true;
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const ma = /^([pct]):(-?\d+),(-?\d+),(-?\d+)$/.exec(a), mb = /^([pct]):(-?\d+),(-?\d+),(-?\d+)$/.exec(b);
+  if (!ma || !mb || ma[1] !== mb[1]) return false;
+  return Math.abs(ma[2] - mb[2]) <= near && Math.abs(ma[3] - mb[3]) <= near && Math.abs(ma[4] - mb[4]) <= near;
+}
 
 // 作業保留 (entry_deferred_work) の区画単位の判定 (純粋)。state は呼び出し側が
 // 保持する {key, count, since} (キー違い・未保持なら null)。戻り値:
@@ -669,7 +685,7 @@ export const CAVE_ENTRY_DEFER = {
 //   untracked: キーが無く数えられない (従来どおり保留だけする)
 export function caveEntryDeferDecision(state, key, now) {
   if (!key) return { defer: true, action: "untracked", count: 0 };
-  if (!state || state.key !== key) return { defer: true, action: "start", count: 1 };
+  if (!state || !caveDeferSameKey(state.key, key)) return { defer: true, action: "start", count: 1 }; // DEFER-ANCHOR-01 (v0.5.383): キー完全一致でなく近傍の連鎖で同一区画とみなす
   const count = (state.count || 0) + 1;
   if (count > CAVE_ENTRY_DEFER.MAX || now - (state.since || now) >= CAVE_ENTRY_DEFER.MS) return { defer: false, action: "cap", count };
   return { defer: true, action: "continue", count };
@@ -706,12 +722,17 @@ export function cavePortalGoalDue(cs, comp, feet, anchorCell) {
 //         検出器が返さないので、ここへ入る時点で知覚原則は満たされている。
 //   want(typeId): 現在の注文の対象種 (caveWantOre)。 banned(o): 外した鉱石 (workBan / st.skip) なら true。
 // 対象外の鉱石・外した鉱石は返さない。距離の近い順。
-export function caveDirectOres(ores, want, { banned = null, pos = null } = {}) {
+// UNREACH-LEARN-01 (v0.5.383): farD (ブロック) を渡すと、pos からの距離が farD を超える鉱石は直接目標にしない (優先度を下げる =
+// 直接目標の入口から外す。通常の区画認定・探索の鉱石としては従来どおり残る)。s382 の遠方鉱石型は d≈22 の地表鉱石へ goal_unreachable が
+// 6〜12 回・cave:return 最大 28 回。farD は既存の設計値 CAVE.SHALLOW_RADIUS (16) を使う: 浅い洞窟として扱う半径で、これを超える鉱石は
+// 「近づけば直接目標になる」(近づく過程で再び対象に入る) 扱いにし、遠いまま目標化して episode を消費させない。
+export function caveDirectOres(ores, want, { banned = null, pos = null, farD = null } = {}) {
   const out = [];
   for (const o of ores || []) {
     if (!o || !isOreId(o.typeId) || !want(o.typeId)) continue;
     if (banned && banned(o)) continue;
     const d = pos ? Math.hypot(o.x + 0.5 - pos.x, o.y + 0.5 - pos.y, o.z + 0.5 - pos.z) : 0;
+    if (pos && Number.isFinite(farD) && d > farD) continue;
     out.push({ ...o, d });
   }
   return out.sort((a, b) => a.d - b.d);
