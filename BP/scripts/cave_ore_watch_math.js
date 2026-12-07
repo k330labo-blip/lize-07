@@ -78,6 +78,42 @@ export function noteWorkGate(watch, gate) {
   let l = gateLabel(gate);
   if (!(l in watch.gateWhy) && Object.keys(watch.gateWhy).length >= ORE_WATCH.GATE_LABEL_MAX) l = "other";
   watch.gateWhy[l] = (watch.gateWhy[l] || 0) + 1;
+  // v0.5.382 (VIS-B382-2, DIGFIRST-CELL-01): dig_first は遮蔽セル単位でも数える (lazy。異なるキーの上限は GATE_LABEL_MAX、超過分は "other")
+  if (gate && gate.action === "dig_first" && gate.cell) {
+    const df = watch.digFirst || (watch.digFirst = {});
+    let ck = oreCellKey(gate.cell);
+    if (!(ck in df) && Object.keys(df).length >= ORE_WATCH.GATE_LABEL_MAX) ck = "other";
+    df[ck] = (df[ck] || 0) + 1;
+  }
+}
+// v0.5.382 (VIS-B382-2): dig_first 子作業のセルの破壊完了を数える (lazy)
+export function noteChildBreakDone(watch, cellKey) {
+  if (!watch || !cellKey) return 0;
+  const cd = watch.childDone || (watch.childDone = {});
+  let k = String(cellKey);
+  if (!(k in cd) && Object.keys(cd).length >= ORE_WATCH.GATE_LABEL_MAX) k = "other";
+  cd[k] = (cd[k] || 0) + 1;
+  return cd[k];
+}
+// v0.5.382 (VIS-B382-1, MISMATCH-DROP-DETAIL-01): tickWork の型照合 drop の内訳。kind: "self" | "child" | "read_fail"。
+// watch.mismatch は初めて起きた時だけ作る (起きていない時はスナップショットの形を変えない)
+export function noteWorkMismatch(watch, kind) {
+  if (!watch) return;
+  const m = watch.mismatch || (watch.mismatch = { self: 0, child: 0, readFail: 0 });
+  if (kind === "self") m.self++; else if (kind === "child") m.child++; else m.readFail++;
+}
+// v0.5.382 (STALL-PROGRESS-01): 停滞判定へ取り込む作業進捗。breaks = 目標期間中の身体破壊完了の増分 (子作業の完了も載る) / digs = ゲートの dig 回答の累計 / left = 目標を対象とする作業の残り (無ければ null)
+export function oreProgressOf(watch, bodyStats, work) {
+  if (!watch) return { breaks: 0, digs: 0, left: null };
+  const breaks = bodyBreakDelta(watch.bodyBase, bodyStats).breakDone || 0;
+  const digs = (watch.gateWhy && watch.gateWhy.dig) || 0;
+  const left = work && workTargetsGoal(watch, work) && Number.isFinite(work.left) ? work.left : null;
+  return { breaks, digs, left };
+}
+// 進捗が前進したか。prev が無ければ false (初期化は進捗と数えない)
+export function oreProgressAdvanced(prev, cur) {
+  if (!prev || !cur) return false;
+  return cur.breaks > prev.breaks || cur.digs > prev.digs || (prev.left != null && cur.left != null && cur.left < prev.left);
 }
 export function noteWorkRun(watch) { if (watch) watch.runs++; }
 // r.bodyActionStats の goal 期間中の増分 (0 は省く)
@@ -102,6 +138,9 @@ export function oreWatchSnapshot(watch, { work = null, bodyStats = null, distNow
     bodyBreak: bodyBreakDelta(watch.bodyBase, bodyStats),
     distMin: r1(distMin), distNow: r1(distNow), tickWorkRuns: watch.runs, ageMs: Math.max(0, Math.round(now - (watch.since || now))),
     ...(watch.legDeferred ? { legDeferred: watch.legDeferred } : {}),
+    ...(watch.mismatch ? { mismatch: { ...watch.mismatch } } : {}),
+    ...(watch.digFirst && Object.keys(watch.digFirst).length ? { digFirst: { ...watch.digFirst } } : {}),
+    ...(watch.childDone && Object.keys(watch.childDone).length ? { childDone: { ...watch.childDone } } : {}),
     ...(watch.preReach ? { preReach: { defers: watch.preReach.defers, holds: watch.preReach.holds, drops: watch.preReach.drops || 0, why: { ...watch.preReach.why }, noDig: Object.keys(bodyBreakDelta(watch.bodyBase, bodyStats)).length === 0 ? 1 : 0 } } : {}),
   };
 }
@@ -184,4 +223,53 @@ export function stickyOreDecision({ cur = null, next = null, held = null, curSki
   if (next.kind === "ore" && ck === nk) return { keep: false, replace: null };
   if (next.kind === "ore" && !curSkipped && curWanted && (held === "running" || held === "arrived" || held === "reapproach")) return { keep: true, why: held };
   return { keep: false, replace: hadRequest ? { reason: "goal_changed", from: ck, to: nk, state: held || null } : null };
+}
+
+// ---- v0.5.382 COLLECT-ONCE-01: 回収済みセルの台帳 (collect の冪等性) ----
+// 異常: s381-b c11 で cave:collect が 114 件 (全て via=work) 連番で出た。collect の消費 (caveTakeCollect) は事実を 1 回で捨てるが、
+// 「このセルは回収済み」という記録がどこにも残らず、観測空間が古い鉱石の信念を持ち続けるセルが再び目標化され、同じ回収が繰り返し数えられた。
+// 台帳: キー = oreCellKey 形式、値 = { typeId, at, blocked }。実行時のみ (永続化しない)。時間期限は持たない。件数上限だけ (暴走防止、古い順)。
+// 解除は「記録より後に、そのセルが鉱石として新しく観測された」時だけ (releaseObservedCells)。古い信念の残存は解除条件にならない。
+export const COLLECT_LEDGER_MAX = 256;
+export function createCollectLedger() { return { cells: {}, order: [] }; }
+export function noteCollectedCell(ledger, cell, typeId = null, at = 0) {
+  const k = oreCellKey(cell); if (!ledger || !k) return null;
+  if (!ledger.cells[k]) ledger.order.push(k);
+  const e = { typeId: typeId || null, at, blocked: 0 };
+  ledger.cells[k] = e;
+  while (ledger.order.length > COLLECT_LEDGER_MAX) { const old = ledger.order.shift(); delete ledger.cells[old]; }
+  return e;
+}
+// 台帳にあるセルなら記録 (e) を返す。無ければ null
+export function collectBlockedByLedger(ledger, cell) {
+  const k = oreCellKey(cell); return ledger && k && ledger.cells[k] ? ledger.cells[k] : null;
+}
+// 再発火を遮断した事実を数える。そのセルで初めてなら first:true (EV は初回だけ)
+export function noteCollectBlocked(ledger, cell) {
+  const e = collectBlockedByLedger(ledger, cell); if (!e) return null;
+  e.blocked++; return { first: e.blocked === 1, blocked: e.blocked, typeId: e.typeId };
+}
+// 目標選択へ合成する skip ({key:true})。台帳が空なら null (余計な確保をしない)
+export function collectedSkip(ledger) {
+  if (!ledger || !ledger.order.length) return null;
+  const out = {}; for (const k of ledger.order) out[k] = true; return out;
+}
+// 解除: readRec(x,y,z) は観測空間の記録 ({state, typeId, lastConfirmedAt}) を返す。「記録時刻より新しく、鉱石として OBSERVED」のセルだけ外す。
+// 記録が古いまま残っている (= 新しい観測が無い) セル、UNKNOWN、非鉱石は外さない。戻り値: 外したセルキーの配列
+export function releaseObservedCells(ledger, readRec, isOre) {
+  const out = []; if (!ledger || !ledger.order.length) return out;
+  for (const k of [...ledger.order]) {
+    const e = ledger.cells[k]; if (!e) continue;
+    const [x, y, z] = k.split(",").map(Number); let rec = null; try { rec = readRec(x, y, z); } catch {}
+    if (rec && rec.state === "OBSERVED" && typeof rec.typeId === "string" && isOre(rec.typeId) && Number.isFinite(rec.lastConfirmedAt) && rec.lastConfirmedAt > e.at) { delete ledger.cells[k]; out.push(k); }
+  }
+  if (out.length) ledger.order = ledger.order.filter((k) => ledger.cells[k]);
+  return out;
+}
+// 解除 (旧経路版): 観測空間を持たない旧経路は、再走査の found.ores が今まさに読んだ鉱石 (現在の観測) だけで外す
+export function releaseByFreshOres(ledger, ores) {
+  const out = []; if (!ledger || !ledger.order.length || !Array.isArray(ores)) return out;
+  for (const o of ores) { const k = oreCellKey(o); if (k && ledger.cells[k]) { delete ledger.cells[k]; out.push(k); } }
+  if (out.length) ledger.order = ledger.order.filter((k) => ledger.cells[k]);
+  return out;
 }
