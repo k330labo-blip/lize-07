@@ -1,4 +1,4 @@
-import { GatherSession, GatherSupervisor, endGatherOrder as endGatherSession, ownsGatherLeg } from "./gather_session.js"; import { createWorldPersist, mirrorWorldShards, writeBotShards } from "./persist_world.js"; import { createEventLog } from "./event_log.js"; import { savedValueMatches, remainingSavedItem } from "./recall_math.js"; import { createPerceptionShadow } from "./perception_shadow.js"; import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
+import { GatherSession, GatherSupervisor, endGatherOrder as endGatherSession, ownsGatherLeg } from "./gather_session.js"; import { gatherOrderLeg, recoveryHoldDecision, recoveryResumeReady } from "./recovery_hold_math.js"; import { createWorldPersist, mirrorWorldShards, writeBotShards } from "./persist_world.js"; import { createEventLog } from "./event_log.js"; import { savedValueMatches, remainingSavedItem } from "./recall_math.js"; import { createPerceptionShadow } from "./perception_shadow.js"; import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
 // 脳: brain/all.js の意思決定表を10tickごとに評価し、移動と発話を別レイヤーで実行する
 // v0.4.x: 指示ミッション・長期自律タスク（分解＋技術ツリー＋ブランチマイニング）・飛行・建築・工場設計・装備・会話調停を統合
 // 永続化: エンティティDP（持ち主/モード/拠点/好感度/累計/注文/ミッション）とワールドDP（死亡地点/回収時の所持品）
@@ -1499,7 +1499,7 @@ function tickWork(bot, owner, r, ctx) {
   try { if ((w.gateVia || "work") === "work" && lavaNear(bot.dimension, w.loc)) { r.lastLavaGuard = { ...w.loc, at: Date.now(), via: "work" }; r.lastDigHold = { why: "lava_adjacent", loc: { ...w.loc }, at: Date.now() }; try { if (!r.workBan) r.workBan = createWorkBanState(); const bt = w.main || w; recordWorkBan(r.workBan, bt.loc || bt, bt.typeId, Date.now(), 120000); pruneWorkBans(r.workBan, Date.now()); } catch {} noteFail(bot, "work:lava_adjacent", new Error(`${w.loc.x},${w.loc.y},${w.loc.z}`)); r.work = null; r.workHoldLeg = null; return false; } } catch {}
   let gate = null;
   try { gate = evaluateDig(digBlockAt(bot), eye, w.loc, { reach: WORK_REACH, feetCell: { x: Math.floor(bot.location.x), y: Math.floor(bot.location.y), z: Math.floor(bot.location.z) }, via: w.gateVia || "work" }); } catch { gate = { action: "hold", why: "gate_error" }; } // 要望バッチA GAP-1 (cycle0821): ゲート例外時は fail-closed (距離のみで掘らない)
-  try { noteOreWorkGate(r, w, gate); } catch {} if (gate?.action === "hold" && gate.why === "self_support" && w.gateVia !== "tunnel" && w.main && (w.main.loc.x !== w.loc.x || w.main.loc.y !== w.loc.y || w.main.loc.z !== w.loc.z) && restoreWorkToMain(bot, r, w, Date.now())) return true; // SUPPORT-RESTORE-01 (v0.5.372, F1): 作業対象が自分の支持セルになったら主対象へ戻す (miningStand 拦截より手前で処理し、approach の形で永久化させない)
+  try { noteOreWorkGate(r, w, gate, bot.location); } catch {}if (gate?.action === "hold" && gate.why === "self_support" && w.gateVia !== "tunnel" && w.main && (w.main.loc.x !== w.loc.x || w.main.loc.y !== w.loc.y || w.main.loc.z !== w.loc.z) && restoreWorkToMain(bot, r, w, Date.now())) return true; // SUPPORT-RESTORE-01 (v0.5.372, F1): 作業対象が自分の支持セルになったら主対象へ戻す (miningStand 拦截より手前で処理し、approach の形で永久化させない)
   if (gate?.action !== "dig" && gate?.action !== "dig_first" && w.gateVia !== "tunnel" && typeof resolveWoodHold === "function" && resolveWoodHold(bot, owner, r, w)) return true; if (gate?.action !== "dig" && w.gateVia !== "tunnel") { const stand = miningStand(bot, r, w); if (stand && dist(bot.location, stand) > 0.35) { r.target = stand; r.lastDigHold = { why: "approach", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "approach")) { r.work = null; r.workHoldLeg = null; return false; } return true; } } if (!gate) { r.lastDigHold = { why: "gate_error", loc: { ...w.loc }, at: Date.now() }; if (!noteWorkHold(bot, r, w, "gate_error")) { r.work = null; r.workHoldLeg = null; return false; } return true; }
   else if (gate.action === "hold") {
     // cycle0922 キュー0残件: 1マス縦穴では横の立ち位置が無く、via=work の self_support が永久 hold になり
@@ -9220,7 +9220,7 @@ function tickAnimState(bot, r) {
 
 // CAVE-EXPLORE-01 + REACH-ASSIST-01 (v0.5.336): 洞窟に出たら探索する / 目標に届かない時の行動を一本化する。
 // 判断は cave_explore.js / reach_assist.js (純粋)。ここは見えているセルの読み取り・実行・記録だけ。記録は全部 noteFail の "cave:*" / "reach:*"。
-import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE, caveEntryDeferDecision, selectCompartmentByAnchor, cavePortalGoalDue, caveGiveUpAbortDue, caveDirectOres, caveMergeDirectOres, caveDiscoverDriveDue, caveCollectFactFor, caveCollectCheck } from "./cave_explore.js"; import { ORE_WATCH, oreCellKey, createOreWatch, workTargetsGoal, noteWorkStart, noteWorkDrop, noteLegDefer, noteWorkGate, noteWorkRun, oreWatchSnapshot, oreCluster, createUnreachLedger, unreachBasis, recordUnreach, activeUnreach, mergeSkip, stickyOreDecision, notePreReach, oreProgressOf, oreProgressAdvanced, noteWorkMismatch, noteChildBreakDone, createCollectLedger, noteCollectedCell, collectBlockedByLedger, noteCollectBlocked, collectedSkip, releaseObservedCells, releaseByFreshOres } from "./cave_ore_watch_math.js"; import { ESCALATE, createEscalateState, noteAttempt as escNoteAttempt, evalProgress as escEvalProgress, escalateDecision, markFired as escMarkFired, isSafetyKey as escIsSafetyKey, consumeAttempts as escConsume, shouldNoteSkip as escShouldNoteSkip } from "./session_escalate.js"; import { createSelfDug, noteSelfDugCell, selfDugCompartment, SELFDUG } from "./cave_selfdug_math.js"; // v0.5.380: VIS-380 / ORE-RESTART-LOOP-01 / ORE-STICKY-01 / ORE-CLUSTER-01 / ORE-UNREACH-AGG-01 の純粋核
+import { CAVE, detectCave, decideEnter, caveLimits, nextGoal, notePath, torchCraftPlan, isOreId, detectCaveObserved, caveCompletion, nextGoalObserved, detectCaveClassified, selectCompartment, caveTargetInCompartment, caveEntryHoldDecision, caveExhaustGraceDue, CAVE_EPISODE_GRACE, caveEntryDeferDecision, selectCompartmentByAnchor, cavePortalGoalDue, caveGiveUpAbortDue, caveDirectOres, caveMergeDirectOres, caveDiscoverDriveDue, caveCollectFactFor, caveCollectCheck } from "./cave_explore.js"; import { ORE_WATCH, oreCellKey, createOreWatch, workTargetsGoal, noteWorkStart, noteWorkDrop, noteLegDefer, noteWorkGate, noteWorkRun, oreWatchSnapshot, oreCluster, createUnreachLedger, unreachBasis, recordUnreach, activeUnreach, mergeSkip, stickyOreDecision, notePreReach, oreProgressOf, oreProgressAdvanced, noteWorkMismatch, noteChildBreakDone, noteWorkGateSupport, createCollectLedger, noteCollectedCell, collectBlockedByLedger, noteCollectBlocked, collectedSkip, releaseObservedCells, releaseByFreshOres } from "./cave_ore_watch_math.js"; import { ESCALATE, createEscalateState, noteAttempt as escNoteAttempt, evalProgress as escEvalProgress, escalateDecision, markFired as escMarkFired, isSafetyKey as escIsSafetyKey, consumeAttempts as escConsume, shouldNoteSkip as escShouldNoteSkip } from "./session_escalate.js"; import { createSelfDug, noteSelfDugCell, selfDugCompartment, SELFDUG } from "./cave_selfdug_math.js"; // v0.5.380: VIS-380 / ORE-RESTART-LOOP-01 / ORE-STICKY-01 / ORE-CLUSTER-01 / ORE-UNREACH-AGG-01 の純粋核
 import { createRoute as caveCreateRoute, noteStep as caveNoteStep, nextReturn as caveNextReturn, arriveReturn as caveArriveReturn, failReturnEdge as caveFailReturnEdge, routeKey as caveRouteKey } from "./cave_route_math.js";
 import { REACH, diagnoseReach, noteReachProgress, PILLAR_BLOCKS } from "./reach_assist.js";
 import { noteWorkProgress } from "./work_stall_math.js";
@@ -12214,7 +12214,7 @@ function consumeRecoveryTerminal(bot, owner, r) {
   const result = r.recoveryTerminal;
   if (!result) return false;
   r.recoveryTerminal = null; if (!result.task && !result.mission && r.recoveryHandoff?.reason===result.reason) { noteFail(bot,"mission:recovery_notice",new Error(`reason=${result.reason} ownerResolved=${!!owner} suppressed`)); return false; }
-  if (result.mission !== r.mission || result.task !== r.longtask) return false; if (typeof isOwnedGather === "function" && isOwnedGather(r) && result.reason !== "resume") { suspendGather(bot,owner,r,"safety","safe"); return true; }
+  if (result.mission !== r.mission || result.task !== r.longtask) return false; if (typeof isOwnedGather === "function" && isOwnedGather(r) && !r.gather?.active?.memory?.recoveryHold && result.reason !== "resume") { suspendGather(bot,owner,r,"safety","safe"); return true; }
   r.excWalk = null;
   r.tunnelExiting = false;
   r.moveAct = null;
@@ -12222,8 +12222,8 @@ function consumeRecoveryTerminal(bot, owner, r) {
     r.liquidSince = null;
     r.headWetSince = 0; r.target = null; r.simMove = null; r.excavationMove = null;
   } else {
-    if (r.longtask) abortLongTask(bot, owner, r);
-    if (r.mission) cancelMission(bot, owner, r, true);
+    const held = typeof recoveryHoldTry === "function" && recoveryHoldTry(bot, owner, r, result); if (!held && r.longtask) abortLongTask(bot, owner, r); // RESUME-HELD-01 (v0.5.386): 未所有の採取注文は破棄せず保留へ
+    if (!held && r.mission) cancelMission(bot, owner, r, true);
     r.returnLatch = null;
     r.mineLeg = null; r.tunnelPath = []; r.tunnelExitHold = null; r.liquidEscape = null; r.liquidRecovery = null; r.excavationMove = null;
     r.work = null;
@@ -13409,7 +13409,7 @@ function gatherTaskHeld(r) {
   return !!s&&s.status==='suspended'&&(!s.suspension?.automatic||s.suspension.reason==='safety');
 }
 function tickGatherSupervisor(bot,owner,r,ctx) {
-  restoreGather(bot,r);const g=r.gather;if(g.quarantined)return;
+  restoreGather(bot,r);const g=r.gather;if(g.quarantined)return;if(typeof recoveryHoldDrive==="function")recoveryHoldDrive(bot,owner,r,ctx); // RESUME-HELD-01 (v0.5.386)
   const task=r.longtask||r.mission;
   const step=r.mission?.steps?.[r.mission.currentStep];
   const leg=r.longtask?.legs?.[r.longtask.legIdx] || (step?.type==='gather_block'?{type:'gather',item:step.target,need:step.need}:null) || r.mineLeg; const escArmed=typeof escalateTick==="function"&&escalateTick(bot,owner,r,ctx,leg,g)==="armed"; // SESSION-ESCALATE-01 (v0.5.383): 毎回進捗を評価する (セッションが無い間だけ有効)
@@ -13453,7 +13453,7 @@ function tickGatherSupervisor(bot,owner,r,ctx) {
       s.handoffSerial=(s.handoffSerial||0)+1;s.resumeRequested=false;
       if(!r.mineLeg&&s.memory?.leg)r.mineLeg={...s.memory.leg};
       if(r.mission?.gatherOrderId===s.orderId){r.mission.status='active';r.mission.suspendReason=null;}
-      claimGatherState(bot,r,s);saveGather(bot,r);
+      if(s.memory?.recoveryHold&&typeof releaseRecoveryCarrier==="function"){releaseRecoveryCarrier(bot,r);return;}claimGatherState(bot,r,s);saveGather(bot,r);
     }
   }
   if(s.status==='active'&&(s.strategy===0||s.strategy===2)){try{caveDiscoverDrive(bot,owner,r,s);}catch{}} // DISCOVER-ALWAYS-01 (v0.5.379): 採取セッション活動中・洞窟戦略の間は、leg の占有に依らず発見評価を RESCAN 間隔で駆動する (読み取り専用・deferEntry)
@@ -13812,7 +13812,7 @@ function noteOreWorkStart(r, cell, main) {
   if (noteWorkStart(w, { cell, main }, now)) { try { eventLog.ev("work:restart_loop", { cell: w.key, typeId: w.typeId, starts: w.cellStarts, max: ORE_WATCH.RESTART_LOOP_MAX, ageMs: now - w.since }); } catch {} }
 }
 function noteOreWorkDrop(r, work, why) { const w = caveOreWatchOf(r); if (w && workTargetsGoal(w, work)) noteWorkDrop(w, why); }
-function noteOreWorkGate(r, work, gate) { const w = caveOreWatchOf(r); if (w && workTargetsGoal(w, work)) noteWorkGate(w, gate); }
+function noteOreWorkGate(r, work, gate, pos) { const w = caveOreWatchOf(r); if (w && workTargetsGoal(w, work)) { noteWorkGate(w, gate); if (gate?.action === "hold" && gate.why === "self_support" && typeof noteOreWorkSupport === "function") noteOreWorkSupport(r, w, work, pos); } } // VIS-386(b)
 function noteOreWorkRun(r, work) { const w = caveOreWatchOf(r); if (w && workTargetsGoal(w, work)) noteWorkRun(w); }
 
 // 降格イベント (cave:skip) に載せるフィールド。降格の瞬間だけ作る (毎 tick は出さない)。
@@ -14511,3 +14511,95 @@ function caveLegacyExhaustedSkip(bot, r, now) {
 }
 function caveLegacyRecord(bot, r) { try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(r.cave.entry, bot.dimension.id, { source: "event" }); } catch {} }
 function caveLegacyExhaust(bot, st) { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, bot.dimension.id, st.found || 0); } catch {} }
+
+// ===== v0.5.386: RESUME-HELD-01 / VIS-386 =====
+// 根拠と判断点は PATCH_v0.5.386_README.md。分類と再開条件の純粋核は recovery_hold_math.js。
+// 水場などの退避終端で、採取セッション未所有の採取注文を破棄せず held スロットへ退避し、安全と接地が揃ったら戻す。
+// セッションは注文の運び役 (memory.recoveryHold を持つ) で、再開が成立したら解放して注文を通常のミッション層へ返す。
+// 解放しないと次の終端が所有済みの保護経路に入り、再開回数の上限が効かなくなる。
+function recoveryHoldTry(bot, owner, r, result) {
+  const g = r.gather; if (!g || g.quarantined) return false;
+  releaseRecoveryCarrier(bot, r); // 活性化前の運び役が残っていれば畳んでから数え直す
+  const task = r.longtask || r.mission, leg = gatherOrderLeg(r.longtask, r.mission);
+  const resumes = Math.max(r.longtask?.recoveryHoldCount || 0, r.mission?.recoveryHoldCount || 0);
+  const d = recoveryHoldDecision({ reason: result.reason, leg, resumes, slotsFree: !g.active && !g.held });
+  if (d.action !== "hold") {
+    if (d.why === "cap") noteFail(bot, "mission:recovery_hold_exhausted", new Error(`reason=${result.reason} resumes=${resumes} item=${leg.item}`));
+    else if (d.why === "slot") noteFail(bot, "mission:recovery_hold_skip", new Error(`why=slot reason=${result.reason} item=${leg.item}`));
+    return false;
+  }
+  // 失敗した水場 ingress は、後段で退避状態が消える前に捕捉する (無ければ null)
+  const from = r.liquidRecovery?.origin || r.waterExit?.origin, goal = r.liquidRecovery?.toward || r.waterExit?.toward;
+  const ingressFrom = from ? liquidEscapeKey(from) : null, ingressGoal = goal ? liquidEscapeKey(goal) : null;
+  const legObj = r.longtask ? r.longtask.legs[r.longtask.legIdx ?? 0] : { type: "gather", item: leg.item, need: leg.need };
+  const taskId = task.gatherTaskId || `${bot.id}:gather:${Date.now()}:${++gatherSerial}`;
+  task.gatherTaskId = taskId;
+  const legId = legObj.gatherLegId || `${taskId}:leg:${r.longtask?.legIdx ?? r.mission?.currentStep ?? 0}`;
+  const s = new GatherSession({ orderId: `${legId}:order`, taskId, legId, dimension: bot.dimension.id, item: leg.item, need: leg.need, emit: (key, fields) => gatherEmit(bot, r, key, fields) });
+  if (r.longtask) { legObj.gatherLegId = legId; legObj.gatherOrderId = s.orderId; }
+  g.active = s; s.leg = legObj; claimGatherState(bot, r, s);
+  s.memory = { ...(s.memory || {}), recoveryHold: { count: resumes + 1, reason: result.reason, at: Date.now(), ingressFrom, ingressGoal } };
+  s.savedOrder = { mission: r.mission, longtask: r.longtask };
+  if (r.longtask) r.longtask.recoveryHoldCount = resumes + 1;
+  if (r.mission) r.mission.recoveryHoldCount = resumes + 1;
+  if (!suspendGather(bot, owner, r, "safety", "safe")) {
+    releaseRecoveryCarrier(bot, r);
+    noteFail(bot, "mission:recovery_hold_skip", new Error(`why=save reason=${result.reason} item=${leg.item}`));
+    return false;
+  }
+  g.held = g.active; g.active = null;
+  r.mission = null; r.longtask = null; r.ltLegActive = false; r.spiral = null;
+  // cancelMission が畳むものと同じ範囲。保留注文は session.attachments に写っており、再開で戻る
+  clearPlanRecords(r); clearPendingCondition(bot, r); clearPendingTool(bot, r); clearPendingGearSet(bot, r);
+  r.workHoldLeg = null; r.workChain = null; r.dialogRetreat = null; r.dialogDraft = null; r.tunnel = null; r.d2Anchor = null;
+  persistMission(bot, r, true); dps(bot, "cb_order", ""); saveLongTask(bot, r); saveGather(bot, r);
+  noteFail(bot, "mission:recovery_hold", new Error(`reason=${result.reason} resumes=${resumes + 1} item=${leg.item}`));
+  return true;
+}
+// 運び役のセッションを終端記録なしで外す (注文は終わっていないので tombstone を作らない)
+function releaseRecoveryCarrier(bot, r) {
+  const g = r.gather, s = g?.active;
+  if (!s?.memory?.recoveryHold) return false;
+  for (const key of Object.keys(g.pendingOwners || {})) if (g.pendingOwners[key] === s.orderId) delete g.pendingOwners[key];
+  if (r.mission?.gatherOrderId === s.orderId) { delete r.mission.gatherOrderId; persistMission(bot, r, true); }
+  let legs = false;
+  for (const l of r.longtask?.legs || []) if (l?.gatherOrderId === s.orderId) { delete l.gatherOrderId; legs = true; }
+  if (legs) saveLongTask(bot, r);
+  g.active = null; saveGather(bot, r);
+  return true;
+}
+// tickGatherSupervisor から毎回呼ぶ (restoreGather の後・セッション生成の前)
+function recoveryHoldDrive(bot, owner, r, ctx) {
+  const g = r.gather, c = g.active;
+  if (c?.memory?.recoveryHold) {
+    // 活性化の根拠 (同じ対象の gather_block の観測) が得られない形になった運び役は外し、既存の出口へ返す
+    const m = r.mission, st = m?.steps?.[m.currentStep];
+    if (c.status !== "suspended" || !m || m.status === "suspended" || st?.type !== "gather_block" || st.target !== c.item) releaseRecoveryCarrier(bot, r);
+    return false;
+  }
+  const h = g.held, memo = h?.memory?.recoveryHold;
+  if (c || !memo || r.mission || r.longtask || h.dimension !== bot.dimension.id) return false;
+  if (!recoveryResumeReady({ grounded: recoveryFooting(bot.dimension, cellOfLiquidEscape(bot.location)) && r.body?.sim?.isOnGround === true, hpKnown: ctx.x?.hpKnown, hpPct: ctx.self?.hpPct, dangerDist: ctx.danger?.safetyNearestDist, ownerPresent: !!ctx.owner?.present })) return false;
+  if (!resumeGatherOrder(bot, owner, r)) return false;
+  r.ltLegActive = !!(r.longtask && r.mission); r.recoveryStatus = null;
+  persistMission(bot, r, true); saveLongTask(bot, r);
+  if (r.pendingAfterTool) savePendingTool(bot, r);
+  if (r.pendingGearSet) savePendingGearSet(bot, r);
+  if (r.pendingConditionOrder) setPendingCondition(bot, r, r.pendingConditionOrder);
+  seedRecoveryIngress(bot, r, memo);
+  noteFail(bot, "mission:recovery_hold_resume", new Error(`resumes=${memo.count} item=${h.item} reason=${memo.reason}`));
+  return true;
+}
+// 失敗した水場 ingress を、復元した leg の却下済み経路へ足す (rejectedLiquidIngress と同じキー形式)
+function seedRecoveryIngress(bot, r, memo) {
+  if (!memo.ingressFrom || !memo.ingressGoal) return;
+  const leg = r.longtask?.legs?.[r.longtask.legIdx] || r.mission; if (!leg) return;
+  if (r.liquidIngress?.leg !== leg || r.liquidIngress?.dim !== bot.dimension.id) r.liquidIngress = { leg, dim: bot.dimension.id, failed: new Set() };
+  r.liquidIngress.failed.add(`${memo.ingressFrom}>${memo.ingressGoal}`);
+}
+// VIS-386(b): self_support の hold の内訳 (記録のみ。判定・累積・restore は変えない)
+function noteOreWorkSupport(r, watch, work, pos) {
+  const main = work.main?.loc || work.loc, sr = r.supportRestore;
+  const used = sr && sr.key === `${main.x},${main.y},${main.z}` && Date.now() - sr.at < SUPPORT_RESTORE_WINDOW_MS ? sr.n : 0;
+  noteWorkGateSupport(watch, { kind: work.main ? "child" : "main", cell: work.loc, feet: pos || null, restoreLeft: SUPPORT_RESTORE_MAX - used });
+}

@@ -119,15 +119,23 @@ export function deferLedgerKey(ledger, key) {
   for (const k of Object.keys(ledger)) if (caveDeferSameKey(k, key)) return k;
   return null;
 }
+// DEFER-KEY-FOLLOW-01 (v0.5.386): 近傍一致したエントリは現在のキーへ付け替える (最初のキーに固定すると、錨が NEAR を超えて
+// 少しずつ動いた時に使い切りを見失う)。caps / defers / at は保持。付け替え先が既にあれば合体させず据え置く。firstKey は観測専用
+function followDeferKey(ledger, from, to) {
+  if (from === to || ledger[to]) return from;
+  const e = ledger[from]; e.firstKey ??= from; ledger[to] = e; delete ledger[from];
+  return to;
+}
 export function deferSpent(ledger, key, now) {
   if (!key || !ledger) return false;
-  const lk = deferLedgerKey(ledger, key); if (lk == null) return false; const e = ledger[lk]; key = lk;
-  if (now - (e.at || 0) > CAVE_APPROACH.DEFER_LEDGER_TTL_MS) { delete ledger[key]; return false; }
+  const lk = deferLedgerKey(ledger, key); if (lk == null) return false; const e = ledger[lk];
+  if (now - (e.at || 0) > CAVE_APPROACH.DEFER_LEDGER_TTL_MS) { delete ledger[lk]; return false; }
+  followDeferKey(ledger, lk, key);
   return (e.caps || 0) >= CAVE_APPROACH.DEFER_MAX_CAPS;
 }
 export function noteDeferCap(ledger, key, count, now) {
   if (!key || !ledger) return null;
-  const lk = deferLedgerKey(ledger, key); const e = ledger[lk != null ? lk : key] || (ledger[key] = { caps: 0, defers: 0, at: now });
+  let lk = deferLedgerKey(ledger, key); if (lk != null) lk = followDeferKey(ledger, lk, key); const e = ledger[lk != null ? lk : key] || (ledger[key] = { caps: 0, defers: 0, at: now });
   e.caps++; e.defers += count || 0; e.at = now; return e;
 }
 // 保留の判定: 台帳が使い切りなら保留しない (spent)。そうでなければ 376 の判定をそのまま使う。cap に当たったら台帳へ積む

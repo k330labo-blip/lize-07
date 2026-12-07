@@ -89,6 +89,13 @@ const CLIMB_RE = /^minecraft:(ladder|vine|weeping_vines|twisting_vines|cave_vine
 const UNBREAKABLE_RE = /bedrock|barrier|command_block|end_portal|nether_portal|end_gateway|structure_block|structure_void|reinforced_deepslate|jigsaw|light_block|obsidian$/;
 const GRAVITY_RE = /^minecraft:(sand|red_sand|gravel|suspicious_sand|suspicious_gravel|anvil|dragon_egg)$|concrete_powder$/;
 const ARTIFICIAL_RE = /chest|barrel|furnace|smoker|crafting_table|_bed$|^minecraft:bed$|_door$|trapdoor|bookshelf|_planks$|glass|fence|_stairs|_slab|ladder|torch|_sign$|lantern|rail|beacon|spawner|anvil|enchanting_table|brewing_stand|hopper|dropper|dispenser|piston|observer|lectern|loom|cauldron|jukebox|note_block|campfire|tnt|redstone|lever|button|pressure_plate|_wool$|concrete|terracotta|brick|shulker|respawn_anchor|lodestone|bell|flower_pot|banner|composter|grindstone|stonecutter|smithing_table|cartography_table|fletching_table|conduit|end_rod|chain$|scaffolding/;
+// VIS-386 (v0.5.386): 採用した経路の指紋 (観測のみ)。method / from / to / breaks / place の正準文字列を FNV-1a にかける。
+const planCell = (c) => (c ? keyOf(c.x, c.y, c.z) : "-");
+export function planFingerprint(steps) {
+  return hash32((steps || []).map((e) => [e.method, planCell(e.from), planCell(e.to), (e.breaks || []).map(planCell).join("+"), planCell(e.place)].join("|")).join(";"));
+}
+// 経路の最終 step の到達セルキー (steps が空なら null)
+export function planStance(steps) { const last = steps && steps[steps.length - 1]; return last && last.to ? planCell(last.to) : null; }
 export const isArtificialId = (id) => ARTIFICIAL_RE.test(String(id || ""));
 const UNSAFE_FLOOR_RE = /magma|campfire|powder_snow|sweet_berry|cactus|fire$|wither_rose|cobweb/;
 

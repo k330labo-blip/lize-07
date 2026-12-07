@@ -23,7 +23,7 @@
 
 import {
   APPROACH, makeCfg, STATUS, RETRY_CONDITION, keyOf, feetCellOf, makeReader, nodeInfo, arrivalCheck, targetPoint, targetKeyOf, capKeyOf, failKey,
-  createSearch, diagnose, firstUnknownPrefix, stanceCandidates,
+  createSearch, diagnose, firstUnknownPrefix, stanceCandidates, planFingerprint, planStance,
 } from "./approach_math.js";
 
 export { APPROACH, makeCfg, STATUS, BLOCKED_REASONS, WAITING_REASONS, RETRY_CONDITION } from "./approach_math.js";
@@ -207,7 +207,7 @@ export function createApproach(hooks = {}) {
     a.plan = { kind, steps, ...extra }; a.settled = false; a.ops = buildOps(steps); a.opIdx = 0; a.opState = null; a.needPlan = false; a.observeWait = null;
     const methods = {}; for (const e of steps) methods[e.method] = (methods[e.method] || 0) + 1;
     for (const m of Object.keys(methods)) a.attempted.add(m);
-    evOut(r, "remedy", a.req.ownerId, { requestId: a.req.requestId, via: Object.keys(methods).join("+") || "none", kind, steps: steps.length, methods: JSON.stringify(methods), target: a.tk, cost: extra.cost != null ? round1(extra.cost) : null, changes: extra.changes ?? null });
+    evOut(r, "remedy", a.req.ownerId, { requestId: a.req.requestId, via: Object.keys(methods).join("+") || "none", kind, steps: steps.length, methods: JSON.stringify(methods), target: a.tk, cost: extra.cost != null ? round1(extra.cost) : null, changes: extra.changes ?? null, stance: planStance(steps), plan: planFingerprint(steps) });
   }
   // 探索が終わったときの結論。戻り値: null (計画を採用した) | 終端/待ちの結果
   function concludeSearch(r, s, a, ctx, R) {

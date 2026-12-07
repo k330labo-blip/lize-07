@@ -86,6 +86,17 @@ export function noteWorkGate(watch, gate) {
     df[ck] = (df[ck] || 0) + 1;
   }
 }
+// v0.5.386 (VIS-386): hold:self_support の内訳 (lazy)。kind = "main" | "child"、cell = 作業セル、feet = ゲート評価時の足元、
+// restoreLeft = その時点の主対象への戻し予算の残り (最小値を保持)。pairs の異なるキーは GATE_LABEL_MAX まで、超過は "other"
+export function noteWorkGateSupport(watch, { kind = "main", cell = null, feet = null, restoreLeft = null } = {}) {
+  if (!watch) return;
+  const s = watch.support || (watch.support = { byKind: { main: 0, child: 0 }, pairs: {}, restoreLeft: null });
+  s.byKind[kind === "child" ? "child" : "main"]++;
+  let k = `${oreCellKey(cell)}>${oreCellKey(feet)}`;
+  if (!(k in s.pairs) && Object.keys(s.pairs).length >= ORE_WATCH.GATE_LABEL_MAX) k = "other";
+  s.pairs[k] = (s.pairs[k] || 0) + 1;
+  if (Number.isFinite(restoreLeft)) s.restoreLeft = s.restoreLeft == null ? restoreLeft : Math.min(s.restoreLeft, restoreLeft);
+}
 // v0.5.382 (VIS-B382-2): dig_first 子作業のセルの破壊完了を数える (lazy)
 export function noteChildBreakDone(watch, cellKey) {
   if (!watch || !cellKey) return 0;
@@ -138,6 +149,7 @@ export function oreWatchSnapshot(watch, { work = null, bodyStats = null, distNow
     bodyBreak: bodyBreakDelta(watch.bodyBase, bodyStats),
     distMin: r1(distMin), distNow: r1(distNow), tickWorkRuns: watch.runs, ageMs: Math.max(0, Math.round(now - (watch.since || now))),
     ...(watch.legDeferred ? { legDeferred: watch.legDeferred } : {}),
+    ...(watch.support ? { support: { byKind: { ...watch.support.byKind }, pairs: { ...watch.support.pairs }, restoreLeft: watch.support.restoreLeft } } : {}),
     ...(watch.mismatch ? { mismatch: { ...watch.mismatch } } : {}),
     ...(watch.digFirst && Object.keys(watch.digFirst).length ? { digFirst: { ...watch.digFirst } } : {}),
     ...(watch.childDone && Object.keys(watch.childDone).length ? { childDone: { ...watch.childDone } } : {}),
