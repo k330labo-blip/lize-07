@@ -33,6 +33,16 @@ export function recoveryHoldDecision({ reason = null, owned = false, leg = null,
 
 // 保留から自動再開してよいか。supervisor の 'safe' (HP 既知・50% 以上・危険距離 6 以上) に、
 // 乾いた足場への接地と所有者の present を足したもの。読めない値は不成立 (fail-closed)。
-export function recoveryResumeReady({ grounded = false, hpKnown = false, hpPct = null, dangerDist = null, ownerPresent = false } = {}) {
-  return !!(grounded && ownerPresent && hpKnown === true && hpPct >= 0.5 && (dangerDist ?? 0) >= 6);
+export function recoveryResumeReady(input = {}) {
+  return recoveryResumeBlockers(input).length === 0;
+}
+
+// RESUME-HELD-02 (v0.5.387): 再開の不成立理由キー (成立なら [])。順序は固定。
+export function recoveryResumeBlockers({ grounded = false, hpKnown = false, hpPct = null, dangerDist = null, ownerPresent = false } = {}) {
+  const out = [];
+  if (!grounded) out.push("not_grounded");
+  if (!(hpKnown === true && hpPct >= 0.5)) out.push("hp");
+  if (!((dangerDist ?? 0) >= 6)) out.push("danger");
+  if (!ownerPresent) out.push("owner_absent");
+  return out;
 }

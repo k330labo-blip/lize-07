@@ -1,4 +1,4 @@
-import { GatherSession, GatherSupervisor, endGatherOrder as endGatherSession, ownsGatherLeg } from "./gather_session.js"; import { gatherOrderLeg, recoveryHoldDecision, recoveryResumeReady } from "./recovery_hold_math.js"; import { createWorldPersist, mirrorWorldShards, writeBotShards } from "./persist_world.js"; import { createEventLog } from "./event_log.js"; import { savedValueMatches, remainingSavedItem } from "./recall_math.js"; import { createPerceptionShadow } from "./perception_shadow.js"; import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
+import { GatherSession, GatherSupervisor, endGatherOrder as endGatherSession, ownsGatherLeg } from "./gather_session.js"; import { gatherOrderLeg, recoveryHoldDecision, recoveryResumeReady, recoveryResumeBlockers } from "./recovery_hold_math.js"; import { createWorldPersist, mirrorWorldShards, writeBotShards } from "./persist_world.js"; import { createEventLog } from "./event_log.js"; import { savedValueMatches, remainingSavedItem } from "./recall_math.js"; import { createPerceptionShadow } from "./perception_shadow.js"; import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
 // 脳: brain/all.js の意思決定表を10tickごとに評価し、移動と発話を別レイヤーで実行する
 // v0.4.x: 指示ミッション・長期自律タスク（分解＋技術ツリー＋ブランチマイニング）・飛行・建築・工場設計・装備・会話調停を統合
 // 永続化: エンティティDP（持ち主/モード/拠点/好感度/累計/注文/ミッション）とワールドDP（死亡地点/回収時の所持品）
@@ -891,6 +891,7 @@ try { if (!observationNearby(bot, r.storageObservation?.anchor, 4) || Date.now()
   if (Date.now() - r.percAt > 4000 || !r.perc || !observationNearby(bot, r.percAnchor, 2)) {
     r.percAt = Date.now(); r.percAnchor = observationAnchor(bot); r.percTargets = {};
     const pcOpps = [];
+    const seenLogs = []; // v0.5.387 B3
     const pc = { tree: -1, ore: -1, crop: -1, cropYoung: -1, stone: -1, oreValuable: false, nearCraft: false, nearFurnace: false, nearHeat: false, nearMachine: false, nearBed: false, darkness: false, shrieker: false, failedCells: 0, totalCells: 245 };
     const selD = { tree: -1, ore: -1, stone: -1, crop: -1 }; // forbids G6-c (cycle0628): 候補選出専用の距離 (統計 pc.* と分ける。禁止候補が距離だけ更新して非禁止候補を塞ぐ事故を防ぐ)
     const forbT = (tid) => { try { return isForbiddenWorkTarget(r.sessionForbids, tid, dropOfWorkTarget); } catch { return false; } };
@@ -908,7 +909,7 @@ try { if (!observationNearby(bot, r.storageObservation?.anchor, 4) || Date.now()
       if (!b) { pc.failedCells++; percCache.set(`${bx + dx},${by + dy},${bz + dz}`, null); continue; } const tid = b.typeId; const dd = Math.hypot(dx, dy, dz); percCache.set(`${bx + dx},${by + dy},${bz + dz}`, tid);
       // 0-P: このセルのゲート評価は遅延・1回だけ (複数分岐が同じセルを見ても DDA を繰り返さない)。例外時は見えなかった側 (false) へ倒す
       let seenCache = null; const seen = () => { if (seenCache === null) { try { seenCache = canObserve(percTypeAt, percEye, { x: b.location.x, y: b.location.y, z: b.location.z }, { maxDist: 8, yawDeg: (() => { try { const ry = bot.getRotation?.()?.y; return Number.isFinite(ry) ? ry : undefined; } catch { return undefined; } })() }) /* FOV第2単位 (cyc2492): 知覚ライトへ現在の顔の向きを供給し正面視野を必須化 (向き不明時は従来互換) */; } catch { seenCache = false; } } return seenCache; };
-      if ((tid.includes("_log") || tid.includes("_wood") || (tid.endsWith("_stem") && /(crimson|warped)/.test(tid))) && seen()) { if (pc.tree < 0 || dd < pc.tree) pc.tree = dd; if (!forbT(tid) && !wbanned(b.location, tid) && (selD.tree < 0 || dd < selD.tree)) { selD.tree = dd; r.percTargets.tree = { x: b.location.x, y: b.location.y, z: b.location.z, typeId: tid }; } try { noteSurveyObservation(dim.id, b.location, tid); } catch {} }
+      if ((tid.includes("_log") || tid.includes("_wood") || (tid.endsWith("_stem") && /(crimson|warped)/.test(tid))) && seen()) { if (pc.tree < 0 || dd < pc.tree) pc.tree = dd; if (!forbT(tid) && !wbanned(b.location, tid) && (selD.tree < 0 || dd < selD.tree)) { selD.tree = dd; r.percTargets.tree = { x: b.location.x, y: b.location.y, z: b.location.z, typeId: tid }; } try { noteSurveyObservation(dim.id, b.location, tid); } catch {} if (!forbT(tid) && !wbanned(b.location, tid)) seenLogs.push({ loc: { x: b.location.x, y: b.location.y, z: b.location.z }, typeId: tid, method: "seen", at: Date.now() }); }
       else if ((tid.includes("_ore") || tid === "minecraft:ancient_debris") && seen()) { if (VALUABLE_ORES.has(tid)) pc.oreValuable = true; if (pc.ore < 0 || dd < pc.ore) pc.ore = dd; if (!forbT(tid) && !wbanned(b.location, tid) && (selD.ore < 0 || dd < selD.ore)) { selD.ore = dd; r.percTargets.ore = { x: b.location.x, y: b.location.y, z: b.location.z, typeId: tid }; } try { noteSurveyObservation(dim.id, b.location, tid); } catch {} }
       else if (NATURAL_STONE.has(tid) && seen()) { if (pc.stone < 0 || dd < pc.stone) pc.stone = dd; if (!forbT(tid) && !wbanned(b.location, tid) && (selD.stone < 0 || dd < selD.stone)) { selD.stone = dd; r.percTargets.stone = { x: b.location.x, y: b.location.y, z: b.location.z, typeId: tid }; } }
       else if (Object.prototype.hasOwnProperty.call(CROP_MATURITY_MAX, tid) && seen()) {
@@ -925,6 +926,7 @@ try { if (!observationNearby(bot, r.storageObservation?.anchor, 4) || Date.now()
       if (isContainerBlock(tid) && seen()) { try { if (wm?.recordContainer) wm.recordContainer(b.location, dim.id, { kind: tid, source: "direct_scan", confidence: 0.9 }); } catch {} } // 0-P: 保存値の意味 (ds) は不変。登録はゲート通過後のみ
       if (tid === "minecraft:sculk_shrieker" && seen()) pc.shrieker = true;
     }
+    try { noteSeenLogCands(bot, r, seenLogs); } catch {} // v0.5.387 B3
     r.perc = pc; if(typeof shadowObserve === "function") shadowObserve(bot,"perception-light",{point:r.percTargets.ore||r.percTargets.tree||null,legacyAccepted:!!(r.percTargets.ore||r.percTargets.tree)});
     r.percFresh = true;
     r.percOpps = pcOpps;
@@ -1280,6 +1282,25 @@ function structureGuard(dim, loc) {
 // 作業対象の硬さ (startWork の hardOf を単一の正として切り出し v0.4.88。tickWork の dig_first 差し替えと共用)
 function workHardOf(id) { return CROP_DROPS[id] ? 1 : /_leaves$/.test(id) ? 1 : id.includes("_log") || (id.endsWith("_stem") && /(crimson|warped)/.test(id)) ? 3 : /deepslate|diamond|emerald/.test(id) ? 6 : 4; }
 
+// v0.5.387 B1: 節目 EV (記録のみ。判定・分岐には使わない)。via は work:start と同じ規則 (skipAccess 由来=tunnel / それ以外=work) で、差し替えは gateVia として親から引き継がれる
+function breakEvFields(w) { return { cell: `${w.loc.x},${w.loc.y},${w.loc.z}`, typeId: w.typeId, via: w.gateVia || "work" }; }
+function noteBreakStart(w) { if (w.breakStarted) return; w.breakStarted = true; eventLog.ev("work:break_start", breakEvFields(w)); }
+function noteBreakDone(w) { eventLog.ev("work:break_done", breakEvFields(w)); }
+// 身体の破壊は非同期で、完了後の周期は tickWork の型不一致か startWork の次対象への差し替えに入り、完了点へ届かない。その2点で「このセルを身体が壊し終えた」ことを確かめて記録する
+function noteBodyBreakDone(bot, r, w) {
+  if (!w || !w.breakStarted || w.breakDoneNoted) return;
+  const key = [w.loc.x, w.loc.y, w.loc.z].map(Math.floor).join(",");
+  if (r.bodyBreak?.key !== key && !(r.bodyBreakResult?.key === key && r.bodyBreakResult.status === "done")) return;
+  if (!/(^|[:_])air$/.test(bot.dimension.getBlock(w.loc)?.typeId || "")) return;
+  w.breakDoneNoted = true; noteBreakDone(w);
+}
+// v0.5.387 B3: 知覚ライトで観測 (seen() 通過) した原木を、掘削隣接の登録と同型で次候補へ即時登録する。禁止・作業 ban の除外は呼び出し側
+function noteSeenLogCands(bot, r, found) {
+  if (!found.length) return;
+  const now = Date.now();
+  r.treeCands = mergeTreeCands(filterBanned(Array.isArray(r.treeCands) ? r.treeCands : [], r.mBanKey, r.mBanUntil, now), filterBanned(found, r.mBanKey, r.mBanUntil, now), 32, bot.location);
+}
+
 function startWork(bot, r, target, opts = {}) {
   if (!target) return false;
   // v0.4.59 (外部レビュー指摘1): 原木/幹は、同じ幹の一番下を対象にする。上の原木を狙うと
@@ -1298,6 +1319,8 @@ function startWork(bot, r, target, opts = {}) {
   if (r.work && r.work.main && r.work.main.typeId === target.typeId && r.work.main.loc.x === target.x && r.work.main.loc.y === target.y && r.work.main.loc.z === target.z) return true;
   try { if (typeof caveOrePreReach === "function" && caveOrePreReach(bot, r, target, null, "defer")) { r.lastWorkReject = { reason: "PRE_REACH", typeId: target.typeId, at: Date.now() }; return false; } } catch {} /* B4-a (v0.5.381, PRE-REACH-01): 洞窟セッションの鉱石目標は、到達保持 (接近 arrived＋実身体が作業距離内) が成立するまで作業 (dig_first 子作業を含む) を発行しない */ if (structureGuard(bot.dimension, target) && !isCropBlock(target.typeId)) { r.lastWorkReject = { reason: "STRUCTURE_GUARD", typeId: target.typeId, at: Date.now() }; return false; } // cycle0659 HV1c: crops exempt + record
   stashWorkProgress(r, workHardOf, Date.now()); // A06-03 (cycle0224): 差替確定点で現行 work の掘削進捗を退避する
+  try { noteBodyBreakDone(bot, r, r.work); } catch {} // v0.5.387 B1
+  const pace = opts.skipAccess ? 1 : 2; // v0.5.387 B2: 地表の通常作業は1周期で2減らす。坑道・螺旋・縦穴 (skipAccess) は呼び出し側が複数回 tick するので1
   const hardOf = workHardOf; // v0.4.88: 単一の正は workHardOf (tickWork の dig_first 差し替えと共用)
   const hard = hardOf(target.typeId);
   // v0.4.76 遮蔽除去 (一般規則、basics-leaves-work DESIGN §3): 作業現場の近くでのみ、立ち位置の目→対象の区間と
@@ -1317,14 +1340,14 @@ function startWork(bot, r, target, opts = {}) {
       if (res && res.stand) accessStand = { x: res.stand.x, y: res.stand.y, z: res.stand.z };
       if (res && res.kind === "dig_first" && res.cell && res.block) {
         r.workChain = { key, n: chain + 1 };
-        try { noteWorkOverwritten(r, res.cell, res.block.typeId, "dig_first", target, opts); } catch {} r.work = { loc: { x: res.cell.x, y: res.cell.y, z: res.cell.z }, typeId: res.block.typeId, left: takeStashedLeft(r, res.cell, res.block.typeId, hardOf(res.block.typeId), Date.now()) ?? hardOf(res.block.typeId), main: { loc: { x: target.x, y: target.y, z: target.z }, typeId: target.typeId }, via: res.via || null, stand: accessStand, gateVia: opts.skipAccess ? "tunnel" : "work" }; // A06-03: 退避済み進捗があれば復元
+        try { noteWorkOverwritten(r, res.cell, res.block.typeId, "dig_first", target, opts); } catch {} r.work = { loc: { x: res.cell.x, y: res.cell.y, z: res.cell.z }, typeId: res.block.typeId, left: takeStashedLeft(r, res.cell, res.block.typeId, hardOf(res.block.typeId), Date.now()) ?? hardOf(res.block.typeId), main: { loc: { x: target.x, y: target.y, z: target.z }, typeId: target.typeId }, via: res.via || null, stand: accessStand, gateVia: opts.skipAccess ? "tunnel" : "work", pace, breakStarted: false }; // A06-03: 退避済み進捗があれば復元
         try { noteOreWorkStart(r, `${res.cell.x},${res.cell.y},${res.cell.z}`, `${target.x},${target.y},${target.z}`); } catch {} try { eventLog.ev("work:start", { kind: "dig_first", cell: `${res.cell.x},${res.cell.y},${res.cell.z}`, typeId: res.block.typeId, main: `${target.x},${target.y},${target.z}`, via: res.via || null }); } catch {} // WORK-EVENT-01 (v0.5.372, F4): 作業生成の記録 (生成経路・対象・主対象)。s371-c では生成経路が記録に無く、支持セルへの差し替えが startWork 由来か swap 由来か判別できなかった
         return true;
       }
       if (res && res.kind === "work") r.workChain = { key, n: 0 };
     }
   } catch {}
-  try { noteWorkOverwritten(r, target, target.typeId, "work", null, opts); } catch {} r.work = { loc: { x: target.x, y: target.y, z: target.z }, typeId: target.typeId, left: takeStashedLeft(r, target, target.typeId, hard, Date.now()) ?? hard, stand: accessStand, gateVia: opts.skipAccess ? "tunnel" : "work" }; // A06-03: 退避済み進捗があれば復元
+  try { noteWorkOverwritten(r, target, target.typeId, "work", null, opts); } catch {} r.work = { loc: { x: target.x, y: target.y, z: target.z }, typeId: target.typeId, left: takeStashedLeft(r, target, target.typeId, hard, Date.now()) ?? hard, stand: accessStand, gateVia: opts.skipAccess ? "tunnel" : "work", pace, breakStarted: false }; // A06-03: 退避済み進捗があれば復元
   try { noteOreWorkStart(r, `${target.x},${target.y},${target.z}`, null); } catch {} try { eventLog.ev("work:start", { kind: "work", cell: `${target.x},${target.y},${target.z}`, typeId: target.typeId, main: null, via: opts.skipAccess ? "tunnel" : "work" }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
   return true;
 }
@@ -1381,7 +1404,7 @@ function swapWorkToOccluder(bot, r, w, gate) {
   if (chain >= ACCESS.MAX_CHAIN) return false;
   r.workChain = { key, n: chain + 1 };
   stashWorkProgress(r, workHardOf, Date.now()); // A06-03 (cycle0224): 差替前の本対象の進捗を退避
-  r.work = { loc: { x: cell.x, y: cell.y, z: cell.z }, typeId: block.typeId, left: takeStashedLeft(r, cell, block.typeId, workHardOf(block.typeId), Date.now()) ?? workHardOf(block.typeId), main, via: gate.why || "occluded", stand: w.stand || null, gateVia: w.gateVia || "work" };
+  r.work = { loc: { x: cell.x, y: cell.y, z: cell.z }, typeId: block.typeId, left: takeStashedLeft(r, cell, block.typeId, workHardOf(block.typeId), Date.now()) ?? workHardOf(block.typeId), main, via: gate.why || "occluded", stand: w.stand || null, gateVia: w.gateVia || "work", pace: w.pace, breakStarted: false };
   try { noteOreWorkStart(r, `${cell.x},${cell.y},${cell.z}`, `${main.loc.x},${main.loc.y},${main.loc.z}`); } catch {} try { eventLog.ev("work:start", { kind: "swap", cell: `${cell.x},${cell.y},${cell.z}`, typeId: block.typeId, main: `${main.loc.x},${main.loc.y},${main.loc.z}`, via: gate.why || "occluded" }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
   return true;
 }
@@ -1436,7 +1459,7 @@ function restoreWorkToMain(bot, r, w, now) {
   if (within && sr.n >= SUPPORT_RESTORE_MAX) return false;
   r.supportRestore = { key: mk, n: within ? sr.n + 1 : 1, at: now };
   stashWorkProgress(r, workHardOf, now);
-  r.work = { loc: { x: main.loc.x, y: main.loc.y, z: main.loc.z }, typeId: main.typeId, left: takeStashedLeft(r, main.loc, main.typeId, workHardOf(main.typeId), now) ?? workHardOf(main.typeId), stand: w.stand || null, gateVia: w.gateVia || "work" };
+  r.work = { loc: { x: main.loc.x, y: main.loc.y, z: main.loc.z }, typeId: main.typeId, left: takeStashedLeft(r, main.loc, main.typeId, workHardOf(main.typeId), now) ?? workHardOf(main.typeId), stand: w.stand || null, gateVia: w.gateVia || "work", pace: w.pace, breakStarted: false };
   r.workHoldLeg = null;
   r.lastDigHold = { why: "self_support", loc: { ...w.loc }, at: now };
   try { noteOreWorkStart(r, mk, mk); } catch {} try { eventLog.ev("work:start", { kind: "restore_main", cell: mk, typeId: main.typeId, main: mk, via: "self_support", from: `${w.loc.x},${w.loc.y},${w.loc.z}` }); } catch {} // WORK-EVENT-01 (v0.5.372, F4)
@@ -1448,7 +1471,7 @@ function tickWork(bot, owner, r, ctx) {
   w.touchedAt = Date.now(); // v0.4.68: 最後に実際に掘った時刻 (途中で止まった古い作業を見分ける)
   try { noteOreWorkRun(r, w); } catch {} if (ctx.danger.safetyNearestDist < 4 || ctx.x?.bossNear) { try { noteOreWorkDrop(r, w, "danger"); } catch {} r.work = null; return false; } // 0-O2: 作業中断は確認できた危険だけ
   let b = null; try { b = bot.dimension.getBlock(w.loc); } catch {}
-  if (!b || b.typeId !== w.typeId) { try { noteOreWorkDrop(r, w, "type_mismatch"); } catch {} try { if (typeof noteOreWorkMismatch === "function") noteOreWorkMismatch(r, w, !!b); } catch {} try { if (b && typeof caveOreWorkMismatch === "function") caveOreWorkMismatch(bot, r, w, b.typeId); } catch {} r.work = null; return false; } // B1 (v0.5.381, MISMATCH-BRANCH-01): 実型で分岐 (空気=掘り終え→collect / 別の固体=見送り)。!b (読み取り失敗) は従来どおりで、空気とは扱わない
+  if (!b || b.typeId !== w.typeId) { try { noteBodyBreakDone(bot, r, w); } catch {} try { noteOreWorkDrop(r, w, "type_mismatch"); } catch {} try { if (typeof noteOreWorkMismatch === "function") noteOreWorkMismatch(r, w, !!b); } catch {} try { if (b && typeof caveOreWorkMismatch === "function") caveOreWorkMismatch(bot, r, w, b.typeId); } catch {} r.work = null; return false; } // B1 (v0.5.381, MISMATCH-BRANCH-01): 実型で分岐 (空気=掘り終え→collect / 別の固体=見送り)。!b (読み取り失敗) は従来どおりで、空気とは扱わない
   // cycle1543 収穫A-F1: 作物の成熟は BREAK の前提条件 (単一の正は crop_maturity.js)。
   // 選定経路ごとに足すと漏れるため、全経路の合流点である掘進直前で fail-closed に塞ぐ。
   // 未成熟なら掘らず、固定対象がその株なら固定も外して探索へ戻す (45秒固着の増幅を断つ)。
@@ -1537,14 +1560,16 @@ function tickWork(bot, owner, r, ctx) {
     const yawTo = gr && cur ? ((gr.y - cur.y + 540) % 360) - 180 : 0;
     const pitchTo = gr && cur ? gr.x - cur.x : 0;
     let inWaterL = false; try { inWaterL = !!bot.isInWater; } catch {}
-    const out = tickLookLead({ nowMs: Date.now(), msUntilAction: Math.max(0, (w.left - 1)) * 50, yawToNextDeg: yawTo, pitchToNextDeg: pitchTo, targetKey: `cell:${w.loc.x},${w.loc.y},${w.loc.z}`, suppressed: !!((ctx?.danger?.safetyCount ?? 0) > 0) || r.selfFalling === true || inWaterL, state: r.lookleadState });
+    const out = tickLookLead({ nowMs: Date.now(), msUntilAction: Math.max(0, Math.ceil(w.left / (w.pace || 1)) - 1) * 50, yawToNextDeg: yawTo, pitchToNextDeg: pitchTo, targetKey: `cell:${w.loc.x},${w.loc.y},${w.loc.z}`, suppressed: !!((ctx?.danger?.safetyCount ?? 0) > 0) || r.selfFalling === true || inWaterL, state: r.lookleadState });
     r.lookleadState = out.state; r.lookleadSample = out; r.lookleadSampleAt = Date.now();
     if (out.fired) r.lastLookLead = { at: Date.now(), targetKey: `cell:${w.loc.x},${w.loc.y},${w.loc.z}` };
   } catch {}
-  w.left--;
+  try { noteBreakStart(w); } catch {} // v0.5.387 B1
+  w.left -= (w.pace || 1); // v0.5.387 B2
   try { if (!r.sfxState) r.sfxState = createSfxState(); sfxDigHit(r.sfxState, bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId, Date.now()); } catch {} // 要望バッチF: 素材別の掘削音 (hit.*)
   if (w.left > 0) return true;
   const viaBody = (typeof bodyBreakWork === "function") ? bodyBreakWork(bot, owner, r, w) : "legacy"; if (viaBody === "pending") { w.left = 1; return true; } /* B1 (v0.5.320 後半): 身体が実際に壊す */ if (viaBody !== "done") try { b.setType("minecraft:air"); } catch (err) { r.lastBreak = { act: "BREAK", ok: false, reason: "SET_FAILED", item: w.typeId, at: Date.now() }; commitLastAction(r, r.lastBreak); noteFail(bot, "bts_break:set_failed", err, {expDone: true}); r.work = null; return false; } // RSN-04: 例外を成功形にしない (v0.4.7)
+  try { noteBreakDone(w); } catch {} // v0.5.387 B1: 身体の done / setType 成功の直後、ドロップ処理の前
   clearStashFor(r, w.loc, w.typeId); if (typeof noteOreWorkedCell === "function") noteOreWorkedCell(bot,r,w.loc); if (viaBody !== "done" && w.branchFace) w.branchFace.broken++; try { if (viaBody !== "done") wearToolFor(bot, owner, r, w.typeId); } catch {} try { if (REPLANT_SEED[w.typeId] && typeof replantAt === "function") replantAt(bot, r, w.loc, w.typeId); } catch {} // A06-03 (cycle0224): 完了セルの退避は使い切る / TOOL-WEAR-01 (v0.5.305): 道具の耐久を1減らす
   try { sfxDigBreak(bot.dimension, { x: w.loc.x + 0.5, y: w.loc.y + 0.5, z: w.loc.z + 0.5 }, w.typeId); } catch {} // 要望バッチF: 素材別の破壊音
   let gain = CROP_DROPS[w.typeId] || null;
@@ -1559,6 +1584,7 @@ function tickWork(bot, owner, r, ctx) {
     const cont = invOf(bot); let rest = null;
     try { rest = cont ? cont.addItem(new ItemStack(gain[0], gain[1])) : new ItemStack(gain[0], gain[1]); } catch {}
     if (rest) { try { bot.dimension.spawnItem(rest, bot.location); } catch {} }
+    try { const n = gain[1] - (rest?.amount || 0); if (cont && n > 0) eventLog.ev("inv:acquired", { item: gain[0], n }); } catch {} // v0.5.387 B1: 実際に持ち物へ入った数
     const st = stats(bot); st.pickup = (st.pickup || 0) + gain[1]; saveStats(bot, st);
     say(owner, bot, genSpeech({ say: { item: nameOfItem(gain[0]), count: gain[1] }, drops: { count: ctx.drops.count }, flags: { bond: dp(bot, "cb_bond", 30) }, x: {} }, CROP_DROPS[w.typeId] ? "farm_comment" : w.typeId.includes("_log") ? "idle_thought" : "mine_comment"));
   }
@@ -12136,7 +12162,7 @@ function abandonWoodWork(bot, r, work, why) {
   const target = work?.main || work || { loc:r.mTargetLoc, typeId:r.mTargetType };
   if (!isTrunkType(target.typeId)) return false;
   if (typeof rejectWoodTarget === "function") rejectWoodTarget(bot, r, target, work, why); if (!r.workBan) r.workBan = createWorkBanState();
-  recordWorkBan(r.workBan, target.loc, target.typeId, Date.now());
+  recordWorkBan(r.workBan, target.loc, target.typeId, Date.now(), 30000); // v0.5.387 B4: 見切った原木の ban は30秒 (共通既定 WORK_BAN_MS は不変)
   r.mTargetLoc = null;
   r.mTargetKey = "";
   r.mLock = null;
@@ -12161,7 +12187,7 @@ function resolveWoodHold(bot, owner, r, work) {
   if (!high && !blocked && !action) return false;
   const now = Date.now();
   if (!r.woodApproach || r.woodApproach.key !== key) r.woodApproach = { key, at: now };
-  if (now - r.woodApproach.at >= 15000 || (blocked && !high && !action)) return abandonWoodWork(bot, r, work, "approach_failed");
+  if (now - r.woodApproach.at >= 10000 || (blocked && !high && !action)) return abandonWoodWork(bot, r, work, "approach_failed");
   if (!action && r.reachWatch?.key !== key) {
     const distance = dist(pos, { x: target.loc.x + 0.5, y: target.loc.y + 0.5, z: target.loc.z + 0.5 });
     r.reachWatch = { key, best: distance, at: now - 15000, tries: 0 };
@@ -12207,7 +12233,7 @@ function rejectCaveOre(bot, r, cave, goal, now) {
 
 // 退避層の結果は通常の判断ループで一度だけ確定する。
 function queueRecoveryTerminal(r, reason) {
-  r.recoveryTerminal = { reason, mission: r.mission, task: r.longtask, route:r.waterRoute, deadline:r.waterExit ? r.waterExit.at+16000 : r.liquidRecovery ? r.liquidRecovery.at+60000 : r.waterExitOutcome?.deadline ?? Date.now() };
+  r.recoveryTerminal = { reason, mission: r.mission, task: r.longtask, route:r.waterRoute, windowMs:r.waterExit ? 16000 : r.liquidRecovery ? 60000 : 0, deadline:r.waterExit ? r.waterExit.at+16000 : r.liquidRecovery ? r.liquidRecovery.at+60000 : r.waterExitOutcome?.deadline ?? Date.now() };
 }
 
 function consumeRecoveryTerminal(bot, owner, r) {
@@ -12375,7 +12401,7 @@ function stalledWoodApproach(bot, r, w, wh, now) {
     wh.woodProgress = r.woodApproachProgress = { goal, best: distance, at: now };
     return false;
   }
-  if (now - wh.woodProgress.at < 8000) return false;
+  if (now - wh.woodProgress.at < 5000) return false;
   return abandonWoodWork(bot, r, w, "approach_no_progress");
 }
 
@@ -13124,9 +13150,9 @@ function selectRecoveryDest(bot,r,pos,state) {
 }
 function beginRecoveryHandoff(bot,owner,r,result,text) {
   const route=result.route, now=Date.now();
-  // The task is gone; keep only observed safety evidence and the original deadline.
-  const safe=route?.path?.slice().reverse().find(p=>p.kind!=="submerged" && !r.waterExitOutcome?.rejected?.has(liquidEscapeKey(p.point)));
-  r.recoveryHandoff={dim:bot.dimension.id,reason:result.reason,text,owner:owner||getPlayer(dp(bot,"cb_owner","")),sent:false,until:result.deadline,point:safe?.point,source:safe?.source||"none",to:safe&&now<result.deadline?"safety":"rescue_wait"};
+  // The task is gone; keep only observed safety evidence. RESUME-HELD-02 (v0.5.387): the window is at least windowMs from the terminal.
+  const safe=route?.path?.slice().reverse().find(p=>p.kind!=="submerged" && !r.waterExitOutcome?.rejected?.has(liquidEscapeKey(p.point))), deadline=Math.max(result.deadline??0,now+(result.windowMs||0));
+  r.recoveryHandoff={dim:bot.dimension.id,reason:result.reason,text,owner:owner||getPlayer(dp(bot,"cb_owner","")),sent:false,until:deadline,point:safe?.point,source:safe?.source||"none",to:safe&&now<deadline?"safety":"rescue_wait"};
   r.waterRoute=null; r.waterExitOutcome=null; r.returnDetourMoving=false; r.simMove=null; if(r.body) { r.body.goalKey=null; r.body.floatRise=null; r.body.floatEscape=null; r.body.walk=null; } try {bodies.cancelMotion(r,"safety:liquid_reset");}catch{}
   noteFail(bot,"liquid:terminal_handoff",new Error(`to=${r.recoveryHandoff.to} reason=${result.reason} routeSource=${r.recoveryHandoff.source}`)); tickRecoveryHandoff(bot,owner,r,now);
 }
@@ -13138,9 +13164,9 @@ function tickRecoveryHandoff(bot,owner,r,now) {
   const notice=h.sent?"sent":"pending"; if(h.notice!==notice) { h.notice=notice; noteFail(bot,"mission:recovery_notice",new Error(`reason=${h.reason} ownerResolved=${!!resolved} ${notice}`)); }
   const grounded=recoveryFooting(bot.dimension,cellOfLiquidEscape(bot.location))&&r.body?.sim?.isOnGround===true;
   const c=h.point&&cellOfLiquidEscape(h.point);
-  if(h.to==="safety" && !grounded && now<h.until && c && dist(bot.location,h.point)<=2 && simFloatSpace(bot.dimension,c.x,c.y,c.z)&&simFloatSpace(bot.dimension,c.x,c.y+1,c.z)&&!moveFailedFor(r,h.point)) {r.target=h.point;return true;}
+  if(h.to==="safety" && !grounded && now<h.until && c && simFloatSpace(bot.dimension,c.x,c.y,c.z)&&simFloatSpace(bot.dimension,c.x,c.y+1,c.z)&&!moveFailedFor(r,h.point)) {r.target=h.point;return true;}
   if(h.to!=="rescue_wait") {h.to="rescue_wait";noteFail(bot,"liquid:terminal_handoff",new Error(`to=rescue_wait reason=${h.reason} routeSource=${h.source}`));}
-  r.target=null; r.work=null; r.excWalk=null; r.digUp=null; r.moveAct="stay_anchor"; try{bodies.cancelMotion(r,"stay_anchor");}catch{} return true;
+  if(!grounded&&r.gather?.held?.memory?.recoveryHold&&r.recoveryHoldSeek?.point){r.target=r.recoveryHoldSeek.point;return true;} r.target=null; r.work=null; r.excWalk=null; r.digUp=null; r.moveAct="stay_anchor"; try{bodies.cancelMotion(r,"stay_anchor");}catch{} return true;
 }
 function rememberLiquidIngress(bot,r) {
   const goal=r.liquidRecovery?.toward, leg=r.longtask?.legs?.[r.longtask.legIdx]||r.mission;
@@ -14578,8 +14604,10 @@ function recoveryHoldDrive(bot, owner, r, ctx) {
     return false;
   }
   const h = g.held, memo = h?.memory?.recoveryHold;
-  if (c || !memo || r.mission || r.longtask || h.dimension !== bot.dimension.id) return false;
-  if (!recoveryResumeReady({ grounded: recoveryFooting(bot.dimension, cellOfLiquidEscape(bot.location)) && r.body?.sim?.isOnGround === true, hpKnown: ctx.x?.hpKnown, hpPct: ctx.self?.hpPct, dangerDist: ctx.danger?.safetyNearestDist, ownerPresent: !!ctx.owner?.present })) return false;
+  if (c || !memo || r.mission || r.longtask || h.dimension !== bot.dimension.id) { r.recoveryHoldSeek = r.recoveryHoldWaitNote = null; return false; }
+  const input = { grounded: recoveryFooting(bot.dimension, cellOfLiquidEscape(bot.location)) && r.body?.sim?.isOnGround === true, hpKnown: ctx.x?.hpKnown, hpPct: ctx.self?.hpPct, dangerDist: ctx.danger?.safetyNearestDist, ownerPresent: !!ctx.owner?.present };
+  if (!recoveryResumeReady(input)) { if (typeof recoveryResumeBlockers === "function") recoveryHoldBlocked(bot, r, memo, input); return false; }
+  r.recoveryHoldSeek = null;
   if (!resumeGatherOrder(bot, owner, r)) return false;
   r.ltLegActive = !!(r.longtask && r.mission); r.recoveryStatus = null;
   persistMission(bot, r, true); saveLongTask(bot, r);
@@ -14602,4 +14630,34 @@ function noteOreWorkSupport(r, watch, work, pos) {
   const main = work.main?.loc || work.loc, sr = r.supportRestore;
   const used = sr && sr.key === `${main.x},${main.y},${main.z}` && Date.now() - sr.at < SUPPORT_RESTORE_WINDOW_MS ? sr.n : 0;
   noteWorkGateSupport(watch, { kind: work.main ? "child" : "main", cell: work.loc, feet: pos || null, restoreLeft: SUPPORT_RESTORE_MAX - used });
+}
+
+// ===== v0.5.387: RESUME-HELD-02 =====
+// 根拠は BRIEF_v387.md 変更群A。再開の不成立が「接地していない」だけの間は乾いた足場を探して向かう (移動は再開ではない)。
+// 実際の移動は tickRecoveryHandoff が r.recoveryHoldSeek.point を target にして行う。危険・HP・所有者不在では駆動しない。
+function recoveryHoldBlocked(bot, r, memo, input) {
+  const blockers = recoveryResumeBlockers(input), now = Date.now();
+  if (blockers.length === 1 && blockers[0] === "not_grounded") recoveryHoldSeekStep(bot, r, memo, now);
+  else r.recoveryHoldSeek = null;
+  const why = blockers.join("+"), last = r.recoveryHoldWaitNote;
+  if (last && last.why === why && now - last.at < 30000) return;
+  r.recoveryHoldWaitNote = { why, at: now };
+  noteFail(bot, "mission:recovery_hold_wait", new Error(`why=${why} seek=${r.recoveryHoldSeek ? 1 : 0}`));
+}
+function recoveryHoldSeekStep(bot, r, memo, now) {
+  const s = r.recoveryHoldSeek;
+  if (s) {
+    const d = dist(bot.location, s.point);
+    // handoff が観測済みの安全点へ向かわせている間は seek を駆動していないので、諦めの時計を進めない
+    if (r.recoveryHandoff?.to === "safety" || d <= s.best - 0.5) { s.best = d; s.at = now; return; }
+    if (now - s.at < 20000) return;
+    r.recoveryHoldSeekBan = { key: liquidEscapeKey(s.point), until: now + 30000 };
+    r.recoveryHoldSeek = null;
+    return; // 次周期に選び直す
+  }
+  if (now < (r.recoveryHoldSeekRetryAt || 0)) return;
+  const ban = r.recoveryHoldSeekBan?.until > now ? r.recoveryHoldSeekBan.key : null;
+  const point = findDryStand(bot.dimension, bot.location, 10, (p) => { const key = liquidEscapeKey(p); return key !== memo.ingressGoal && key !== ban; });
+  if (point) r.recoveryHoldSeek = { point, at: now, best: dist(bot.location, point) };
+  else r.recoveryHoldSeekRetryAt = now + 5000; // 見つからない時の全域走査は 5 秒に 1 回 (DEV_RULES §1)
 }
