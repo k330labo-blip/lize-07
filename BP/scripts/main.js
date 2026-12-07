@@ -24,7 +24,7 @@ import { computePlanSig, needRemainOf } from "./goap_sig.js"; // Phase3 S1b P4�
 import { revalidateFull } from "./goap_revalidate_full.js"; // Phase3 S1b P4拡張 (v0.4.22): 全項目同一性再検証 (記録専用) // Phase3 S1b P5 (v0.4.21): P3∧P4 合成レコード (記録専用、複写のみ) // Phase3 S1b P4 (v0.4.20): 採用時同一性再検証 (記録専用、denyは出さない)
 import { buildRecipes, WOOD_SPECIES } from "./recipes.js"; // Phase3 (v0.4.14): レシピ単一の正を影評価へ注入
 import { chooseGoal } from "./planner.js";
-import createWorldMemory from "./world_memory.js";
+import createWorldMemory, { caveExhaustedMatch } from "./world_memory.js"; import { SURVEY, SURVEY_LIMITS, SURVEY_OWNER, surveyWaypointAt, surveyTileKey, surveyTileInRegion, surveyTileCovered, surveyModeDecision, surveyCandidateOrder, surveyInterruptDecision, surveyRegionExhausted, surveyWaypointRequest, surveyRevisitRequest } from "./survey_math.js"; import { RAVINE, detectRavineObserved } from "./ravine_explore.js"; // v0.5.385
 import { genSpeech } from "./gen_speech.js";
 import { parseOrder, resumeClarifyOrder, classifyClarifyUnmatched, detectCrossUtteranceCorrection } from "./order_parser.js";
 import { orderAmountOrDefault } from "./qty_default_math.js"; // 0-N1 QTY-DEFAULT-01 (cyc2447): 数量省略時の対象別デフォルト (純粋核)
@@ -9350,16 +9350,16 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
     r.caveScanAt = now;
     const found = detectCave(cellAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) }); // v0.5.340: 自分で掘った竪穴・坑道は洞窟に数えない (338 micro std: 自分の螺旋 span=4x26x5 を洞窟と判定して探索・帰還に時間を使った)
     if(typeof shadowObserve === "function") shadowObserve(bot,"cave-bfs",{legacyAccepted:found.cave,legacyFrontier:found.frontier?.length??0}); if (!found.cave) { if (found.air >= CAVE.MIN_AIR / 2 && (r.caveLastWhy !== String(found.why).split(" ")[0])) { r.caveLastWhy = String(found.why).split(" ")[0]; /* v0.5.343: 理由の種類が変わった時だけ記録 (数値違いで毎回出ていた) */ caveLog(bot, "cave:skip", `not_cave ${found.why}`, caveDetectFields(found)); } return null; }
-    let hostiles = 0; try { hostiles = visibleHostileCount(r); } catch {}
+    if (typeof caveLegacyExhaustedSkip === "function" && caveLegacyExhaustedSkip(bot, r, now)) return null; let hostiles = 0; try { hostiles = visibleHostileCount(r); } catch {}
     let hpPct = NaN; try { const h = bot.getComponent("minecraft:health"); hpPct = h.currentValue / h.effectiveMax; } catch {}
     let lava = false; try { lava = !!lavaNear(dim, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }); } catch {}
     let freeSlots = NaN; try { const c = invOf(bot); freeSlots = c.emptySlotsCount; } catch {}
     const torches = cavePrepTorches(bot);
-    caveLog(bot, "cave:found", `at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${found.air} span=${found.span.join("x")} ores=${found.ores.length} lava=${found.lava} water=${found.water} frontier=${found.frontier.length}`, caveDetectFields(found));
+    caveLog(bot, "cave:found", `at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${found.air} span=${found.span.join("x")} ores=${found.ores.length} lava=${found.lava} water=${found.water} frontier=${found.frontier.length}`, { ...caveDetectFields(found), source: "descent" });
     const dec = decideEnter(found, { enabled: true, hostiles, lavaNear: lava, hpPct, freeSlots, torches }, want);
     if (!dec.enter) { caveLog(bot, "cave:skip", dec.why, { reason: caveReasonCategory(dec.why) }); r.caveCoolUntil = now + 60000; return null; }
     try { approachOpen(r, "cave_legacy", `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`, "occupy", { legacy: "cave:enter" }); } catch {} if (typeof recordCaveEntry === "function") recordCaveEntry(r); r.cave = { entry: { x: pos.x, y: pos.y, z: pos.z }, startedAt: now, lastFindAt: null, shallow: dec.shallow, path: [{ x: pos.x, y: pos.y, z: pos.z }], visited: new Set(), visitedXZ: new Set(), skip: {}, goal: null, torchDist: 0, found: 0, mission: r.mission?.id ?? null };
-    caveLog(bot, "cave:enter", `${dec.why} shallow=${dec.shallow} torches=${torches} R=${dec.shallow ? CAVE.SHALLOW_RADIUS : CAVE.RADIUS}`);
+    caveLog(bot, "cave:enter", `${dec.why} shallow=${dec.shallow} torches=${torches} R=${dec.shallow ? CAVE.SHALLOW_RADIUS : CAVE.RADIUS}`); if (typeof caveLegacyRecord === "function") caveLegacyRecord(bot, r); // REENTRY-01 (v0.5.385)
     cavePlaceTorch(bot, r, "entry");
     try { if (owner && (!r.caveSayAt || now - r.caveSayAt > 120000)) { r.caveSayAt = now; say(owner, bot, "洞窟を見つけたので、中を探してみます", true); } } catch {}
   }
@@ -9368,7 +9368,7 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
   // 帰り道
   if (st.returning) {
     const wp = st.path[st.path.length - 1];
-    if (!wp) { try { approachClose(r, "cave_legacy", "arrived", { found: st.found || 0, legacy: "cave:return" }); } catch {} caveLog(bot, "cave:return", `done found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s`); r.cave = null; r.caveCoolUntil = now + 120000; return null; }
+    if (!wp) { if (st.explored && typeof caveLegacyExhaust === "function") caveLegacyExhaust(bot, st); try { approachClose(r, "cave_legacy", "arrived", { found: st.found || 0, legacy: "cave:return" }); } catch {} caveLog(bot, "cave:return", `done found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s`); r.cave = null; r.caveCoolUntil = now + 120000; return null; }
     const res = bodies.walkTo(bot, r, wp, { now: system.currentTick, owner: "cave", requestKey: "legacy_return" });
     if (res.status === "arrived" || (st.wpAt && now - st.wpAt > 15000) || res.status === "unavailable" || res.reason === "climb_budget") { if (res.status !== "arrived") caveLog(bot, "cave:return", `waypoint_skip status=${res.status}`); st.path.pop(); st.wpAt = now; }
     if (!st.wpAt) st.wpAt = now;
@@ -9389,7 +9389,7 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
     const gk = g.cell ? `${g.kind}:${g.cell.x},${g.cell.y},${g.cell.z}` : g.kind;
     if (gk !== st.goalKey) caveLog(bot, "cave:goal", `${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`);
     st.goal = g.kind === "none" ? null : g; st.goalKey = gk; st.goalAt = now;
-    if (g.kind === "none") { caveLog(bot, "cave:return", `start why=explored found=${st.found}`); st.returning = true; st.wpAt = now; return { found: false, detail: { state: "unknown", via: "cave_return" } }; }
+    if (g.kind === "none") { st.explored = true; caveLog(bot, "cave:return", `start why=explored found=${st.found}`); st.returning = true; st.wpAt = now; return { found: false, detail: { state: "unknown", via: "cave_return" } }; }
   }
   const g = st.goal; const gk = `${g.cell.x},${g.cell.y},${g.cell.z}`;
   const ra = reachAssist(bot, owner, r, g.cell, `cave_${g.kind}`);
@@ -9652,7 +9652,7 @@ function tickCaveSession(bot, owner, r, step, ft) {
   const s = r.gather?.active;
   if (!s || s.status !== "active") { if (typeof noteCaveEpisodeEnd === "function") noteCaveEpisodeEnd(bot, r, "gather_inactive"); r.caveS = null; return null; } // VIS-375 (v0.5.375): 採取セッションの終了・保留でエピソードが畳まれる経路でも終了を残す
   if (!r.cave) { if (r.caveS && typeof caveApReset === "function") caveApReset(r, "no_episode"); r.caveS = null; } // suspend 等で洞窟が掃除されたら実行状態も捨てる (単位D: 接近要求も理由つきで畳む)
-  if (s.strategy !== 0) {
+  if (typeof surveyGuard === "function") surveyGuard(r); if (s.strategy !== 0) {
     // 戦略が移っていても、開いている洞窟からはまず出る (帰還可能性の保持)
     if (r.caveS && r.cave) { if (!r.caveS.doneWhy) r.caveS.doneWhy = "strategy_changed"; return caveSessionReturn(bot, owner, r); }
     return null;
@@ -9664,7 +9664,7 @@ function tickCaveSession(bot, owner, r, step, ft) {
   if (r.caveS && r.cave) { try { if (typeof caveBodyBreakCollect === "function") caveBodyBreakCollect(bot, r, now); } catch {} caveOreStallTick(bot, r, now); } // B2 (v0.5.381, BODY-BREAK-FACT-01): 作業が差し替わった後に身体の破壊が完了した事実を collect 事実へ (停滞見張りより先) / ORE-HOLD-SIGNAL-01 (v0.5.372, F2): 停滞時計は作業の有無に依らず評価する。hold 枯渇で作業が畳まれ r.work が消えた直後でも、鉱石目標への停滞信号を受けて降格できる (従来は r.work がある間だけの評価で、枯渇した作業の信号は洞窟側へ届かなかった)
   if (r.caveS && r.cave) { const fr = caveFrontierStallTick(bot, owner, r, now); if (fr) return fr; } // FRONTIER-STALL-01 (v0.5.375): frontier 目標の停滞見張りも、鉱石側と同じく作業の有無に依らずここで評価する (reachAssist が working を返し続けても、距離の進捗が無ければ見送れる)
   if (r.work) { // CAVE-YIELD-01 修正2 (v0.5.365): 作業中は洞窟セッションの判断はしないが、鉱石目標の停滞時計だけは評価する (s363-a a00: r.work がある間セッションが完全に沈黙し、到達不能な鉱石1個でエピソードが上限まで凍結した)
-    if (r.caveS && r.cave) { if (typeof caveEntryWatch === "function") caveEntryWatch(bot, owner, r, now); return null; } // 単位D: 作業中でも、実身体が区画へ入ったこと (ENTERED) は成立させる
+    if (r.caveS && r.cave) { if (typeof caveEntryWatch === "function") caveEntryWatch(bot, owner, r, now); return null; } if (typeof surveyDrop === "function") surveyDrop(r, "work"); // 単位D: 作業中でも、実身体が区画へ入ったこと (ENTERED) は成立させる / v0.5.385: 作業中は散策の接近要求を畳む
     // CAVE-DISCOVERY-01 (v0.5.366): 発見評価は読み取り専用なので作業中も解禁する (M2)。
     // 入洞の実行 (移動の開始) は従来どおり作業の合間だけ: deferEntry で記録と保留印に留め、
     // 作業が空いた次の評価 (RESCAN 間隔) で通常どおり入る。全面撤廃ではなく安全な分離。
@@ -9685,7 +9685,7 @@ function tickCaveSession(bot, owner, r, step, ft) {
     // 持つ」として扱うため、保留はこの形で返す (エピソードが始まった場合は
     // そちらの戻り値が優先する)。
     if (r.caveDisc && typeof caveReconActive === "function" && caveReconActive(r.caveDisc, now)) return { found: false, detail: { state: "unknown", via: "cave_recon" } };
-    return null;
+    return typeof tickCaveSurvey === "function" ? tickCaveSurvey(bot, owner, r, step, ft, now) : null; // SURFACE-SURVEY-01 (v0.5.385): 発見もエピソードも偵察も無い tick は地上散策が持つ
   }
   return caveSessionExplore(bot, owner, r, step, now);
 }
@@ -9784,7 +9784,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   let directOres = [];
   try { directOres = caveDirectOres(classified && Array.isArray(classified.ores) ? classified.ores : found.ores, caveWantOre(step), { banned: (o) => !!(r.workBan && isWorkBanned(r.workBan, { x: o.x, y: o.y, z: o.z }, o.typeId, now)) || !!(r.caveCollectedCells && collectBlockedByLedger(r.caveCollectedCells, o)), pos, farD: CAVE.SHALLOW_RADIUS }); } catch { directOres = []; } /* UNREACH-LEARN-01 (v0.5.383): 遠方 (>16) の鉱石は直接目標にしない */ // COLLECT-ONCE-01 (v0.5.382): 入洞時の直接目標にも回収済みセルを入れない
   const directEligible = directOres.length > 0 && !(cand && cand.labels && cand.labels.target === "target");
-  if (cand && cand.labels.target !== "target") {
+  if (typeof caveCandidateGate === "function" && caveCandidateGate(bot, r, cand, headKey, now)) return null; if (cand && cand.labels.target !== "target") {
     // 対象でない区画が候補: 理由は分類器の根拠 (C1〜C6 の3値 + 多軸ラベル) で記録する。
     // 366 の理由カテゴリの語彙 (open_to_sky / small / narrow) は headline 側でそろえてある。
     // VIS-02 (v0.5.370): 間引きはカテゴリ変化に加え、headline 区画の同一性が
@@ -9844,9 +9844,9 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // VIS-373 (v0.5.373, work-v372-ores/ANALYSIS §5.3-2): found 時点の r.work と
   // mTarget の有無を EV に残す。372 の分析では「認定時に作業があったか / 目標が
   // 立っていたか」が events.jsonl 側の推定に頼り、競合の確定に余分な照合が要った。
-  caveLog(bot, "cave:found", `session at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${effFound.air} span=${effFound.span.join("x")} ores=${effFound.ores.length} frontier=${effFound.frontier.length}`, { ...(cand ? { ...caveDetectFields(effFound), ...caveClassifyFields(cand) } : caveDetectFields(effFound)), work: r.work && r.work.loc ? `${r.work.loc.x},${r.work.loc.y},${r.work.loc.z}` : null, mTarget: r.mTargetLoc ? `${Math.floor(r.mTargetLoc.x)},${Math.floor(r.mTargetLoc.y)},${Math.floor(r.mTargetLoc.z)}` : null, mTargetIn: targetIn, oreList: caveOreFieldList(effFound.ores, caveOwnCells(r)), direct: directList ? 1 : 0 }); // direct は ORE-DIRECT-01 (v0.5.379): 認定でなく直接目標化の入口で入洞判断へ進んだ評価。oreList は VIS-374 (v0.5.374): 帰属鉱石の typeId・via・own を残す (caveOreFieldList)
+  caveLog(bot, "cave:found", `session at=${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} air=${effFound.air} span=${effFound.span.join("x")} ores=${effFound.ores.length} frontier=${effFound.frontier.length}`, { ...(cand ? { ...caveDetectFields(effFound), ...caveClassifyFields(cand) } : caveDetectFields(effFound)), work: r.work && r.work.loc ? `${r.work.loc.x},${r.work.loc.y},${r.work.loc.z}` : null, mTarget: r.mTargetLoc ? `${Math.floor(r.mTargetLoc.x)},${Math.floor(r.mTargetLoc.y)},${Math.floor(r.mTargetLoc.z)}` : null, mTargetIn: targetIn, source: typeof surveyFoundSource === "function" ? surveyFoundSource(r) : "descent", oreList: caveOreFieldList(effFound.ores, caveOwnCells(r)), direct: directList ? 1 : 0 }); // direct は ORE-DIRECT-01 (v0.5.379): 認定でなく直接目標化の入口で入洞判断へ進んだ評価。oreList は VIS-374 (v0.5.374): 帰属鉱石の typeId・via・own を残す (caveOreFieldList)
   if (cand && typeof caveSelfDugSkip === "function" && caveSelfDugSkip(bot, r, cand, headKey, now)) return null; /* DEFER-ANCHOR-01 (v0.5.383): 認定対象が自分で掘った空間そのもの (確定できる時だけ) なら入洞の対象にしない */ const dec = decideEnter(effFound, { enabled: true, hostiles: visibleHostileCount(r), lavaNear: lava, hpPct, freeSlots, torches }, want);
-  if (!dec.enter) { caveLog(bot, "cave:skip", `session ${dec.why}`, { reason: caveReasonCategory(dec.why) }); r.caveCoolUntil = now + 60000; return null; }
+  if (!dec.enter) { caveLog(bot, "cave:skip", `session ${dec.why}`, { reason: caveReasonCategory(dec.why) }); r.caveCoolUntil = now + 60000; return null; } if (typeof caveEntryVeto === "function" && caveEntryVeto(bot, r, cand, headKey, directEligible, now)) return null; // v0.5.385: 取り下げ済みの錨の除外 / 戦略2 の割り込み (この tick は入洞しない)
   // ANCHOR-ENTRY-01 / DEFER-CAP-01 (v0.5.376, work-v374-goal/ANALYSIS §6-2):
   // 保留と引き継ぎの判定材料。holdKey は従来 ENTRY-HOLD が使っていた区画の
   // 同一性キー (分類器のキー、無ければ目標セルで代用) で、作業保留の区画単位
@@ -9916,7 +9916,7 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // 終了時に doneWhy と並べて区別できるようにする (区別の付け方は caveSessionReturn)。
   const enteredUseful = effFound.ores.filter((o) => want(o.typeId)).length;
   r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null, oreStall: null, frontierStall: null, rescans: 0, exhaustDeferrals: 0, rescanAt: 0, giveUps: 0, noUseful: enteredUseful === 0, portalPending: !!(cand && cand.anchorCell) && !caveTargetInCompartment(effFound, { x: Math.floor(entry.x), y: Math.floor(entry.y), z: Math.floor(entry.z) }) }; // rescans / exhaustDeferrals / rescanAt は EPISODE-GRACE-01・VIS-373 (v0.5.373)。giveUps は UNREACH-ABORT-01、noUseful は VIS-374 (v0.5.374)。portalPending は ANCHOR-ENTRY-01 (v0.5.376): 錨があり、入洞時点で Bot が区画の内側・接続口の隣にいない場合にだけ立ち、探索の最初の目標を接続口 (錨セル) への移動にする
-  try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(entry, dim.id, { source: "event" }); } catch {}
+  try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(entry, dim.id, { source: "event", anchor: r.cave.anchorCell }); } catch {}
   caveLog(bot, "cave:enter", `session ${dec.why} shallow=${dec.shallow} torches=${torches}`, { anchor: headKey || null, anchorCell: cand && cand.anchorCell ? `${cand.anchorCell.x},${cand.anchorCell.y},${cand.anchorCell.z}` : null, span: effFound.span ? effFound.span.join("x") : null, handover: handover ? 1 : 0, direct: directList ? 1 : 0 }); // VIS-376 (v0.5.376, work-v374-goal/ANALYSIS §7-1)。direct は ORE-DIRECT-01 (v0.5.379): 入洞区画の同一性 (錨・span) と引き継ぎ入洞かを EV に残す。探索側の cave:rescan の anchorMatch と突き合わせると、候補と入洞先の不一致が機械的に検出できる
   try { const ec = `${Math.floor(entry.x)},${Math.floor(entry.y)},${Math.floor(entry.z)}`; approachOpen(r, "cave_session", ec, "occupy", { legacy: "cave:enter", anchor: headKey || null, portalPending: r.caveS && r.caveS.portalPending ? 1 : 0, bodyDist: Math.round(Math.hypot(pos.x - entry.x, pos.y - entry.y, pos.z - entry.z) * 10) / 10 }); } catch {} // APPROACH-OBS-01: 入洞記録時点の実身体と入口の距離 (記録先行の検出)
   cavePlaceTorch(bot, r, "entry");
@@ -10038,10 +10038,10 @@ function caveSessionReturn(bot, owner, r) { if (typeof caveMigrated === "functio
   const nearEntry = Math.abs(feet.x - Math.floor(st.entry.x)) <= 2 && Math.abs(feet.y - Math.floor(st.entry.y)) <= 2 && Math.abs(feet.z - Math.floor(st.entry.z)) <= 2;
   if (nxt.done || nearEntry) {
     try { approachClose(r, "cave_session", "arrived", { why: cs.doneWhy || "", nearEntry: nearEntry && !nxt.done ? 1 : 0, found: st.found || 0, legacy: "caveSessionReturn" }); } catch {} caveLog(bot, "cave:return", `session done why=${cs.doneWhy || ""}${cs.noUseful ? ":no_useful" : ""} found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s${nearEntry && !nxt.done ? " near_entry=1" : ""}`, { why: cs.doneWhy || "", noUseful: cs.noUseful ? 1 : 0, blocked: Object.keys(cs.blocked || {}).length, giveUps: cs.giveUps || 0 }); // VIS-374 (v0.5.374, work-v372-goal-loop/ANALYSIS §6-4・§7): useful=0 で入洞したエピソードは why に :no_useful を付けて区別し、終了時点の blocked 件数と give_up 連続数も残す。内部の why 比較 (枯渇印・戦略の使い切り) は従来どおり cs.doneWhy の生値で行う
-    if (cs.doneWhy === "exhausted" || cs.doneWhy === "blocked_remain") { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, dim.id, st.found || 0); } catch {} }
+    if (cs.doneWhy === "exhausted" || cs.doneWhy === "blocked_remain") { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, dim.id, st.found || 0, { anchor: st.anchorCell }); } catch {} }
     const why = cs.doneWhy;
     r.cave = null; r.caveS = null; r.caveCoolUntil = now + 30000;
-    if (s && s.status === "active" && s.strategy === 0 && (why === "exhausted" || why === "blocked_remain")) { if (s.exhaustStrategy(why)) s.relocateRequested = true; }
+    if (!(typeof surveyInterruptResume === "function" && surveyInterruptResume(r, s)) && s && s.status === "active" && s.strategy === 0 && (why === "exhausted" || why === "blocked_remain")) { if (s.exhaustStrategy(why)) s.relocateRequested = true; }
     return null;
   }
   if (nxt.blocked) {
@@ -13308,7 +13308,7 @@ function persistBotShards(bot, base, writes, previous) { return writeBotShards({
 // v0.5.361 stage 2. Fixed-size adapter work on each decision, no terrain reads.
 const gatherSupervisor = new GatherSupervisor({ gapTicks: 40 });
 let gatherSerial = 0;
-const GATHER_EXECUTION_KEYS = ['oreSearch','oreRelocate','mineLeg','spiral','work','workChain','workHoldLeg','excWalk','tunnel','d2Anchor','cave','caveS','mineRelocTo','branchFace','mTargetLoc','mTargetEntity','mLock','returnLatch','tunnelExitHold','digUp','mineGain','mineDir','mineRelocAt','mineNoGainFor','mineRetry','mineNavigation','mineDepthShift','oreBranchOnly','tunnelPath','mTargetSince','mTargetType','mTargetKind','mTargetKey','mFound','resteerGuard','resteerHintCache','mStall','plainDigMission','plainDigFoldedFor','oreBudgetTask','oreBudgets','oreSearchTask','oreSearches','oreLegOwners','target','caveDisc','caveSessLastWhy','caveSessLastKey','cavePendingAt','caveEntryHold','caveEntryHoldSpent','caveDefer'];
+const GATHER_EXECUTION_KEYS = ['surveyAp','oreSearch','oreRelocate','mineLeg','spiral','work','workChain','workHoldLeg','excWalk','tunnel','d2Anchor','cave','caveS','mineRelocTo','branchFace','mTargetLoc','mTargetEntity','mLock','returnLatch','tunnelExitHold','digUp','mineGain','mineDir','mineRelocAt','mineNoGainFor','mineRetry','mineNavigation','mineDepthShift','oreBranchOnly','tunnelPath','mTargetSince','mTargetType','mTargetKind','mTargetKey','mFound','resteerGuard','resteerHintCache','mStall','plainDigMission','plainDigFoldedFor','oreBudgetTask','oreBudgets','oreSearchTask','oreSearches','oreLegOwners','target','caveDisc','caveSessLastWhy','caveSessLastKey','cavePendingAt','caveEntryHold','caveEntryHoldSpent','caveDefer'];
 const GATHER_PENDING_KEYS = ['pendingAfterTool','pendingGearSet','pendingConditionOrder','pendingHuntResume','pendingHuntOrder','requestedTool','toolAppliedLegIdx','toolNeed'];
 function gatherIdentity(s) { return { orderId:s.orderId, taskId:s.taskId, legId:s.legId, epoch:s.epoch, dimension:s.dimension }; }
 function isOwnedGather(r, leg = null) {
@@ -13381,7 +13381,7 @@ function endGatherOrder(bot,owner,r,route,reason=route,resumeCondition='owner_in
 function suspendGather(bot,owner,r,reason,resumeCondition='owner_instruction') {
   if(!isOwnedGather(r))return false;const s=r.gather.active;
   if(s.status==='suspended')return true;
-  s.memory={leg:r.mineLeg?{...r.mineLeg}:null,entry:r.oreSearch?.origin||null};
+  s.memory={...s.memory,leg:r.mineLeg?{...r.mineLeg}:null,entry:r.oreSearch?.origin||null}; // v0.5.385: 散策・割り込みの状態を suspend で失わない
   return endGatherOrder(bot,owner,r,'suspend',reason,resumeCondition);
 }
 function gatherMissionExit(bot,owner,r,route) {
@@ -13422,7 +13422,7 @@ function tickGatherSupervisor(bot,owner,r,ctx) {
     g.active=new GatherSession({orderId:`${legId}:order`,taskId,legId,dimension:bot.dimension.id,item:leg.item,need:leg.need||1,emit:(key,fields)=>gatherEmit(bot,r,key,fields)});
     g.active.leg=leg;leg.gatherOrderId=g.active.orderId;claimGatherState(bot,r,g.active);saveGather(bot,r);if(r.longtask)saveLongTask(bot,r);if(r.mission)persistMission(bot,r,true);
   }
-  const s=g.active;if(!s)return;
+  const s=g.active;if(typeof surveyGuard==="function")surveyGuard(r);if(!s)return;
   s.episodeOpen=!!r.cave; // EPISODE-HOLD-01 (v0.5.372, F3): 洞窟エピソード開放中は戦略0の zero-attempt 回転をエピソード側の完遂判定へ譲る (gather_session closeAttempt が読む)
   if(s.terminal){if(endGatherOrder(bot,owner,r,s.terminal.route,s.terminal.reason)){g.active=null;saveGather(bot,r);}return;}
   if(s.dimension!==bot.dimension.id){s.dimension=bot.dimension.id;s.epoch++;s.attempt=null;s.lastValidation=null;suspendGather(bot,owner,r,'dimension','world_revalidated');saveGather(bot,r);}
@@ -13456,7 +13456,7 @@ function tickGatherSupervisor(bot,owner,r,ctx) {
       claimGatherState(bot,r,s);saveGather(bot,r);
     }
   }
-  if(s.status==='active'&&s.strategy===0){try{caveDiscoverDrive(bot,owner,r,s);}catch{}} // DISCOVER-ALWAYS-01 (v0.5.379): 採取セッション活動中・洞窟戦略の間は、leg の占有に依らず発見評価を RESCAN 間隔で駆動する (読み取り専用・deferEntry)
+  if(s.status==='active'&&(s.strategy===0||s.strategy===2)){try{caveDiscoverDrive(bot,owner,r,s);}catch{}} // DISCOVER-ALWAYS-01 (v0.5.379): 採取セッション活動中・洞窟戦略の間は、leg の占有に依らず発見評価を RESCAN 間隔で駆動する (読み取り専用・deferEntry)
   if(s.status==='suspended'&&s.suspension?.reason==='all_strategies_stalled'&&!s.safetyCommitted){if(endGatherOrder(bot,owner,r,'stalled','all_strategies_stalled'))s.safetyCommitted=true;}
   if(g.reportPending&&owner){gatherEmit(bot,r,'gather:report',g.reportPending);g.reportPending=null;}
   if(system.currentTick-(s.savedTick||0)>=1200){s.savedTick=system.currentTick;saveGather(bot,r);}
@@ -13483,7 +13483,7 @@ function gatherCandidate(bot,st,c) {
   s.expose('candidate',c.id);if(c.state==='selected'&&s.lastCandidateId!==c.id){s.lastCandidateId=c.id;s.attempt=null;s.beginAttempt(`${s.epoch}:candidate:${c.id}:${s.attempts}`,'candidate');}if(s.candidates.size<s.seenLimit)s.candidates.set(c.id,c);
 }
 function gatherArrived(bot,r,move) {
-  const s=r.gather?.active;if(!s)return;s.arrive('relocation',oreOriginKey(move.dest));gatherAttempt(bot,r,`arrival:${oreOriginKey(move.dest)}`,'relocation','arrived');
+  const s=r.gather?.active;if(!s)return;s.arrive('relocation',oreOriginKey(move.dest));gatherAttempt(bot,r,`arrival:${oreOriginKey(move.dest)}`,'relocation','arrived');if(typeof surveyRearm==="function")surveyRearm(r,s);
 }
 function resumeGatherOrder(bot,owner,r) {
   const g=r.gather,s=g?.held||g?.active;if(!s||s.status!=='suspended')return false;
@@ -13590,7 +13590,7 @@ function caveDetourRefuse(bot, r, walk) {
 // 出口ルール (exitTunnelIfNeeded) の無効化: 洞窟エピソードに干渉する範囲 (セッション・洞窟状態・入洞保留中) だけを切る。坑道 leg 本体は単位H まで現行のまま
 function caveExitRuleOff(bot, r) {
   if (!caveMigrated(r)) return false;
-  const scope = r.caveS ? "session" : r.cave ? "cave" : (r.caveDefer || r.caveEntryHold) ? "entry_pending" : null;
+  const scope = r.caveS ? "session" : r.cave ? "cave" : (r.caveDefer || r.caveEntryHold) ? "entry_pending" : r.surveyAp ? "survey" : null;
   if (!scope) return false;
   const was = !!r.tunnelExiting;
   r.tunnelExiting = false; r.tunnelExitHold = null;
@@ -13608,7 +13608,7 @@ function caveEntryEnter(bot, owner, r, now, basis, c = {}) {
   if (!t.ok) return t;
   const entry = { x: pos.x, y: pos.y, z: pos.z };
   st.entry = entry; st.entered = true; st.startedAt = now; cs.route = caveCreateRoute(entry);
-  try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(entry, dim.id, { source: "event" }); } catch {}
+  try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(entry, dim.id, { source: "event", anchor: st.anchorCell, route: st.foundVia }); } catch {} if (typeof surveyNoteEntered === "function") surveyNoteEntered(r, st, entry);
   const waited = now - (cs.entry.since ?? now);
   caveLog(bot, "cave:enter", `session ${cs.entry.why || ""} shallow=${st.shallow} torches=${c.torches ?? ""} basis=${basis}`, { anchor: st.anchorKey || null, anchorCell: st.anchorCell ? `${st.anchorCell.x},${st.anchorCell.y},${st.anchorCell.z}` : null, span: cs.entry.span || null, handover: cs.entry.handover ? 1 : 0, direct: st.direct ? 1 : 0, basis, entryState: t.to, approachMs: waited, deferSpent: cs.entry.deferSpent ? 1 : 0 });
   try { approachOpen(r, "cave_session", `${Math.floor(entry.x)},${Math.floor(entry.y)},${Math.floor(entry.z)}`, "occupy", { legacy: "cave:enter", anchor: st.anchorKey || null, bodyDist: 0, basis }); } catch {}
@@ -13622,7 +13622,7 @@ function caveEntryAbandon(bot, r, why, now, detail = {}) {
   const st = r.cave;
   caveLog(bot, "cave:skip", `session entry_abandoned ${why}`, { reason: "entry_abandoned", why, anchor: st && st.anchorKey || null, ...detail });
   try { eventLog.ev("cave:entry_abandoned", { why, anchor: st && st.anchorKey || null, ...detail }); } catch {}
-  caveSessionRelease(bot, r, "entry_abandoned:" + why);
+  if (typeof surveyNoteBlocked === "function") surveyNoteBlocked(r, st, why, now); caveSessionRelease(bot, r, "entry_abandoned:" + why); if (typeof surveyInterruptResume === "function") surveyInterruptResume(r, r.gather?.active);
   r.caveCoolUntil = now + 60000;
   return null;
 }
@@ -13633,10 +13633,10 @@ function caveEntryTick(bot, owner, r, now) {
   if (e.state === ENTRY.ENTERED) { const t = startExploring(e); if (t.ok) { try { eventLog.ev("cave:entry_state", { from: t.from, to: t.to }); } catch {} } return undefined; }
   if (now - e.since > CAVE_APPROACH.ENTRY_MAX_MS) return caveEntryAbandon(bot, r, "entry_timeout", now, { waitedMs: now - e.since });
   if (bodyInsideCompartment(e.cellSet, bot.location) || !st.anchorCell) { caveApDrop(r, "inside_compartment"); caveEntryEnter(bot, owner, r, now, st.anchorCell ? "inside_compartment" : "already_inside"); return caveEntryTick(bot, owner, r, now); }
-  const res = caveApGo(bot, r, goalSpec({ kind: "frontier", cell: st.anchorCell }, { portal: true, taskId: r.mission?.id ?? null }), now);
+  const res = caveApGo(bot, r, goalSpec({ kind: "frontier", cell: st.anchorCell }, { portal: true, dig: !!e.dug, taskId: r.mission?.id ?? null }), now);
   const k = caveApClassify(res);
   if (k === "arrived") { caveApDrop(r, "portal_arrived"); caveEntryEnter(bot, owner, r, now, "portal_arrived"); return caveEntryTick(bot, owner, r, now); }
-  if (k === "blocked") return caveEntryAbandon(bot, r, "entry_unreachable", now, { reason: res.reason || null, replans: res.replans ?? null, methods: (res.attemptedMethods || []).join(",") });
+  if (k === "blocked" && typeof caveEntryLadder === "function" && caveEntryLadder(r, st, e, res)) return { found: false, detail: { state: "unknown", via: "cave_entry" } }; if (k === "blocked") return caveEntryAbandon(bot, r, "entry_unreachable", now, { reason: res.reason || null, replans: res.replans ?? null, methods: (res.attemptedMethods || []).join(",") });
   return { found: false, detail: { state: "unknown", via: "cave_entry" } };
 }
 // 作業中 (r.work) はセッションが移動を持たないが、実身体が区画へ入った (作業側の移動で入った) ことは ENTERED として成立させる
@@ -13648,11 +13648,11 @@ function caveEntryWatch(bot, owner, r, now) {
 // 発見 → セッション開始 (caveSessionDiscover の入洞判断が通った後)。r.cave / r.caveS は作るが、ENTERED は実身体が成立させるまで記録しない
 function caveEnterA(bot, owner, r, step, now, c) {
   const { pos, dec, effFound, cand, headKey, handover, torches, want, direct } = c; // direct: ORE-DIRECT-01 (v0.5.379) 直接目標化の入口で始めたエピソードの鉱石一覧 (無ければ null)
-  caveApDrop(r, "new_session");
+  if (typeof surveyDrop === "function") surveyDrop(r, "episode_start"); caveApDrop(r, "new_session");
   const entry = { x: pos.x, y: pos.y, z: pos.z }, feet = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
   const anchorCell = cand && cand.anchorCell ? { x: cand.anchorCell.x, y: cand.anchorCell.y, z: cand.anchorCell.z } : null;
   r.cave = { entry, startedAt: now, lastFindAt: null, shallow: dec.shallow, path: [], visited: new Set(), visitedXZ: new Set(), skip: {}, goal: null, torchDist: 0, found: 0, mission: r.mission?.id ?? null, session: true, anchorKey: headKey || null, anchorCell, entered: false, direct: direct || null };
-  const enteredUseful = effFound.ores.filter((o) => want(o.typeId)).length;
+  const enteredUseful = effFound.ores.filter((o) => want(o.typeId)).length; if (typeof surveyFoundSource === "function") r.cave.foundVia = surveyFoundSource(r);
   const spent = caveDeferSpent(r, headKey, now);
   r.caveS = { route: caveCreateRoute(entry), phase: "explore", attempts: {}, blocked: {}, goalAt: 0, wpKey: null, wpAt: 0, doneWhy: null, oreStall: null, frontierStall: null, rescans: 0, exhaustDeferrals: 0, rescanAt: 0, giveUps: 0, noUseful: enteredUseful === 0, portalPending: false, anchorLost: 0, apReq: null, entry: newEntry(now, { why: dec.why, handover: !!handover, span: effFound.span ? effFound.span.join("x") : null, cellSet: effFound.cellSet || null, deferSpent: spent }) };
   const inside = !anchorCell || caveTargetInCompartment(effFound, feet);
@@ -13759,10 +13759,10 @@ function caveSessionReturnA(bot, owner, r) {
   const nearEntry = Math.abs(feet.x - Math.floor(st.entry.x)) <= 2 && Math.abs(feet.y - Math.floor(st.entry.y)) <= 2 && Math.abs(feet.z - Math.floor(st.entry.z)) <= 2;
   if (nxt.done || nearEntry) {
     try { approachClose(r, "cave_session", "arrived", { why: cs.doneWhy || "", nearEntry: nearEntry && !nxt.done ? 1 : 0, found: st.found || 0, legacy: "caveSessionReturn", basis: "real_pose" }); } catch {} caveLog(bot, "cave:return", `session done why=${cs.doneWhy || ""}${cs.noUseful ? ":no_useful" : ""} found=${st.found} ${Math.round((now - st.startedAt) / 1000)}s${nearEntry && !nxt.done ? " near_entry=1" : ""}`, { why: cs.doneWhy || "", noUseful: cs.noUseful ? 1 : 0, blocked: Object.keys(cs.blocked || {}).length, giveUps: cs.giveUps || 0 });
-    if (cs.doneWhy === "exhausted" || cs.doneWhy === "blocked_remain") { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, dim.id, st.found || 0); } catch {} }
+    if (cs.doneWhy === "exhausted" || cs.doneWhy === "blocked_remain") { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, dim.id, st.found || 0, { anchor: st.anchorCell }); } catch {} }
     const why = cs.doneWhy;
     caveApDrop(r, "return_done"); r.cave = null; r.caveS = null; r.caveCoolUntil = now + 30000;
-    if (s && s.status === "active" && s.strategy === 0 && (why === "exhausted" || why === "blocked_remain")) { if (s.exhaustStrategy(why)) s.relocateRequested = true; }
+    if (!(typeof surveyInterruptResume === "function" && surveyInterruptResume(r, s)) && s && s.status === "active" && s.strategy === 0 && (why === "exhausted" || why === "blocked_remain")) { if (s.exhaustStrategy(why)) s.relocateRequested = true; }
     return null;
   }
   const direct = !!nxt.blocked; // 使える経由点が無い: 経由点のヒントを使わず、入口そのものを目標にした通常の接近で解く
@@ -14196,3 +14196,318 @@ function escalateSkipHalf(bot, r) {
   try { r.biomeEscape = null; r.biomeEscapeOffUntil = Math.max(r.biomeEscapeOffUntil || 0, Date.now() + 600000); } catch {}
   try { if (r.surfaceExit && typeof clearSurfaceExit === "function") clearSurfaceExit(bot, r, "escalate"); } catch {}
 }
+
+// ===== v0.5.385: SURFACE-SURVEY-01 / ENTRY-LADDER-01 / RAVINE-DETECT-01 / REENTRY-01 / CAVE-INTERRUPT-01 =====
+// 設計: brain_parts/solutions/surface-cave-search/DESIGN.md §2・§3・§12、根拠と判断点は PATCH_v0.5.385_README.md。
+// 判定の純粋核は survey_math.js / ravine_explore.js / world_memory.js (caveExhaustedMatch)。ここは配線だけ。
+// 戦略0 の内側のモード (revisit / survey) の正は s.memory.survey (素のオブジェクト)。episode は r.cave がある状態そのもの。
+// 移動は接近核 (caveAp) へ owner=SURVEY_OWNER の要求として渡す。実行状態は r.surveyAp (GATHER_EXECUTION_KEYS 登録済み) と、
+// 掃除後も要求を畳めるようにする印 r.surveyHeld だけ。
+const SURVEY_HOLD = Object.freeze({ found: false, detail: Object.freeze({ state: "unknown", via: "cave_survey" }) });
+const REVISIT_HOLD = Object.freeze({ found: false, detail: Object.freeze({ state: "unknown", via: "cave_revisit" }) });
+const cellTextOf = (c) => `${Math.floor(c.x)},${Math.floor(c.y)},${Math.floor(c.z)}`;
+function surveyKeep(list, value, max) { list.push(value); while (list.length > max) list.shift(); }
+
+// ---- 接近要求 ----
+function surveyApRelease(r, why) {
+  if (!r.surveyHeld) return false;
+  r.surveyHeld = false; r.surveyAp = null;
+  try { const h = caveAp().holderOf(r); if (h && h.ownerId === SURVEY_OWNER) { if (h.state === "active" || h.state === "suspended") caveAp().cancel(r, SURVEY_OWNER, why, Date.now()); caveAp().ack(r, null, SURVEY_OWNER); } } catch {}
+  return true;
+}
+// 外の都合 (エピソード・作業・戦略・安全系) で散策を中断する。次に散策が再開した時に1回だけ記録する
+function surveyDrop(r, why) {
+  if (!surveyApRelease(r, why)) return;
+  const sv = r.gather?.active?.memory?.survey; if (sv && sv.mode) sv.interrupted = why;
+}
+function surveyGuard(r) {
+  if (!r.surveyHeld) return;
+  const s = r.gather?.active;
+  if (!s || s.status !== "active") surveyDrop(r, "session_inactive");
+  else if (s.strategy !== 0) surveyDrop(r, "strategy_changed");
+  else if (r.cave) surveyDrop(r, "episode");
+}
+function surveyApGo(bot, r, key, req, now) {
+  if (!r.surveyAp || r.surveyAp.key !== key) {
+    surveyApRelease(r, "goal_changed");
+    if (!r.cave) caveApDrop(r, "survey_takeover"); // エピソードが無いのに残った cave_session の終端結果
+    const q = caveAp().request(r, req, now);
+    if (!q.accepted) return { status: "BUSY", reason: q.why || q.status };
+    r.surveyAp = { key, requestId: q.requestId }; r.surveyHeld = true;
+  }
+  const ctx = caveApCtx(bot, r, now);
+  if (!ctx) return { status: "WAITING", reason: "no_observation" };
+  const res = caveAp().tick(r, ctx);
+  if (!res || res.status === "CANCELLED") { r.surveyAp = null; return res || { status: "CANCELLED", reason: "no_request" }; }
+  return res;
+}
+
+// ---- 状態 ----
+function surveyState(s) {
+  if (!s.memory) s.memory = {};
+  const base = { mode: null, origin: null, originTile: null, nextIndex: 0, covered: [], coveredCount: 0, attempts: 0, stall: 0, skipped: 0, candidates: [], seenCandidates: [], blockedCandidates: [], revisitDone: [], ravines: [], disabled: null, startedAt: null, evalsAtRevisit: null, target: null, interrupted: null };
+  const sv = s.memory.survey || (s.memory.survey = {});
+  for (const k of Object.keys(base)) if (sv[k] === undefined) sv[k] = base[k];
+  return sv;
+}
+// 散策・再訪が発見を担っている間の状態 (記録の経路判定用)
+function surveyActive(r) {
+  const s = r.gather?.active, sv = s?.memory?.survey;
+  return s && s.status === "active" && s.strategy === 0 && !s.memory.interruptFrom && sv && !sv.disabled && sv.mode ? sv : null;
+}
+function surveyFoundSource(r) { const sv = surveyActive(r); return !sv ? "descent" : sv.mode === "revisit" ? "memory" : "surface"; }
+function surveyUsableEntries(bot, sv) {
+  try {
+    const wm = wmemOf(bot), known = wm?.knownCaves ? wm.knownCaves(bot.dimension.id) : [], p = bot.location;
+    const usable = known.filter((c) => c.ex !== 1 && (!c.k || c.k === "cave") && !sv.revisitDone.includes(cellTextOf(c)) && !(c.a && caveExhaustedMatch(known, { anchorKey: c.a })));
+    return surveyCandidateOrder(usable.map((c) => ({ key: cellTextOf(c), x: c.x, y: c.y, z: c.z, kind: "cave", oreExposed: false, cost: Math.hypot(c.x - p.x, c.y - p.y, c.z - p.z) })));
+  } catch { return []; }
+}
+function surveyEnterMode(bot, s, sv, mode, event, target = null) {
+  sv.mode = mode; sv.target = null; sv.evalsAtRevisit = null;
+  if (mode === "revisit") sv.target = { x: target.x, y: target.y, z: target.z, key: target.key };
+  else if (!sv.origin) { const p = bot.location; sv.origin = { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }; sv.originTile = surveyTileKey(sv.origin.x, sv.origin.z); sv.nextIndex = 0; sv.stall = 0; }
+  s.ev("survey", { event, mode, origin: sv.origin ? cellTextOf(sv.origin) : null, target: sv.target ? sv.target.key : null });
+}
+function surveySweep(bot, r, now) {
+  try { if (!r.lookSweepState) r.lookSweepState = createLookSweepState(); if (!r.lookSweepState.active) { let by; try { by = bot.getRotation?.()?.y; } catch {} startLookSweep(r.lookSweepState, now, by); } } catch {}
+}
+
+// ---- 駆動 (tickCaveSession のエピソードが無い分岐から) ----
+// 戻り値: null = この tick は従来判断へ渡す / hold = 散策が持つ (降下 leg を進めない)
+function tickCaveSurvey(bot, owner, r, step, ft, now) {
+  const s = r.gather?.active;
+  if (!s || s.status !== "active" || s.strategy !== 0 || r.cave) return null;
+  const wet = !!(r.liquidEscape || r.liquidRecovery || r.waterExit);
+  if (s.memory?.interruptFrom === 2) return wet ? null : surveyInterruptSettle(r, s);
+  // 譲る場面: 安全系 / 必要数に達した (完了判定は従来経路が持つ) / 注文対象が通常の探索で見えている / 直近の評価が入洞保留 / 別の移動が動いている
+  const yieldWhy = wet ? "safety_liquid" : s.ledger.have !== null && s.ledger.have >= s.need ? "need_met" : ft && ft.found ? "target_visible" : r.cavePendingAt != null && r.cavePendingAt === r.caveScanAt ? "entry_pending" : r.oreRelocate ? "relocating" : r.excWalk ? "exc_walk" : r.digUp ? "dig_up" : null;
+  if (yieldWhy) { surveyDrop(r, yieldWhy); return null; }
+  const observedAt = caveObservedAt(bot, r);
+  if (!observedAt) return null;
+  let sv = s.memory?.survey;
+  if (sv?.disabled) return null;
+  if (!sv || !sv.startedAt) {
+    if (standOnLiquid(bot.dimension, bot.location)) return null; // 乾いた足場に立ってから開始する
+    sv = surveyState(s);
+    const usable = surveyUsableEntries(bot, sv);
+    const mode = surveyModeDecision({ underground: isUnderground(bot, bot.location), revisitCount: usable.length });
+    sv.startedAt = now;
+    if (mode === "skip_underground") { sv.disabled = "underground"; s.ev("survey", { reason: "survey_skipped_underground" }); return null; }
+    surveyEnterMode(bot, s, sv, mode, "start", usable[0]);
+  }
+  sv = surveyState(s);
+  if (!sv.mode) { const usable = surveyUsableEntries(bot, sv); surveyEnterMode(bot, s, sv, surveyModeDecision({ revisitCount: usable.length, hasOrigin: !!sv.origin }), "mode", usable[0]); }
+  if (sv.interrupted) { s.ev("survey", { event: "resume", mode: sv.mode, why: sv.interrupted }); sv.interrupted = null; }
+  r.target = null; // 散策中の移動は接近層だけが持つ
+  return sv.mode === "revisit" ? tickSurveyRevisit(bot, r, s, sv, now) : tickSurveyWalk(bot, r, s, sv, observedAt, now);
+}
+function tickSurveyRevisit(bot, r, s, sv, now) {
+  const wait = sv.evalsAtRevisit;
+  if (wait) { // 到着後: 発見評価が数回走る (入口が現存すればエピソードが先に始まる) のを待ってから次を選ぶ
+    if (r.caveScanAt !== wait.at) { wait.at = r.caveScanAt ?? null; wait.n++; }
+    if (wait.n >= SURVEY.REVISIT_RECHECK_EVALS) { sv.evalsAtRevisit = null; sv.mode = null; sv.target = null; }
+    return REVISIT_HOLD;
+  }
+  const t = sv.target;
+  if (!t) { sv.mode = null; return REVISIT_HOLD; }
+  const res = surveyApGo(bot, r, `revisit:${t.key}`, surveyRevisitRequest(t, r.mission?.id ?? null), now), k = classifyApproach(res);
+  if (res.status === "BUSY") return null;
+  if (k === "arrived") {
+    surveyApRelease(r, "revisit_arrived"); surveyKeep(sv.revisitDone, t.key, SURVEY_LIMITS.REVISIT_KEEP);
+    sv.evalsAtRevisit = { at: r.caveScanAt ?? null, n: 0 }; surveySweep(bot, r, now);
+    s.arrive("survey", `revisit:${t.key}`); s.ev("survey", { event: "revisit_arrived", target: t.key });
+  } else if (k === "blocked") {
+    surveyApRelease(r, "revisit_blocked"); surveyKeep(sv.revisitDone, t.key, SURVEY_LIMITS.REVISIT_KEEP);
+    s.ev("survey", { event: "revisit_skip", target: t.key, reason: res.reason || "blocked" }); sv.mode = null; sv.target = null;
+  }
+  return REVISIT_HOLD;
+}
+function tickSurveyWalk(bot, r, s, sv, observedAt, now) {
+  if (!r.surveyAp && r.lookSweepState?.active) return SURVEY_HOLD; // 経由点での見回しの間は立ち止まる
+  const wp = surveyWaypointAt(sv.origin, sv.nextIndex);
+  if (!wp) return surveySpiralDone(bot, r, s, sv);
+  const res = surveyApGo(bot, r, `wp:${sv.originTile}:${sv.nextIndex}`, surveyWaypointRequest(wp, bot.location.y, r.mission?.id ?? null), now), k = classifyApproach(res);
+  if (res.status === "BUSY") return null;
+  if (k === "arrived") surveyArrive(bot, r, s, sv, observedAt, now);
+  else if (k === "blocked") {
+    surveyApRelease(r, "waypoint_blocked");
+    s.ev("survey", { event: "waypoint_skip", index: sv.nextIndex, tile: surveyTileKey(wp.x, wp.z), reason: res.reason || "blocked" });
+    sv.stall++; sv.attempts++; sv.skipped++; sv.nextIndex++;
+    if (sv.stall >= SURVEY.STALL_ATTEMPTS) return surveyExhaust(bot, r, s, sv, "survey_stalled");
+  }
+  return SURVEY_HOLD;
+}
+// 観測空間に記録のあるセル位置 (列挙だけ。typeId は caveObservedAt の reader で読む)
+function surveyObservedCells(bot, r) {
+  try {
+    const space = perceptionShadow.spaceFor(bot, r, system.currentTick); if (!space?.cells) return null;
+    const dimId = bot.dimension.id, out = [];
+    for (const rec of space.cells.values()) if (rec.dimension === dimId && rec.state === "OBSERVED" && rec.cell) out.push(rec.cell);
+    return out;
+  } catch { return null; }
+}
+// 列 (x,z) の地表を観測したか: 現在の y を中心とする窓に観測済みの固体セルがある
+function surveyColumnReader(observedAt, cells, y) {
+  const lo = y - SURVEY_LIMITS.COLUMN_DOWN, hi = y + SURVEY_LIMITS.COLUMN_UP;
+  const solid = (x, yy, z) => { const id = observedAt(x, yy, z); return id != null && !/(^|:)(air|cave_air|void_air|water|flowing_water|lava|flowing_lava)$/.test(id); };
+  if (!cells) return (x, z) => { for (let yy = hi; yy >= lo; yy--) if (solid(x, yy, z)) return true; return false; };
+  const cols = new Set();
+  for (const c of cells) if (c.y >= lo && c.y <= hi && solid(c.x, c.y, c.z)) cols.add(`${Math.floor(c.x)},${Math.floor(c.z)}`);
+  return (x, z) => cols.has(`${x},${z}`);
+}
+function surveyArrive(bot, r, s, sv, observedAt, now) {
+  surveyApRelease(r, "waypoint_arrived");
+  const p = bot.location, cells = surveyObservedCells(bot, r), column = surveyColumnReader(observedAt, cells, Math.floor(p.y));
+  const here = surveyTileKey(p.x, p.z), [tx, tz] = here.split(",").map(Number);
+  for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+    const key = `${tx + dx},${tz + dz}`;
+    if (sv.covered.includes(key) || !surveyTileInRegion(sv.origin, tx + dx, tz + dz) || !surveyTileCovered(column, tx + dx, tz + dz)) continue;
+    surveyKeep(sv.covered, key, SURVEY_LIMITS.COVERED_KEEP); sv.coveredCount++; s.expose("tile", key);
+  }
+  s.arrive("survey", `${sv.originTile}:${sv.nextIndex}`);
+  surveySweep(bot, r, now);
+  s.ev("survey", { event: "waypoint_arrived", index: sv.nextIndex, tile: here, covered: sv.coveredCount });
+  sv.stall = 0; sv.attempts++; sv.nextIndex++;
+  surveyRavineScan(bot, r, sv, observedAt, cells);
+}
+// 渓谷は発見と記録だけ (降下しない)
+function surveyRavineScan(bot, r, sv, observedAt, cells) {
+  try {
+    const found = detectRavineObserved(observedAt, bot.location, { ignore: caveOwnCells(r), cells });
+    const wm = wmemOf(bot);
+    for (const c of found.candidates) {
+      if (c.knowledge !== "confirmed" || sv.ravines.includes(c.key)) continue;
+      surveyKeep(sv.ravines, c.key, SURVEY_LIMITS.LIST_KEEP);
+      const known = wm?.knownCaves ? wm.knownCaves(bot.dimension.id) : [];
+      if (known.some((k) => k.k === "ravine" && k.ax === c.axis && Math.hypot(k.x - c.rimCell.x, k.z - c.rimCell.z) <= RAVINE.RANGE)) continue; // 同じ割れ目の別の縁を二重に数えない
+      eventLog.ev("ravine:found", { key: c.key, axis: c.axis, length: c.length, width: c.width, depth: c.depth, bottom: c.bottom, ores: c.ores.length });
+      if (wm?.recordCave) wm.recordCave(c.rimCell, bot.dimension.id, { kind: "ravine", axis: c.axis, length: c.length });
+      if (c.bottom === "water" || c.bottom === "lava") eventLog.ev("ravine:skip", { reason: `bottom_${c.bottom}`, key: c.key });
+    }
+  } catch (e) { try { noteFail(bot, "survey:ravine_scan", e); } catch {} }
+}
+
+// ---- 地域の使い切りと再武装 ----
+function surveySpiralDone(bot, r, s, sv) {
+  const usable = surveyUsableEntries(bot, sv);
+  if (surveyRegionExhausted({ spiralDone: true, coveredCount: sv.coveredCount, candidateCount: sv.candidates.length, memoryUsableCount: usable.length })) return surveyExhaust(bot, r, s, sv, "no_entrance_observed");
+  if (usable.length) { surveyEnterMode(bot, s, sv, "revisit", "mode", usable[0]); return REVISIT_HOLD; }
+  // 認定したが入れない候補だけが残った: 発見評価を数えて、進まなければ使い切る
+  if (r.caveScanAt !== sv.candidateWaitAt) { sv.candidateWaitAt = r.caveScanAt ?? null; sv.stall++; }
+  return sv.stall >= SURVEY.STALL_ATTEMPTS ? surveyExhaust(bot, r, s, sv, "survey_stalled") : SURVEY_HOLD;
+}
+function surveyExhaust(bot, r, s, sv, reason) {
+  surveyApRelease(r, "region_exhausted");
+  s.ev("survey", { event: "exhausted", reason, covered: sv.coveredCount, attempts: sv.attempts, skipped: sv.skipped });
+  if (s.exhaustStrategy(reason)) { s.relocateRequested = true; s.memory.surveyRearm = true; }
+  s.memory.survey = { mode: null, startedAt: sv.startedAt, exhausted: reason, blockedCandidates: sv.blockedCandidates, revisitDone: sv.revisitDone };
+  saveGather(bot, r);
+  return SURVEY_HOLD;
+}
+// 散策の使い切りで始まった再配置が着いたら、新しい起点で戦略0 を再び使う (J-S4)。エピソード完遂による使い切りは対象外
+function surveyRearm(r, s) {
+  if (!s || s.status !== "active" || s.strategy !== 1 || !s.memory?.surveyRearm) return false;
+  const sv = s.memory.survey;
+  s.strategy = 0; s.zeros[0] = 0; s.relocateRequested = false; delete s.memory.surveyRearm;
+  s.memory.survey = { mode: null, startedAt: null, blockedCandidates: sv?.blockedCandidates || [], revisitDone: sv?.revisitDone || [] }; // 未初期化 (起点は作り直す)。除外と再訪済みは引き継ぐ
+  s.ev("strategy", { from: 1, to: 0, reason: "survey_rearm" });
+  s.ev("survey", { event: "rearm" });
+  return true;
+}
+
+// ---- 候補の会計と除外 (caveSessionDiscover から) ----
+// 認定より前の除外: 候補の錨が枯渇記録と一致すれば見送る。散策中は候補を区画ごとに1回記録する
+function caveCandidateGate(bot, r, cand, headKey, now) {
+  if (!cand) return false;
+  const anchorKey = cand.anchorCell ? cellTextOf(cand.anchorCell) : null;
+  let done = null;
+  if (anchorKey) { try { const wm = wmemOf(bot); done = caveExhaustedMatch(wm?.knownCaves ? wm.knownCaves(bot.dimension.id) : [], { anchorKey }); } catch {} }
+  try { surveyNoteCandidate(r, cand, headKey, !!done); } catch {}
+  if (!done) return false;
+  caveLog(bot, "cave:skip", `session known_exhausted key=${headKey}`, { reason: "known_exhausted", key: headKey, anchorCell: anchorKey });
+  r.caveCoolUntil = now + 60000;
+  return true;
+}
+function surveyNoteCandidate(r, cand, headKey, exhausted) {
+  const sv = surveyActive(r);
+  if (!sv || sv.mode !== "survey" || !headKey) return;
+  if (!exhausted && cand.labels?.target === "target" && !sv.candidates.includes(headKey)) surveyKeep(sv.candidates, headKey, SURVEY_LIMITS.LIST_KEEP);
+  if (sv.seenCandidates.includes(headKey)) return;
+  surveyKeep(sv.seenCandidates, headKey, SURVEY_LIMITS.LIST_KEEP);
+  eventLog.ev("survey:candidate", { key: headKey, target: exhausted ? "exhausted" : cand.labels?.target ?? null, reason: cand.labels?.reason ?? null, portal: cand.anchorCell ? 1 : 0, source: "surface" });
+}
+function surveyForgetCandidate(sv, key) { if (sv?.candidates) sv.candidates = sv.candidates.filter((k) => k !== key); }
+function surveyNoteEntered(r, st, entry) {
+  const sv = r.gather?.active?.memory?.survey; if (!sv || sv.disabled) return;
+  surveyForgetCandidate(sv, st.anchorKey);
+  if (sv.revisitDone) surveyKeep(sv.revisitDone, cellTextOf(entry), SURVEY_LIMITS.REVISIT_KEEP); // 出てきたばかりの入口へは再訪しない
+}
+// 入洞の取り下げ: 錨ごとに数える。枯渇印は付けない (blocked は枯渇ではない)
+function surveyNoteBlocked(r, st, why, now) {
+  const s = r.gather?.active; if (!s || !st || s.memory?.survey?.disabled) return;
+  const sv = surveyState(s); // 散策の初回駆動より前の取り下げも数える (startedAt が無いので初期化は後で通常どおり走る)
+  surveyForgetCandidate(sv, st.anchorKey);
+  if (!st.anchorCell) return;
+  const anchor = cellTextOf(st.anchorCell), list = sv.blockedCandidates || (sv.blockedCandidates = []);
+  let b = list.find((x) => x.anchor === anchor);
+  if (!b) { b = { key: st.anchorKey || null, anchor, n: 0 }; surveyKeep(list, b, SURVEY_LIMITS.LIST_KEEP); }
+  b.n++; b.why = why; b.at = now;
+}
+// 入洞判断 (decideEnter) が通った後: 取り下げを繰り返した錨は見送る。戦略2 の評価はここで必ず止め、認定が確定していれば戦略0 へ割り込む
+function caveEntryVeto(bot, r, cand, headKey, directEligible, now) {
+  const s = r.gather?.active; if (!s) return false;
+  const anchorKey = cand?.anchorCell ? cellTextOf(cand.anchorCell) : null;
+  if (anchorKey && s.memory?.survey?.blockedCandidates?.some((b) => b.anchor === anchorKey && b.n >= SURVEY_LIMITS.BLOCKED_MAX)) {
+    caveLog(bot, "cave:skip", `session survey_candidate_blocked ${anchorKey}`, { reason: "survey_candidate_blocked", key: headKey, anchorCell: anchorKey });
+    surveyForgetCandidate(s.memory.survey, headKey);
+    r.caveCoolUntil = now + 60000;
+    return true;
+  }
+  if (s.strategy !== 2) return false;
+  const certified = cand?.labels?.target === "target" || directEligible === true;
+  if (surveyInterruptDecision({ strategy: s.strategy, certified, safetyHeld: !!(r.liquidEscape || r.liquidRecovery || r.waterExit || r.mission?.status === "suspended"), sessionSuspended: s.status !== "active" })) {
+    s.ev("cave_interrupt", { anchor: headKey || null, strategy: 2 });
+    s.memory = { ...s.memory, interruptFrom: 2, interruptEvals: 0, interruptScanAt: r.caveScanAt ?? null };
+    s.strategy = 0; s.zeros[0] = 0;
+    s.ev("strategy", { from: 2, to: 0, reason: "cave_interrupt" });
+    saveGather(bot, r);
+  }
+  return true;
+}
+// 割り込み後、入洞が始まるまで: 新しい掘削を始めずに通常の入洞判断を待つ。見送られた・認定が続かない場合は掘削へ戻る
+function surveyInterruptSettle(r, s) {
+  const m = s.memory;
+  if ((r.caveCoolUntil || 0) > Date.now()) { surveyInterruptResume(r, s, "entry_refused"); return null; }
+  if ((r.caveScanAt ?? null) !== m.interruptScanAt) { m.interruptScanAt = r.caveScanAt ?? null; if (r.cavePendingAt !== r.caveScanAt) m.interruptEvals = (m.interruptEvals || 0) + 1; }
+  if (m.interruptEvals >= SURVEY_LIMITS.INTERRUPT_EVALS) { surveyInterruptResume(r, s, "not_confirmed"); return null; }
+  return { found: false, detail: { state: "unknown", via: "cave_interrupt" } };
+}
+// 割り込みの終わり: 完遂形でも戦略は使い切らず、戦略2 へ戻す。戻り値 true = 割り込み由来のエピソードだった
+function surveyInterruptResume(r, s, why = "episode_end") {
+  if (!s || s.memory?.interruptFrom !== 2) return false;
+  delete s.memory.interruptFrom; delete s.memory.interruptEvals; delete s.memory.interruptScanAt;
+  if (s.strategy === 0) { s.strategy = 2; s.ev("strategy", { from: 0, to: 2, reason: "cave_interrupt_resume", why }); }
+  return true;
+}
+
+// ---- 進入の再試行と legacy 経路の世界記憶 ----
+// 接続口が歩行・落下で届かない時、掘削ありの方針で1回だけ接近し直す (ENTRY_MAX_MS は据え置き)
+function caveEntryLadder(r, st, e, res) {
+  if (e.dug) return false;
+  e.dug = true;
+  try { eventLog.ev("cave:entry_ladder", { step: "stair_dig", reason: res?.reason || null, anchor: st.anchorKey || null }); } catch {}
+  caveApDrop(r, "entry_ladder");
+  return true;
+}
+function caveLegacyExhaustedSkip(bot, r, now) {
+  try {
+    const wm = wmemOf(bot), done = caveExhaustedMatch(wm?.knownCaves ? wm.knownCaves(bot.dimension.id) : [], { pos: bot.location });
+    if (!done) return false;
+    caveLog(bot, "cave:skip", `known_exhausted at=${done.x},${done.y},${done.z}`, { reason: "known_exhausted" });
+    r.caveCoolUntil = now + 60000;
+    return true;
+  } catch { return false; }
+}
+function caveLegacyRecord(bot, r) { try { const wm = wmemOf(bot); if (wm?.recordCave) wm.recordCave(r.cave.entry, bot.dimension.id, { source: "event" }); } catch {} }
+function caveLegacyExhaust(bot, st) { try { const wm = wmemOf(bot); if (wm?.markCaveExhausted) wm.markCaveExhausted(st.entry, bot.dimension.id, st.found || 0); } catch {} }

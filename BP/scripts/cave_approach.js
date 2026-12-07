@@ -31,6 +31,7 @@ export const CAVE_POLICY = Object.freeze({
   ore:      Object.freeze({ allowDig: true,  allowPlace: true, allowDrop: true, allowSwim: true, maxBlocks: 8, maxBreaks: 6 }),
   frontier: Object.freeze({ allowDig: false, allowPlace: true, allowDrop: true, allowSwim: true, maxBlocks: 8, maxBreaks: 0 }),
   portal:   Object.freeze({ allowDig: false, allowPlace: true, allowDrop: true, allowSwim: true, maxBlocks: 8, maxBreaks: 0 }),
+  portal_dig: Object.freeze({ allowDig: true, allowPlace: true, allowDrop: true, allowSwim: true, maxBlocks: 32, maxBreaks: 64 }), // v0.5.385: 接続口が歩行・落下で届かない時の再試行 1 回分 (J-I9 の範囲)
   return:   Object.freeze({ allowDig: true,  allowPlace: true, allowDrop: true, allowSwim: true, maxBlocks: 8, maxBreaks: 16 }),
 });
 
@@ -39,13 +40,13 @@ const ck = (c) => `${F(c.x)},${F(c.y)},${F(c.z)}`;
 const centerOf = (c) => ({ x: F(c.x) + 0.5, y: F(c.y), z: F(c.z) + 0.5 });
 
 // 洞窟の目標 {kind: "ore"|"frontier", cell, typeId?} → { key, kind, cell, req }。portal は接続口 (錨セル)
-export function goalSpec(goal, { portal = false, taskId = null } = {}) {
+export function goalSpec(goal, { portal = false, dig = false, taskId = null } = {}) {
   const cell = { x: F(goal.cell.x), y: F(goal.cell.y), z: F(goal.cell.z) };
   if (goal.kind === "ore") {
     return { key: `ore:${ck(cell)}`, kind: "ore", cell, req: { ownerId: CAVE_APPROACH.OWNER, taskId, target: { kind: "block", cell, expected: goal.typeId || null, evidence: "observed" }, arrival: "work_ready", policy: { ...CAVE_POLICY.ore } } };
   }
   const kind = portal ? "portal" : "frontier";
-  return { key: `${kind}:${ck(cell)}`, kind, cell, req: { ownerId: CAVE_APPROACH.OWNER, taskId, target: { kind: "position", pos: centerOf(cell), evidence: "observed" }, arrival: "occupy", tolerance: portal ? 0 : 1, policy: { ...CAVE_POLICY[kind] } } };
+  return { key: `${kind}:${ck(cell)}${portal && dig ? ":dig" : ""}`, kind, cell, req: { ownerId: CAVE_APPROACH.OWNER, taskId, target: { kind: "position", pos: centerOf(cell), evidence: "observed" }, arrival: "occupy", tolerance: portal ? 0 : 1, policy: { ...CAVE_POLICY[portal && dig ? "portal_dig" : kind] } } };
 }
 
 // 帰還: 目標は入口。経由点グラフ (実通行辺) は記憶＋費用ヒントとして、次の経由点を中間の接近目標にする。

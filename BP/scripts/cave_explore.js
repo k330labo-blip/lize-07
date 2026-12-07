@@ -762,7 +762,7 @@ export function caveMergeDirectOres(found, direct, observedAt, want, skip = {}) 
 // 評価の実行条件 (RESCAN_MS・caveCoolUntil・caveEnabled) は従来どおり。
 export function caveDiscoverDriveDue(s, now) {
   if (!s || !s.sessionActive) return { due: false, why: "no_session" };
-  if (s.strategy !== 0) return { due: false, why: "not_cave_strategy" };
+  if (s.strategy !== 0 && s.strategy !== 2) return { due: false, why: "not_cave_strategy" }; // v0.5.385: 戦略2 (ブランチマイニング) 中も割り込みのために評価する
   if (!s.enabled) return { due: false, why: "disabled" };
   if (s.hasEpisode) return { due: false, why: "episode_open" };
   if (now - (s.gateAt || 0) < CAVE.RESCAN_MS) return { due: false, why: "gate_running" };

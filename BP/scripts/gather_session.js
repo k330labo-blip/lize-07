@@ -34,8 +34,11 @@ export class GatherSession {
   }
   collected(amount) { if(Number.isFinite(amount)&&amount>0)this.ledger.collected+=amount; } // Diagnostic only; pickup is not progress.
   first(key) { if(this.seen.has(key)||this.seen.size>=this.seenLimit)return false;this.seen.add(key);return true; }
+  // v0.5.385: 散策のタイル被覆・経由点到着は別枠 (古い順に捨てる・非保存)。共有の seen を使うと数十本の経由点で枠が埋まり、
+  // 以後の候補・到着が進捗に数えられなくなる。重複排除は呼び出し側 (被覆集合・経由点番号) も持つ。
+  firstSurvey(key) { const set=this.surveySeen||(this.surveySeen=new Set());if(set.has(key))return false;set.add(key);if(set.size>this.seenLimit)set.delete(set.values().next().value);return true; }
   expose(kind,id,identity) {
-    if(this.status!=='active'||identity&&!this.accepts(identity)||!this.first(`${this.dimension}|${kind}|${id}`))return false;
+    if(this.status!=='active'||identity&&!this.accepts(identity)||!(kind==='tile'?this.firstSurvey(`${this.dimension}|${kind}|${id}`):this.first(`${this.dimension}|${kind}|${id}`)))return false;
     this.ledger.exposure++;this.ev('progress',{kind:'exposure',delta:1,source:kind});return true;
   }
   approach(id,distance) {
@@ -45,7 +48,7 @@ export class GatherSession {
     if(distance>=old)return false;this.best.set(id,distance);this.ledger.advance+=old-distance;this.ev('progress',{kind:'advance',delta:old-distance});return true;
   }
   arrive(kind,id) {
-    if(this.status!=='active'||!this.first(`${this.dimension}|arrival:${kind}|${id}`))return false;
+    if(this.status!=='active'||!(kind==='survey'?this.firstSurvey(`${this.dimension}|arrival:${kind}|${id}`):this.first(`${this.dimension}|arrival:${kind}|${id}`)))return false;
     this.ledger.advance++;this.ev('progress',{kind:'advance',delta:1,source:kind});return true;
   }
   beginAttempt(token,kind) {

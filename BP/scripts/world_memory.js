@@ -143,6 +143,28 @@ function sanitizeContents(v) {
     return out;
   } catch { return undefined; }
 }
+// REENTRY-01 (v0.5.385): 洞窟記録の任意フィールド (a=錨 / k=種別 / ax=軸 / len=長さ / rt=発見経路 / ep=元の入口)。
+// 保存形式の版は上げない: 旧記録に無くても読める。
+const cellText = (p) => `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+function caveExtraFields(opts, prev) {
+  const out = {};
+  for (const f of ["a", "k", "ax", "len", "rt", "ep"]) if (prev?.[f] !== undefined) out[f] = prev[f];
+  if (opts.anchor) out.a = cellText(opts.anchor);
+  if (opts.kind) out.k = opts.kind;
+  if (opts.axis) out.ax = opts.axis;
+  if (Number.isFinite(opts.length)) out.len = opts.length;
+  if (opts.route) out.rt = opts.route;
+  return out;
+}
+// 枯渇記録との照合 (純粋)。records は knownCaves の戻りの形 {x,y,z,ex,a?}。
+// 錨があれば同じ錨の記録だけ (近傍では照合しない = 別区画の巻き添え防止)。錨が無い場合だけ pos から radius 以内。
+export function caveExhaustedMatch(records, { anchorKey = null, pos = null, radius = 24 } = {}) {
+  const done = (records || []).filter((c) => c && c.ex === 1);
+  if (anchorKey) return done.find((c) => `${c.x},${c.y},${c.z}` === anchorKey || c.a === anchorKey) || null;
+  if (!pos) return null;
+  return done.find((c) => Math.hypot(c.x - Math.floor(pos.x), c.y - Math.floor(pos.y), c.z - Math.floor(pos.z)) <= radius) || null;
+}
+
 export function createWorldMemory(adapter, options = {}) {
   if (!adapter || typeof adapter.load !== "function" || typeof adapter.save !== "function") {
     throw new TypeError("createWorldMemory: adapter { load(), save(s) } が必要です");
@@ -515,13 +537,41 @@ export function createWorldMemory(adapter, options = {}) {
       v: (prev?.v || 0) + 1,
       ex: opts.exhausted ? 1 : (prev?.ex || 0),
       o: (prev?.o || 0) + (Number.isFinite(opts.oresTaken) && opts.oresTaken > 0 ? Math.floor(opts.oresTaken) : 0),
+      ...caveExtraFields(opts, prev),
     };
     pruneMapByAge(data.caves, opt.maxCaves);
     dirty = true;
     return key;
   }
 
-  function markCaveExhausted(pos, dim = DEFAULT_DIM, oresTaken = 0) {
+  // REENTRY-01 (v0.5.385): 枯渇印の同一性を錨へ寄せる。錨キー・a が一致する記録 (と、同じ入口の錨なし記録) を
+  // 錨キーへまとめる。元の入口位置は ep に残す。
+  function markCaveExhaustedAt(pos, dim, oresTaken, anchor) {
+    const key = posKey(dim, anchor), entryKey = posKey(dim, pos);
+    const anchorText = cellText(anchor), prefix = key.slice(0, key.indexOf(":") + 1);
+    const matched = Object.keys(data.caves).filter((k) => k === key || (k.startsWith(prefix) && data.caves[k].a === anchorText) || (k === entryKey && !data.caves[k].a));
+    if (!matched.length) {
+      recordCave(anchor, dim, { exhausted: true, oresTaken, anchor });
+      if (entryKey !== key) data.caves[key].ep = cellText(pos);
+      return key;
+    }
+    const baseKey = matched.includes(key) ? key : matched.includes(entryKey) ? entryKey : matched[0];
+    const rec = { ...data.caves[baseKey], a: anchorText };
+    for (const k of matched) {
+      if (k !== baseKey) { rec.v = (rec.v || 0) + (data.caves[k].v || 0); rec.o = (rec.o || 0) + (data.caves[k].o || 0); }
+      if (k !== key && !rec.ep) rec.ep = k.slice(prefix.length);
+      delete data.caves[k];
+    }
+    rec.ex = 1;
+    rec.o = (rec.o || 0) + (Number.isFinite(oresTaken) && oresTaken > 0 ? Math.floor(oresTaken) : 0);
+    rec.t = now();
+    data.caves[key] = rec;
+    dirty = true;
+    return key;
+  }
+
+  function markCaveExhausted(pos, dim = DEFAULT_DIM, oresTaken = 0, opts = {}) {
+    if (opts && opts.anchor) return markCaveExhaustedAt(pos, dim, oresTaken, opts.anchor);
     const key = posKey(dim, pos);
     const prev = data.caves[key];
     if (!prev) { recordCave(pos, dim, { exhausted: true, oresTaken }); return key; }
