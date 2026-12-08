@@ -15,7 +15,8 @@
 //   inventory { blocks }  置けるブロックの数
 //   caps { climb, canBreak(typeId) }   身体の能力 (climb は BDS 実証まで false が既定 → method_unavailable)
 //   body { walkTo(dest,o), breakAt(cell,o), placeBlock(cell,o), climbTo?(dest,o) }  身体指令 (使用権 token つき)。teleport は持たない
-//   budget                探索の 1 tick あたりの展開数 (省略=無制限。再開可能)
+//   budget                探索の 1 tick あたりの展開数 (省略・非有限=cfg.STEP_BUDGET (1500)。v0.5.394 で無制限の既定を廃止。再開可能)
+//                         診断 (diagnose) も 1 tick あたり min(budget, cfg.DIAG_STEP_BUDGET) − その tick の探索の展開数 までで、続きは次の tick
 //   exposed?(cell)        掘って露出したセルを観測として登録する口 (任意)
 //
 // 身体への指令は使用権 (body_lease.js の gate: requestId / epoch / operationId) 経由でのみ出す。
@@ -24,9 +25,26 @@
 import {
   APPROACH, makeCfg, STATUS, RETRY_CONDITION, keyOf, feetCellOf, makeReader, nodeInfo, arrivalCheck, targetPoint, targetKeyOf, capKeyOf, failKey,
   createSearch, diagnose, firstUnknownPrefix, stanceCandidates, planFingerprint, planStance,
+  createDiagnosis, finiteBudget, hash32,
 } from "./approach_math.js";
 
 export { APPROACH, makeCfg, STATUS, BLOCKED_REASONS, WAITING_REASONS, RETRY_CONDITION } from "./approach_math.js";
+
+// v0.5.394: 診断を独立セクション approach:diagnose として計測する口。main.js がセクション・プロファイラを注入する
+// (createApproach の hooks.prof が優先)。未注入なら素通り。計測の有無で挙動は変わらない。
+let moduleProf = null;
+export function setApproachProfiler(prof) { moduleProf = prof && typeof prof.section === "function" ? prof : null; }
+// 診断結果のキャッシュ (slot ごと)。同一の診断対象 = 目標・到達条件・始点・能力条件 (capKey)・資源・方針・失敗保持の集合・
+// 観測の版 (revision) が同じ間は再実行しない。観測の版が無い (revision 未提供) ときはキャッシュしない。
+const DIAG_CACHE_MAX = 16;
+function diagKeyOf(a, args, skipUnknown, rev) {
+  if (rev == null) return null;
+  let tgt, pol;
+  try { tgt = hash32(JSON.stringify(a.req.target)); pol = hash32(JSON.stringify(args.policy)); } catch { return null; }
+  const f = args.failures, st = args.start, h = args.standHint, res = args.res;
+  const fsig = f && f.size ? f.size + ":" + hash32([...f.keys()].join("\n")) : "0";
+  return [a.tk, tgt, a.req.arrival, a.req.tolerance ?? "", keyOf(st.x, st.y, st.z), h ? keyOf(h.x, h.y, h.z) : "-", a.capKey, `${res.breaksLeft}/${res.placesLeft}/${res.invBlocks}`, pol, fsig, skipUnknown ? 1 : 0, rev].join("|");
+}
 
 const OWNER = "approach";
 const TERMINAL = new Set([STATUS.ARRIVED, STATUS.BLOCKED, STATUS.CANCELLED]);
@@ -52,7 +70,8 @@ export function createApproach(hooks = {}) {
   const evOut = (r, key, owner, f) => { try { hooks.ev?.(r, key, owner, f); } catch { /* 記録の失敗は接近を止めない */ } };
   const slots = new WeakMap();
   let seq = 0;
-  const slot = (r) => { let s = slots.get(r); if (!s) slots.set(r, s = { active: null, result: null, memory: new Map(), stats: { requests: 0, arrived: 0, blocked: 0, cancelled: 0, replans: 0, busy: 0 } }); return s; };
+  const slot = (r) => { let s = slots.get(r); if (!s) slots.set(r, s = { active: null, result: null, memory: new Map(), stats: { requests: 0, arrived: 0, blocked: 0, cancelled: 0, replans: 0, busy: 0 }, diagCache: new Map(), diagStats: { runs: 0, hits: 0, waits: 0, expansions: 0 } }); return s; };
+  const profOf = () => hooks.prof || moduleProf;
 
   const failuresFor = (s, tk) => {
     let m = s.memory.get(tk);
@@ -98,8 +117,8 @@ export function createApproach(hooks = {}) {
     s.result = null;
     s.stats.requests++;
     const a = carried && carried.tk === tk
-      ? Object.assign(carried, { req, tk, plan: null, search: null, needPlan: true, suspended: false })
-      : { req, tk, startedMs: nowMs, lastProgressAt: nowMs, plan: null, search: null, needPlan: true, ops: [], opIdx: 0, replans: 0, penalties: 0, used: { breaks: 0, places: 0 }, attempted: new Set(), bestRemaining: Infinity, bestH: Infinity, lastFailed: null, lastCause: null, suspended: false, observeWait: null, opState: null, tick: 0, nowMs, revision: null, pose: null, waitedMs: 0, lastTickMs: nowMs, mismatch: 0, driftCount: 0, stagnations: 0, drifting: false };
+      ? Object.assign(carried, { req, tk, plan: null, search: null, diag: null, needPlan: true, suspended: false })
+      : { req, tk, startedMs: nowMs, lastProgressAt: nowMs, plan: null, search: null, diag: null, needPlan: true, ops: [], opIdx: 0, replans: 0, penalties: 0, used: { breaks: 0, places: 0 }, attempted: new Set(), bestRemaining: Infinity, bestH: Infinity, lastFailed: null, lastCause: null, suspended: false, observeWait: null, opState: null, tick: 0, nowMs, revision: null, pose: null, waitedMs: 0, lastTickMs: nowMs, mismatch: 0, driftCount: 0, stagnations: 0, drifting: false };
     a.failures = failuresFor(s, tk);
     s.active = a;
     evOut(r, "request", req.ownerId, { requestId: req.requestId, arrival: req.arrival, target: tk, kind: req.target.kind, dig: !!req.policy.allowDig, place: !!req.policy.allowPlace, replaced: carried ? 1 : 0 });
@@ -147,6 +166,8 @@ export function createApproach(hooks = {}) {
   const holderOf = (r) => { const s = slots.get(r); if (!s) return null; if (s.active) return { ownerId: s.active.req.ownerId, requestId: s.active.req.requestId, state: s.active.suspended ? "suspended" : "active", targetKey: s.active.tk }; if (s.result) return { ownerId: s.result.ownerId, requestId: s.result.requestId, state: "result", status: s.result.status, targetKey: s.resultTk ?? null }; return null; };
   const peek = (r) => { const s = slots.get(r); return s ? (s.active ? { status: s.active.suspended ? STATUS.SUSPENDED : STATUS.RUNNING, requestId: s.active.req.requestId } : s.result) : null; };
   const stats = (r) => { const s = slots.get(r); return s ? { ...s.stats, failures: [...s.memory.values()].reduce((n, m) => n + m.size, 0) } : null; };
+  // v0.5.394: 診断の実行・キャッシュ命中・予算待ち・展開数 (計測と検証用。副作用なし)
+  const diagStats = (r) => { const s = slots.get(r); return s ? { ...s.diagStats, cached: s.diagCache.size } : null; };
 
   // ---- 使用権待ちの可視化 (v0.5.378) ---------------------------------------
   // 拒否は拒否側 (body_lease の approach:lease_conflict) にしか残らず、要求側が飢餓していることが見えなかった
@@ -191,7 +212,7 @@ export function createApproach(hooks = {}) {
     const res = resourcesOf(a, ctx); a.res = res;
     a.capKey = capKeyOf(a.req.policy, ctx.caps, res);
     a.searchArgs = { cfg, start: feet, req: a.req, policy: a.req.policy, caps: ctx.caps || {}, res, failures: a.failures, targetKey: a.tk, capKey: a.capKey, read: ctx.read, standHint: a.req.standHint ? { x: Math.floor(a.req.standHint.x), y: Math.floor(a.req.standHint.y), z: Math.floor(a.req.standHint.z) } : null };
-    a.search = createSearch({ ...a.searchArgs, reader });
+    a.search = createSearch({ ...a.searchArgs, reader }); a.searchExp = 0;
   }
   function buildOps(steps) {
     const ops = [];
@@ -210,7 +231,8 @@ export function createApproach(hooks = {}) {
     evOut(r, "remedy", a.req.ownerId, { requestId: a.req.requestId, via: Object.keys(methods).join("+") || "none", kind, steps: steps.length, methods: JSON.stringify(methods), target: a.tk, cost: extra.cost != null ? round1(extra.cost) : null, changes: extra.changes ?? null, stance: planStance(steps), plan: planFingerprint(steps) });
   }
   // 探索が終わったときの結論。戻り値: null (計画を採用した) | 終端/待ちの結果
-  function concludeSearch(r, s, a, ctx, R) {
+  // v0.5.394: 診断は再開可能 (a.diag)。この tick の診断予算 diagBudget で終わらなければ WAITING(budget) を返し、次の tick で続ける
+  function concludeSearch(r, s, a, ctx, R, diagBudget, markWait) {
     const sr = a.search.result(); a.search = null;
     a.replans++; s.stats.replans++;
     if (a.drifting) a.drifting = false;
@@ -231,7 +253,32 @@ export function createApproach(hooks = {}) {
     }
     // 前回、同じ目標・同じ観測の版で観測待ちが尽きていたら、未観測の仮定は使わず方針側の理由を返す
     const skipUnknown = a.failures.has(`${a.tk}|observe|${ctx.revision ?? "?"}|${a.capKey}`);
-    const diag = diagnose({ ...a.searchArgs, reader: undefined, skipUnknown });
+    const dArgs = { ...a.searchArgs, reader: undefined, skipUnknown };
+    const dKey = diagKeyOf(a, dArgs, skipUnknown, ctx.revision ?? null);
+    const hit = dKey != null ? s.diagCache.get(dKey) : undefined;
+    if (hit) { s.diagStats.hits++; return afterDiagnose(r, s, a, ctx, hit); }
+    s.diagStats.runs++;
+    a.diag = { run: createDiagnosis(dArgs), key: dKey, revision: ctx.revision ?? null };
+    return continueDiagnosis(r, s, a, ctx, diagBudget, markWait);
+  }
+  // 診断の続き (1 tick 分の予算)。終わったら結論 (afterDiagnose) へ。観測の版が診断の間に変わらなかったときだけキャッシュする
+  function continueDiagnosis(r, s, a, ctx, budget, markWait) {
+    const d = a.diag;
+    if (!(budget > 0)) { s.diagStats.waits++; return markWait("budget"); }
+    const prof = profOf();
+    const before = d.run.spent();
+    const st = prof ? prof.section("approach:diagnose", () => d.run.step(budget)) : d.run.step(budget);
+    s.diagStats.expansions += st.spent - before;
+    if (!st.done) { s.diagStats.waits++; return markWait("budget"); }
+    a.diag = null;
+    if (d.key != null && (ctx.revision ?? null) === d.revision) {
+      s.diagCache.delete(d.key); s.diagCache.set(d.key, st.result);
+      if (s.diagCache.size > DIAG_CACHE_MAX) s.diagCache.delete(s.diagCache.keys().next().value);
+    }
+    return afterDiagnose(r, s, a, ctx, st.result);
+  }
+  // 診断の結論から計画 (frontier)・観測待ち・BLOCKED を決める (v0.5.393 までの concludeSearch 後半そのまま)
+  function afterDiagnose(r, s, a, ctx, diag) {
     if (diag.reason === "unknown_space") {
       const prefix = diag.detail.frontier || [];
       if (prefix.length) { adoptPlan(r, a, "frontier", prefix, { cost: prefix.reduce((x, e) => x + e.cost, 0) }); return null; }
@@ -289,11 +336,13 @@ export function createApproach(hooks = {}) {
       const op = a.ops[a.opIdx] || null;
       a.lastCause = "no_progress"; a.stagnations++;
       failEdge(r, a, op, "no_progress", ctx, R);
-      a.lastProgressAt = nowMs; a.search = null;
+      a.lastProgressAt = nowMs; a.search = null; a.diag = null;
       evOut(r, "stagnation", a.req.ownerId, { requestId: a.req.requestId, edge: op ? op.edge.method : null, replans: a.replans, penalties: a.penalties, target: a.tk });
     }
     // 4) 観測待ちの再計画条件: 観測の版が進んだときだけ再計画 (無関係でも探索は走るが、進捗に数えるのは残り費用が縮んだときだけ)
-    if (a.plan?.kind === "observe") {
+    // v0.5.394: 計画 (再開可能な探索・診断) の途中は観測待ちの判定を挟まず計画を続ける (既定予算が有限になり複数 tick に跨るため。
+    // 観測待ちの上限は結論 (afterDiagnose) の側で従来どおり判定する)
+    if (a.plan?.kind === "observe" && !a.search && !a.diag) {
       if (a.observeWait && ctx.revision !== a.observeWait.rev && nowMs - (a.observeWait.lastReplanAt ?? 0) >= 1000) { a.needPlan = true; a.observeWait.rev = ctx.revision; a.observeWait.lastReplanAt = nowMs; }
       else if (a.observeWait && nowMs - a.observeWait.since >= cfg.OBSERVE_WAIT_MS) { a.failures.set(`${a.tk}|observe|${ctx.revision ?? "?"}|${a.capKey}`, { count: 1, at: nowMs, why: "observe_timeout" }); return finish(r, s, a, STATUS.BLOCKED, { reason: "unknown_space", detail: { via: "frontier_observe_timeout" } }); }
       else return markWait("observe");
@@ -301,12 +350,21 @@ export function createApproach(hooks = {}) {
     if (a.plan?.kind === "frontier" && a.opIdx >= a.ops.length) { a.observeWait = a.observeWait || { since: nowMs, rev: ctx.revision ?? null }; a.needPlan = true; }
 
     // 5) 計画 (再開可能な探索)
+    // v0.5.394: 予算は常に有限 (ctx.budget 未指定・非有限は cfg.STEP_BUDGET)。診断は同じ tick の探索の展開数を差し引いた残りで回す
     if (a.needPlan || !a.plan) {
-      if (!a.search) startSearch(a, ctx, { x: feet.x, y: feet.y, z: feet.z }, null);
-      const st = a.search.step(ctx.budget ?? Infinity);
-      if (!st.done) return markWait("budget");
-      const out = concludeSearch(r, s, a, ctx, R);
-      if (out) return out;
+      const budget = finiteBudget(ctx.budget, finiteBudget(cfg.STEP_BUDGET, 1500));
+      const diagBudget = Math.min(budget, finiteBudget(cfg.DIAG_STEP_BUDGET, budget));
+      if (a.diag) {
+        const out = continueDiagnosis(r, s, a, ctx, diagBudget, markWait);
+        if (out) return out;
+      } else {
+        if (!a.search) startSearch(a, ctx, { x: feet.x, y: feet.y, z: feet.z }, null);
+        const st = a.search.step(budget);
+        const used = st.expansions - (a.searchExp || 0); a.searchExp = st.expansions;
+        if (!st.done) return markWait("budget");
+        const out = concludeSearch(r, s, a, ctx, R, Math.max(0, diagBudget - used), markWait);
+        if (out) return out;
+      }
     }
 
     // 6) 実行
@@ -412,7 +470,7 @@ export function createApproach(hooks = {}) {
     return markWait("observe", { detail: { what } });
   }
 
-  return { request, tick, cancel, suspend, resume, ack, discardResult, updateTarget, peek, holderOf, stats, cfg, slotOf: slot };
+  return { request, tick, cancel, suspend, resume, ack, discardResult, updateTarget, peek, holderOf, stats, diagStats, cfg, slotOf: slot };
 }
 
 // ---------------------------------------------------------------------------
@@ -433,9 +491,10 @@ export function planOnce({ read, pose, request, caps = {}, inventory = { blocks:
   const res = { breaksLeft: req.policy.maxBreaks, placesLeft: req.policy.maxBlocks, invBlocks: inventory.blocks || 0 };
   const h = req.standHint, standHint = h ? { x: Math.floor(h.x), y: Math.floor(h.y), z: Math.floor(h.z) } : null;
   const args = { cfg, start: feet, req, policy: req.policy, caps, res, failures, targetKey: tk, capKey: capKeyOf(req.policy, caps, res), read, standHint };
-  const s = createSearch(args); s.step(); const sr = s.result();
+  // v0.5.394: 一回きりの計画 (shadow・検証用) も有限予算。探索 1 本の総量上限 MAX_EXPANSIONS を予算にする (探索はそこで必ず終わるため結果は従来と同じ)
+  const s = createSearch(args); s.step(cfg.MAX_EXPANSIONS); const sr = s.result();
   if (sr.found) return { ok: true, kind: "path", methods: sr.steps.map((e) => e.method), steps: sr.steps, cost: sr.cost, changes: sr.changes, goal: sr.goalNode };
-  const d = diagnose({ ...args, reader: undefined });
+  const d = diagnose({ ...args, reader: undefined, stepBudget: cfg.MAX_EXPANSIONS });
   return { ok: false, kind: "blocked", reason: d.reason, detail: d.detail, via: d.via };
 }
 

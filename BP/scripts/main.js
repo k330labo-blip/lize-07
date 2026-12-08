@@ -5,6 +5,7 @@ import { GatherSession, GatherSupervisor, endGatherOrder as endGatherSession, ow
 import { recoveryFoodStage, RECOVERY_FOOD } from "./recovery_food_math.js";
 import { logApproachSpec, logSearchApproachSpec } from "./log_approach.js";
 import { createSectionProfiler } from "./perf_profile.js"; // v0.5.393: セクション・プロファイラ (計測のみ・LIZE_DEBUG_ALL のベンチビルドでだけ有効)
+import { setApproachProfiler } from "./approach.js"; // v0.5.394: 接近核の診断を approach:diagnose として同じプロファイラで計測する口 (計測のみ)
 import { world, system, ItemStack, EquipmentSlot } from "@minecraft/server";
 import * as mcServer from "@minecraft/server";
 import * as mcGametest from "@minecraft/server-gametest";
@@ -221,6 +222,7 @@ const eventLog = createEventLog({emit: line => console.warn(line), enabled: () =
 // 計測点は対象の呼び出し行を無改変のまま前後に begin/end 行を挟む (既存テストの行ピンと関数抽出を壊さないため)。抽出実行で prof が無い文脈でも動くよう typeof で守る。
 const prof = createSectionProfiler({ enabled: LIZE_DEBUG_ALL, emit: (key, fields) => { try { eventLog.ev(key, fields); } catch {} }, tickOf: () => system.currentTick });
 if (prof.isEnabled()) system.runInterval(() => { try { prof.tick(system.currentTick); } catch {} }, 1);
+if (typeof prof === "object") setApproachProfiler(prof); // v0.5.394: approach:diagnose (接近核の診断) を approach:tick と別セクションで計測。出荷ビルドでは素通り
 // APPROACH-OBS-01 (v0.5.377, 移動1本化 単位A / unified-approach/INTEGRATED_DESIGN §6): 計測専用。接近層はまだ存在しない。現行の移動経路 (到達支援・坑道・出口規則・登り迂回・洞窟セッション・身体の歩行発行口) の開始・終了・失敗の地点から approach:* の EV を出すだけで、分岐・閾値・タイミング・状態遷移は一切変えない。追跡は WeakMap 側 (r へは書かない)、全て try で包み、失敗しても呼び出し側へ影響しない。
 const approachObs = new WeakMap(); let approachSeq = 0, approachDiag = null;
 function approachSlot(r) { let s = approachObs.get(r); if (!s) approachObs.set(r, s = {}); return s; }
@@ -6293,6 +6295,7 @@ system.runInterval(() => { tickEventSummary();
     try { if (r.takeBan) { pruneTakeBans(r.takeBan, Date.now()); if (ctx?.inv && !ctx.inv.full) clearAllTakeBans(r.takeBan); } } catch {} try { tickWorkStallWatchdog(bot, p, r); } catch {} // WORK-STALL-WATCHDOG-01 (v0.5.365): 掘削作業の無音固着も常時経路で見張る (ミッション有無に無関係)
     try { tickEndgoalShadow(bot, r, ctx); } catch {} // ENDGOAL W-A C1 (cyc2363): shadow 駆動 (オンライン経路)
     if (typeof prof === "object") prof.begin("brain:tasks"); // v0.5.393: 計測のみ (decide 以降の tick* 群一括。ループ本体の末尾で end)
+    if (typeof prof === "object") prof.begin("brain:tasks:decide"); // v0.5.394: 計測のみ
     const { move, speech } = decide(ctx);
     if (speech) {
       const cat = ACT_LINE_CATEGORY[speech.act];
@@ -6301,9 +6304,11 @@ system.runInterval(() => { tickEventSummary();
       else if (cat) { if (isEvent) sayFromCategory(p, bot, cat); else sayFromCategoryAmbient(p, bot, cat); }
     }
     const mode = dp(bot, "cb_mode", "follow");
+    if (typeof prof === "object") prof.end("brain:tasks:decide"); // v0.5.394: 計測のみ (decide・発話・cb_mode 読み)
     // 仲裁（挙動ベンチのドライバと同一仕様）:
     // ミッション中は directive が基本行動。安全割り込みは生命危機系（flee/rest_at_home・p>=900）のみ。
     // hostiles='ignore' の間は guard/zap/flee を selfHp>=0.25 の範囲で抑止する。
+    if (typeof prof === "object") prof.begin("brain:tasks:orders"); // v0.5.394: 計測のみ (対話・保留の再開/期限・条件待ち・倉庫・capStall)
     let consumed = tickTaskDialog(bot, p, r, ctx, move);
     // RR-05 (cycle1303): 通常ミッション (longtask 無し) の cannot_recover suspended にも再開の担い手を持たせる
     if (!r.longtask && r.mission && r.mission.status === "suspended" && (r.mission.suspendReason === "cannot_recover" || r.mission.suspendReason === "inv_unreadable")) {
@@ -6322,12 +6327,16 @@ system.runInterval(() => { tickEventSummary();
     if (!consumed && !r.longtask && r.toolNeed && tickToolPrepPromote(bot, p, r)) consumed = true;
     tickConditionWindow(bot, p, r, ctx); // R-C2-4 (cyc2380): window 終了監視は mission 稼働中にも評価する (保留側ガードの外)
     if (!consumed && tickPendingCondition(bot, p, r, ctx)) consumed = true; if (!consumed && r.whAfterCraft && typeof tickWarehouseAfterCraft === "function" && tickWarehouseAfterCraft(bot, p, r)) consumed = true; if (r.capStall && typeof tickCapStall === "function") { try { if (tickCapStall(bot, p, r)) consumed = true; } catch {} } /* v0.5.325 §3 */ // WH-AUTO-01: チェストを作り終えたら置いて整理し直す // 0-C2 読み手 (cycle1337): 条件成立で保留注文を開始する
+    if (typeof prof === "object") prof.end("brain:tasks:orders"); // v0.5.394: 計測のみ
+    if (typeof prof === "object") prof.begin("brain:tasks:legs"); // v0.5.394: 計測のみ (液体退避・長期タスクの leg・持続採掘・採取の無進捗)
     let liqEsc = false; try { if (!r.structureBoat && !r.structureRun?.landing) liqEsc = tickLiquidEscape(bot, p, r); if (!liqEsc && typeof redirectFailedReturn === "function") liqEsc = redirectFailedReturn(bot, p, r); if (typeof consumeRecoveryTerminal === "function" && consumeRecoveryTerminal(bot, p, r)) consumed = true; if (r.waterExit || r.returnDetourMoving || r.recoveryHandoff) consumed = liqEsc || consumed; } catch {} // LIQUID-STAND-ESCAPE-01
     if (!liqEsc && (r.tunnelExiting || r.digUp?.why === "exit_hold") && r.longtask && typeof tickOreLegBudget === "function" && tickOreLegBudget(bot, p, r, r.longtask, true)) consumed = true; if (!liqEsc && r.longtask && typeof tickToolPreparationDeadline === "function" && tickToolPreparationDeadline(bot, p, r, r.longtask)) consumed = true; if (!liqEsc && !r.tunnelExiting && r.digUp?.why !== "exit_hold" && r.longtask && tickLongTask(bot, p, r, ctx)) consumed = true; else if (!liqEsc && (r.tunnelExiting || r.digUp?.why === "exit_hold") && r.longtask && typeof ltRunDuringExit === "function" && ltRunDuringExit(bot, p, r, ctx)) consumed = true;
     if (!liqEsc && !consumed && tickSustainDescent(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-b: 持続採掘の降下駆動 (mission/longtask 稼働中は decide 側で譲るため、ここでは consumed のみを見る)
     if (!liqEsc && !consumed && r.sustain?.phase === "at_depth" && tickSustainBranch(bot, p, r, ctx)) consumed = true; // フェーズ4 単位2-c2b: ブランチ幾何の駆動接続 (形B)。降下が手を離した at_depth でのみ幾何駆動へ渡す
     if (!liqEsc && !consumed && r.sustain?.kind === "pit" && tickSustainPit(bot, p, r, ctx)) consumed = true; // SUSTAIN-PIT-01 (v0.5.303): 露天掘りの駆動
     if (!consumed && r.buildPlan && r.buildPlan.stage === "gather" && !r.buildPlan.userHold && tickGatherNoProgress(bot, p, r)) consumed = true; // GATHER-NOEXIT: suspended でも評価されるよう active ゲートの外・前
+    if (typeof prof === "object") prof.end("brain:tasks:legs"); // v0.5.394: 計測のみ
+    if (typeof prof === "object") prof.begin("brain:tasks:mission"); // v0.5.394: 計測のみ (tickMission・建築・構造物探索)
     if (r.mission && r.mission.status === "active" && !r.mission.userHold && !r.longtask?.userHold && !r.longtask?.waitForStock && !r.longtask?.supplyRun && !r.buildPlan?.userHold) {
       const hm = r.mission.order.constraints.hostiles;
       const suppressed = hm === "ignore" && move && ["guard", "zap", "flee"].includes(move.act) && ctx.self.hpPct >= 0.25;
@@ -6336,6 +6345,8 @@ system.runInterval(() => { tickEventSummary();
     }
     if (!liqEsc && (r.tunnelExiting || r.digUp?.why === "exit_hold")) consumed = true; if (liqEsc) { consumed = true; if (r.liquidEscape?.dest) { r.excavationMove = null; r.target = { ...r.liquidEscape.dest }; } } // LIQUID-STAND-ESCAPE-01: 退避中は退避先へ固定
 if (!consumed && (r.buildPlan?.userHold || r.mission?.userHold) && !safetyDanger(ctx)) { r.target = { ...bot.location }; consumed = true; } if (!consumed && r.buildPlan && r.buildPlan.stage === "build" && !r.buildPlan.userHold) consumed = tickBuild(bot, p, r, ctx); if (r.structureRun && (!consumed || advisorBusy(r) || r.advisorRun || r.returnLatch)) { if (tickStructureExploration(bot, p, r, ctx)) consumed = true; }
+    if (typeof prof === "object") prof.end("brain:tasks:mission"); // v0.5.394: 計測のみ
+    if (typeof prof === "object") prof.begin("brain:tasks:follow"); // v0.5.394: 計測のみ (感情・助言行動・自発行動・追従/帰還の実行目標・到着処理・autonomy)
     try { if (typeof tickAffect === "function") tickAffect(bot, p, r, ctx, scan); } catch {} if (!consumed && typeof tickAdvisorAction === "function") { try { if (tickAdvisorAction(bot, p, r, ctx, scan)) consumed = true; } catch {} } /* v0.5.323: 確認済みの行動案を実行 */ /* AFFECT-01: 内部状態の更新と感情由来の発話 (行動は変えない) */ if (!consumed && !liqEsc && (!(move && (move.p || 0) >= 500) || (typeof homeCareOverride === "function" && homeCareOverride(bot, r, ctx, move))) && typeof tickInitiative === "function") { try { if (tickInitiative(bot, p, r, ctx, scan, mode)) consumed = true; } catch {} } if (!consumed) { /* INITIATIVE-01 (v0.5.314): 指示が無い間の自発行動 */
       const effRaw = move || { act: mode === "stay" ? "stay_anchor" : "follow", id: "default" };
       const eff0 = mode === "stay" && effRaw.act === "idle_hover" ? { ...effRaw, act: "stay_anchor", id: "stay_anchor_override" } : effRaw; // stay時は気分アイドルよりアンカー維持を優先
@@ -6440,6 +6451,8 @@ if (!consumed && (r.buildPlan?.userHold || r.mission?.userHold) && !safetyDanger
       try { r.traceActSeen = null; } catch {} // Phase4 act配線 (v0.4.65): 消費 tick は割込みエピソードの切れ目
       setTag(bot, r, statusTagOf(bot, r, null));
     }
+    if (typeof prof === "object") prof.end("brain:tasks:follow"); // v0.5.394: 計測のみ
+    if (typeof prof === "object") prof.begin("brain:tasks:post"); // v0.5.394: 計測のみ (坑道脱出・nav/fly 同期・視線・挨拶)
     if (!r.liquidRecovery && !r.recoveryTerminal && !r.liquidEscape && !r.waterExit && !r.returnDetourMoving && (r.digUp?.why === "exit_hold" || !caveOwnsMiningMove(bot, r))) exitTunnelIfNeeded(bot, r);
     if (r.excavationMove || r.tunnelExiting) {
       syncNavGoal(bot, r);
@@ -6448,6 +6461,7 @@ if (!consumed && (r.buildPlan?.userHold || r.mission?.userHold) && !safetyDanger
     applyGaze(bot, p, ctx, scan);
     try { r.gazeArgs = { owner: p, ctx, scan, at: Date.now() }; } catch {} // 0-E1: 視線レイヤー (2tick) が再適用するための最新引数の保持 (走査は増やさない)
     if (ctx.x?.firstToday && ctx.danger.safetyCount === 0) { if (sayFromCategory(p, bot, world.getTimeOfDay() < 12000 ? "greet_morning" : "greet_night")) r.greetedDay = world.getDay(); }
+    if (typeof prof === "object") prof.end("brain:tasks:post"); // v0.5.394: 計測のみ
     if (typeof prof === "object") prof.end("brain:tasks"); // v0.5.393: 計測のみ
   }
 }, 10);

@@ -22,6 +22,12 @@ export const APPROACH = {
   WALK_SIGHT: 20,        // J-I1: 歩行の見通し (16〜24 セル)
   WORK_RADIUS: 8,        // J-I1: 掘る・積む を含む局所探索の半径
   MAX_EXPANSIONS: 6000,  // 1 回の探索の展開上限 (再開可能。BDS の実時間で校正)
+  // v0.5.394 費用の上限化: 探索 step() の既定予算 (1 回の呼び出しで展開するノード数)。ctx.budget 未指定時もこの有限値を使う
+  // (旧: 未指定は Infinity = 1 tick で MAX_EXPANSIONS まで同期展開)。値は main.js の caveApCtx が明示する 1500 と同じ。
+  STEP_BUDGET: 1500,
+  // v0.5.394: 診断 (diagnose) の内部探索の予算。接近核では 1 tick あたりの診断の展開数の上限 (内部探索の合計。再開可能)、
+  // 同期版 diagnose() では内部探索 1 本ごとの上限 (打ち切られた段は inconclusive = 判定不能として理由を確定しない)。
+  DIAG_STEP_BUDGET: 1500,
   NO_PROGRESS_MS: 60000, // J-I3: 接近 attempt 段の無進捗上限
   OBSERVE_WAIT_MS: 15000, // 観測待ち (掘った後の再観測・境界での視野更新) の上限。尽きたら unknown_space
   MAX_REPLANS: 12, MAX_PENALTIES: 24, MAX_DRIFT: 40, MAX_TOTAL_MS: 600000, // 同一失敗の無限回転を構造的に止める上限
@@ -72,6 +78,8 @@ export const keyOf = (x, y, z) => x + "," + y + "," + z;
 export const cellOf = (p) => ({ x: F(p.x), y: F(p.y), z: F(p.z) });
 export const feetCellOf = (pos) => ({ x: F(pos.x), y: F(pos.y + 0.05), z: F(pos.z) });
 const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+// v0.5.394: 正の有限数ならそれ、そうでなければ fallback (予算の Infinity・未指定・0 以下を既定の有限値へ倒す)
+export const finiteBudget = (v, fallback) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fallback);
 export function hash32(s) { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h.toString(36); }
 
 class Heap {
@@ -474,7 +482,9 @@ export function createSearch(p) {
     if (c.unknown && !goalUnknown) goalUnknown = { x: rec.x, y: rec.y, z: rec.z, at: c.at };
     return c.ok;
   }
-  function step(maxPops = Infinity) {
+  function step(maxPops) {
+    // v0.5.394: 予算は常に有限。未指定・非有限 (Infinity 等) は cfg.STEP_BUDGET を使う
+    if (!(typeof maxPops === "number" && Number.isFinite(maxPops) && maxPops >= 0)) maxPops = finiteBudget(cfg.STEP_BUDGET, APPROACH.STEP_BUDGET);
     let pops = 0;
     while (!done && pops < maxPops) {
       const top = heap.pop();
@@ -527,21 +537,31 @@ export function failKey(targetKey, from, edge, R, capKey) {
 
 // 失敗が尽きたか・policy が原因かを見分ける診断。厳密探索が失敗したときだけ呼ぶ。
 // 各段で 1 つだけ緩めた探索をして、通るなら「その緩和を要したこと」を理由として返す (BLOCKED の理由の根拠)。
-export function diagnose(p) {
+//
+// v0.5.394 費用の上限化: 段の集合・順序・理由は従来のまま、内部探索の実行だけを run (生成関数) に委ねる。
+//   - 同期版 diagnose(p): 内部探索 1 本ごとに p.stepBudget (既定 cfg.DIAG_STEP_BUDGET) の有限予算。予算内に終わらなかった
+//     探索は「通らなかった」ではなく判定不能 (inconclusive) とし、その段から先の理由は確定しない
+//     ({ reason: null, inconclusive: true, detail: { stage, relaxed } })。後段の理由で代用しない (優先順位を守る)。
+//   - 再開可能版 createDiagnosis(p).step(budget): 1 回の呼び出しで内部探索の合計 budget ノードまで展開し、尽きたら
+//     次の呼び出しで同じ探索の続きから再開する。終わるまで結論を出さないため、結論は無制限に回した場合と同じ。
+// 探索 1 本の総量は従来どおり cfg.MAX_EXPANSIONS で終わる (budgetCut は従来どおり「この探索では見つからなかった」)。
+const DIAG_INCONCLUSIVE = Symbol("diagnose_inconclusive");
+function* diagnoseSteps(p, run) {
   const base = { ...p, relax: {}, reader: undefined };
-  const tryRelax = (relax) => { const s = createSearch({ ...base, relax }); s.step(); const r = s.result(); return r.found ? r : null; };
+  const tryRelax = function* (relax) { const r = yield* run({ ...base, relax }); if (r === DIAG_INCONCLUSIVE) return r; return r.found ? r : null; };
   const { policy, res, cfg } = p;
+  const inconclusive = (stage, relaxed) => ({ reason: null, inconclusive: true, detail: { stage, relaxed }, via: [], relaxed: null });
   // 観測を増やせば解ける (未観測を通れると仮定した探索でだけ前進できる) か。観測は親の判断 (方針変更) を要さないので、方針の緩和より先に見る
-  const unknownCheck = () => {
-    const s0 = createSearch({ ...base }); s0.step(); const s0r = s0.result();
-    const u = createSearch({ ...base, relax: { unknown: true } }); u.step(); const ur = u.result();
+  const unknownCheck = function* () {
+    const s0r = yield* run({ ...base }); if (s0r === DIAG_INCONCLUSIVE) return s0r;
+    const ur = yield* run({ ...base, relax: { unknown: true } }); if (ur === DIAG_INCONCLUSIVE) return ur;
     if (ur.found || (ur.partial && s0r.partial && ur.partial.h < s0r.partial.h - 0.5)) return { reason: "unknown_space", detail: { frontier: ur.found ? firstUnknownPrefix(ur.steps) : firstUnknownPrefix(ur.partial.steps) }, via: ur.found ? ur.steps.map((s) => s.method) : [], relaxed: { unknown: true } };
     return null;
   };
   const order = [];
   if (p.failures && p.failures.size) order.push([{ failures: true }, "exhausted", {}]);
-  for (const [relax, reason, detail] of order) { const r = tryRelax(relax); if (r) return { reason, detail, via: r.steps.map((s) => s.method), relaxed: relax }; }
-  if (!p.skipUnknown) { const u = unknownCheck(); if (u) return u; }
+  for (const [relax, reason, detail] of order) { const r = yield* tryRelax(relax); if (r === DIAG_INCONCLUSIVE) return inconclusive(reason, relax); if (r) return { reason, detail, via: r.steps.map((s) => s.method), relaxed: relax }; }
+  if (!p.skipUnknown) { const u = yield* unknownCheck(); if (u === DIAG_INCONCLUSIVE) return inconclusive("unknown_space", { unknown: true }); if (u) return u; }
   const rest = [];
   rest.push([{ climb: true }, "method_unavailable", { method: "climb" }]);
   rest.push([{ drop: true }, policy.allowDrop && !cfg.ENABLE.fall ? "method_unavailable" : "policy_forbids_drop", { method: "fall", enabled: !!cfg.ENABLE.fall }]);
@@ -554,12 +574,47 @@ export function diagnose(p) {
   rest.push([{ dig: true, protect: true }, "protected", {}]);
   rest.push([{ dig: true, place: true, blocks: true, limits: true }, "policy_forbids_dig", { compound: true }]);
   for (const [relax, reason, detail] of rest) {
-    const r = tryRelax(relax);
+    const r = yield* tryRelax(relax);
+    if (r === DIAG_INCONCLUSIVE) return inconclusive(reason, relax);
     if (r) return { reason, detail, via: r.steps.map((s) => s.method), relaxed: relax };
   }
   // 方針側の理由が無く、未観測を仮定すれば前進できる (観測待ちは既に尽きている): 観測の変化を待つ理由のまま返す
-  if (p.skipUnknown) { const u = unknownCheck(); if (u) return { ...u, detail: { frontier: [], via: "observe_already_failed" } }; }
+  if (p.skipUnknown) { const u = yield* unknownCheck(); if (u === DIAG_INCONCLUSIVE) return inconclusive("unknown_space", { unknown: true }); if (u) return { ...u, detail: { frontier: [], via: "observe_already_failed" } }; }
   return { reason: "no_path", detail: {}, via: [], relaxed: null };
+}
+// 同期版: 内部探索 1 本ごとに有限の予算。打ち切られたら inconclusive (理由なし = no_path とは扱わない)
+export function diagnose(p) {
+  const per = finiteBudget(p.stepBudget, finiteBudget(p.cfg?.DIAG_STEP_BUDGET, APPROACH.DIAG_STEP_BUDGET));
+  const run = function* (args) { const s = createSearch(args); const st = s.step(per); return st.done ? s.result() : DIAG_INCONCLUSIVE; };
+  return diagnoseSteps(p, run).next().value;
+}
+// 再開可能版: step(budget) は内部探索の合計で budget ノードまで展開する。戻り値 { done, result, spent }。
+// done になるまで result は null (途中の段から理由を確定しない)。結論は無制限に回したときと同じ段・同じ理由になる。
+export function createDiagnosis(p) {
+  let left = 0, spent = 0, done = false, out = null;
+  const run = function* (args) {
+    const s = createSearch(args); let prev = 0;
+    for (;;) {
+      if (left <= 0) { yield; continue; }
+      const st = s.step(left);
+      const used = st.expansions - prev; prev = st.expansions; left -= used; spent += used;
+      if (st.done) return s.result();
+      if (used <= 0) left = 0; // 安全弁 (未完なら予算を使い切っているはず)
+    }
+  };
+  const g = diagnoseSteps(p, run);
+  return {
+    step(budget) {
+      if (done) return { done, result: out, spent };
+      left = typeof budget === "number" && Number.isFinite(budget) && budget > 0 ? budget : 0;
+      if (left <= 0) return { done, result: null, spent };
+      const r = g.next();
+      if (r.done) { done = true; out = r.value; }
+      return { done, result: out, spent };
+    },
+    isDone: () => done,
+    spent: () => spent,
+  };
 }
 // relax.unknown の経路のうち、最初に UNKNOWN へ触れる辺の手前までの歩列 (観測できている境界まで近づく)
 export function firstUnknownPrefix(steps) {
