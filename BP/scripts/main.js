@@ -4,6 +4,7 @@ import { GatherSession, GatherSupervisor, endGatherOrder as endGatherSession, ow
 // 永続化: エンティティDP（持ち主/モード/拠点/好感度/累計/注文/ミッション）とワールドDP（死亡地点/回収時の所持品）
 import { recoveryFoodStage, RECOVERY_FOOD } from "./recovery_food_math.js";
 import { logApproachSpec, logSearchApproachSpec } from "./log_approach.js";
+import { createSectionProfiler } from "./perf_profile.js"; // v0.5.393: セクション・プロファイラ (計測のみ・LIZE_DEBUG_ALL のベンチビルドでだけ有効)
 import { world, system, ItemStack, EquipmentSlot } from "@minecraft/server";
 import * as mcServer from "@minecraft/server";
 import * as mcGametest from "@minecraft/server-gametest";
@@ -215,6 +216,11 @@ function clearPendingCondition(bot, r) { try { r.pendingConditionOrder = null; d
 // 失敗の可視化（v0.4.1）: 握り潰す代わりに記録する。本人の文脈（c.x.lastFail）と状態表示に戻し、
 // 開発中は [LIZE DEBUG] ログも残す（同じ失敗は初回3回＋20回ごとだけ出してログを埋めない）。
 const eventLog = createEventLog({emit: line => console.warn(line), enabled: () => LIZE_DEBUG_ALL || LIZE_DEBUG, all: () => LIZE_DEBUG_ALL}); let eventSumTick = 0; const failStats = { total: 0, byWhere: {} };
+// v0.5.393 セクション・プロファイラ: perf:section (20 tick 窓) / perf:spike (1回 4ms 以上) を event_log へ合流させる (producer_cost と同じ eventLog.ev 経路)。
+// 有効化はベンチビルド (LIZE_DEBUG_ALL) と連動。出荷ビルド (false) では begin/end は即 return、section は fn をそのまま実行する素通りで、窓の tick も登録しない。
+// 計測点は対象の呼び出し行を無改変のまま前後に begin/end 行を挟む (既存テストの行ピンと関数抽出を壊さないため)。抽出実行で prof が無い文脈でも動くよう typeof で守る。
+const prof = createSectionProfiler({ enabled: LIZE_DEBUG_ALL, emit: (key, fields) => { try { eventLog.ev(key, fields); } catch {} }, tickOf: () => system.currentTick });
+if (prof.isEnabled()) system.runInterval(() => { try { prof.tick(system.currentTick); } catch {} }, 1);
 // APPROACH-OBS-01 (v0.5.377, 移動1本化 単位A / unified-approach/INTEGRATED_DESIGN §6): 計測専用。接近層はまだ存在しない。現行の移動経路 (到達支援・坑道・出口規則・登り迂回・洞窟セッション・身体の歩行発行口) の開始・終了・失敗の地点から approach:* の EV を出すだけで、分岐・閾値・タイミング・状態遷移は一切変えない。追跡は WeakMap 側 (r へは書かない)、全て try で包み、失敗しても呼び出し側へ影響しない。
 const approachObs = new WeakMap(); let approachSeq = 0, approachDiag = null;
 function approachSlot(r) { let s = approachObs.get(r); if (!s) approachObs.set(r, s = {}); return s; }
@@ -690,6 +696,7 @@ function buildContext(bot, owner) {
   const curItemIds = new Set(); // POLISH-ANIM-CATCHSIGHT-01 (cycle2200): アイテム出現の辺検出用 (既存走査の id 集合)
   let deathLoc = null; try { deathLoc = JSON.parse(wdp(`cb_death:${owner.id}`, "null")); } catch {}
   let scanOk = true; // 走査が最後まで回ったか（false＝「何もいない」ではなく「分からない」）
+  if (typeof prof === "object") prof.begin("brain:buildContext:entityScan"); // v0.5.393: 計測のみ
   try {
     for (const e of dim.getEntities({ location: bot.location, maxDistance: ENTITY_SCAN_R })) {
       if (e.id === bot.id) continue;
@@ -737,6 +744,7 @@ function buildContext(bot, owner) {
       if (!isHostile && entitySourceIdSet().has(e.typeId)) { if (!vis) { try { if (d <= 16 && entityVisible(bot, e, { noFov: true })) (scan.animalsLos || (scan.animalsLos = [])).push(e); } catch {} } if (vis) { scan.animals.push(e); scan.opportunities.push({ kind: "entity", typeId: e.typeId, pos: { x: e.location.x, y: e.location.y, z: e.location.z }, id: e.id }); } continue; } // 0-P S5: 供給源の目標化も LOS 通過分だけ
     }
   } catch (err) { scanOk = false; noteFail(bot, "entityScan", err); }
+  if (typeof prof === "object") prof.end("brain:buildContext:entityScan"); // v0.5.393: 計測のみ
   // POLISH-ANIM-CATCHSIGHT-01 (cycle2200): 既存走査の id 差分でアイテム出現の辺を作る (表示層のみ・実機確認待ち)。
   // 初回走査は初期化のみ、scanOk=false の回は前回集合を前進させない (既存アイテム全件の出現誤認を防ぐ)。
   try {
@@ -891,6 +899,7 @@ try { if (!observationNearby(bot, r.storageObservation?.anchor, 4) || Date.now()
   }
   // 知覚ライト: 半径3・5高さのブロック走査（4秒に1回、結果はキャッシュ）
   if (Date.now() - r.percAt > 4000 || !r.perc || !observationNearby(bot, r.percAnchor, 2)) {
+    if (typeof prof === "object") prof.begin("brain:buildContext:percLight"); // v0.5.393: 計測のみ (走査が走った回だけ数える)
     r.percAt = Date.now(); r.percAnchor = observationAnchor(bot); r.percTargets = {};
     const pcOpps = [];
     const seenLogs = []; // v0.5.387 B3
@@ -932,6 +941,7 @@ try { if (!observationNearby(bot, r.storageObservation?.anchor, 4) || Date.now()
     r.perc = pc; if(typeof shadowObserve === "function") shadowObserve(bot,"perception-light",{point:r.percTargets.ore||r.percTargets.tree||null,legacyAccepted:!!(r.percTargets.ore||r.percTargets.tree)});
     r.percFresh = true;
     r.percOpps = pcOpps;
+    if (typeof prof === "object") prof.end("brain:buildContext:percLight"); // v0.5.393: 計測のみ
   }
   if (r.perc) {
     c.x.nearestTreeDist = r.perc.tree; c.x.nearestOreDist = r.perc.ore; c.x.cropReadyDist = r.perc.crop; c.x.nearestStoneDist = r.perc.stone; c.x.oreValuable = !!r.perc.oreValuable;
@@ -2327,12 +2337,14 @@ system.runInterval(() => {
       const previous = r.simMove?.status;
       let status = "blocked";
       try {
+        if (typeof prof === "object") prof.begin("move:bodyTick"); // v0.5.393: 計測のみ
         status = bodies.tick(bot, r, {
           now: system.currentTick,
           probe: probeFor(bot.dimension),
           doors: updateSimDoors,
           container: invOf(bot), solid: simSolidFor(bot.dimension), liquid: (x, y, z) => cellLiquidAt(bot.dimension, x, y, z), space: (x, y, z) => simFloatSpace(bot.dimension, x, y, z), footing: (p) => recoveryFooting(bot.dimension, cellOfLiquidEscape(p)), bank: (p) => recoveryAdjacentBank(bot, p, r.waterExit?.rejected || r.liquidRecovery?.rejected || new Set()), route: (p, st, e) => liquidBankRoute(bot, r, p, st, e), /* v0.5.352 §1: 浮上・岸の身体空間と足場 */ pitDig: r.structureRun ? undefined : simPitDig, typeIdAt: (l) => bot.dimension.getBlock(l)?.typeId ?? null, holdGiveUp: !excavation && !r.work && !r.mission && !r.longtask && !r.mineLeg && !r.advisorRun && !r.structureRun && !r.returnLatch, // v0.5.326 §2: 見切りの保持は主人への追従の間だけ / A1 (v0.5.320): 穴からの階段掘り / v0.5.322: 破壊の監督用
         });
+        if (typeof prof === "object") prof.end("move:bodyTick"); // v0.5.393: 計測のみ
       } catch (err) {
         if (r.simMove?.reason !== "api_error") noteFail(bot, "simmove:api_error", err);
         bodies.release(r);
@@ -3053,7 +3065,9 @@ if (ent && now - ent.at < ent.ttl && observationNearby(bot, ent.anchor, SCAN_ANC
 // TTL (2.5〜4.1秒) より一巡 (約5秒) が長く、常に未測定種が残って pending が解けなかった。
 // 1走査で全ID分のキャッシュを同時に書くため、状態は必ず揃う。負荷は1種ぶんと同じ。
 function scanBlocksNear(bot, r, typeIds) {
+  if (typeof prof === "object") prof.begin("scan:window"); // v0.5.393: 計測のみ
   const best = {}; try { visibleWindowScan(bot, r, typeIds); } catch {} // S304-001 (v0.5.305): 複数ID (原木の全樹種) は窓走査を1回にまとめる
+  if (typeof prof === "object") prof.end("scan:window"); // v0.5.393: 計測のみ
 for (const id of typeIds) { const cached = scanCachePeek(r, id, bot); best[id] = cached.state === "stale" ? recheckKnownScan(bot, r, id, 0) : cached.loc ?? null; }
   return best;
 }
@@ -6271,12 +6285,14 @@ system.runInterval(() => { tickEventSummary();
     if ((tick + idx++ * 3) % 2 !== 0) continue;
     const r = rt(bot);
     r.excavationMove = null; r.caveReturnMove = false; r.woodReachMove = false; r.oreBranchOnly = false;
-    const { ctx, scan } = buildContext(bot, p); tickGatherSupervisor(bot, p, r, ctx); if(typeof shadowObserve === "function") shadowObserve(bot,"decision-view",{legacyAccepted:true});
+    if (typeof prof === "object") prof.begin("brain:buildContext:rest", { self: true }); // v0.5.393: 計測のみ (自己時間 = buildContext 全体 − entityScan − percLight)
+    const { ctx, scan } = buildContext(bot, p); if (typeof prof === "object") prof.end("brain:buildContext:rest"); tickGatherSupervisor(bot, p, r, ctx); if(typeof shadowObserve === "function") shadowObserve(bot,"decision-view",{legacyAccepted:true});
     r.lastCtx = ctx;
     if (r.mission && (r.mission.status === "active" || r.mission.status === "suspended" && r.mission.suspendReason === "cannot_recover") && (r.mission.blocked === "critical_hp" || r.mission.recoveryFood || ctx.x?.hpKnown === true && ctx.self?.hpPct < 0.25)) tickRecoveryFoodOnce(bot, p, r);
     // TAKEBAN-RELEASE-MISSIONGATED-01 (cyc2391 A13 確定, cyc2406 統合): 早期解除は従来 tickMission の active ゲート内にしか無く、ミッション外で付いた ban は在庫が空いても最大60秒残った。本体ループの常時経路 (buildContext 直後・在庫は同一 ctx) へ移設し、ミッション有無に無関係に評価する。条件 (inv 読めて満杯でない) は従来どおり。
     try { if (r.takeBan) { pruneTakeBans(r.takeBan, Date.now()); if (ctx?.inv && !ctx.inv.full) clearAllTakeBans(r.takeBan); } } catch {} try { tickWorkStallWatchdog(bot, p, r); } catch {} // WORK-STALL-WATCHDOG-01 (v0.5.365): 掘削作業の無音固着も常時経路で見張る (ミッション有無に無関係)
     try { tickEndgoalShadow(bot, r, ctx); } catch {} // ENDGOAL W-A C1 (cyc2363): shadow 駆動 (オンライン経路)
+    if (typeof prof === "object") prof.begin("brain:tasks"); // v0.5.393: 計測のみ (decide 以降の tick* 群一括。ループ本体の末尾で end)
     const { move, speech } = decide(ctx);
     if (speech) {
       const cat = ACT_LINE_CATEGORY[speech.act];
@@ -6432,6 +6448,7 @@ if (!consumed && (r.buildPlan?.userHold || r.mission?.userHold) && !safetyDanger
     applyGaze(bot, p, ctx, scan);
     try { r.gazeArgs = { owner: p, ctx, scan, at: Date.now() }; } catch {} // 0-E1: 視線レイヤー (2tick) が再適用するための最新引数の保持 (走査は増やさない)
     if (ctx.x?.firstToday && ctx.danger.safetyCount === 0) { if (sayFromCategory(p, bot, world.getTimeOfDay() < 12000 ? "greet_morning" : "greet_night")) r.greetedDay = world.getDay(); }
+    if (typeof prof === "object") prof.end("brain:tasks"); // v0.5.393: 計測のみ
   }
 }, 10);
 
@@ -6457,7 +6474,9 @@ system.runInterval(() => {
 
 // 世界記憶の定期保存（30秒ごと・dirty のときだけ）
 system.runInterval(() => {
+  if (typeof prof === "object") prof.begin("persist:flush"); // v0.5.393: 計測のみ
   for (const [id, r] of bots) { try { if (r.wmem && r.wmem.dirty) r.wmem.save(); } catch {} try { if (r.trace && r.trace.dirty) r.trace.flush(); } catch {} try { const b = world.getEntity(id); if (b) flushFailAgg(b, r); } catch {} try { const b = world.getEntity(id); if (b) refreshWarehouseCandidates(b, r); } catch {} /* 倉庫W1 (cycle1514): 候補スキャン供給を周期 flush へ接続 (既知コンテナのみ・新規走査なし) */ try { const b = world.getEntity(id); if (b) saveWarehouse(b, r); } catch {} /* 倉庫W1 (cycle1434): 保存発火点を周期 flush へ接続 (従来は定義のみで呼び出し0件だった) */ try { const b = world.getEntity(id); if (b) flushExp(b, r); } catch {} /* 6-ML: 周期 flush 相乗り */ try { const b = world.getEntity(id); if (b) persistEndgoal(b, r); } catch {} /* ENDGOAL W-A (cyc2363): 周期 flush 相乗り */ }
+  if (typeof prof === "object") prof.end("persist:flush"); // v0.5.393: 計測のみ
 }, 600);
 world.afterEvents.entityHurt.subscribe((ev) => {
   try {
@@ -7695,7 +7714,9 @@ function visibleWindowScan(bot, r, typeIds) {
   const missing = [...want].filter((id) => !r.vwScan[id].loc);
   if (missing.length && typeof dim.getBlockFromRay === "function") {
     try {
+      if (typeof prof === "object") prof.begin("scan:ray"); // v0.5.393: 計測のみ
       const hits = rayVisibleScan(bot, new Set(missing));
+      if (typeof prof === "object") prof.end("scan:ray"); // v0.5.393: 計測のみ
       for (const id of missing) { const h = hits[id]; if (h) { r.vwScan[id] = { at: now, anchor: observationAnchor(bot), loc: h, via: "ray" }; try { noteSurveyObservation(dim.id, h, id); } catch {} } }
     } catch {}
   }
@@ -7717,7 +7738,9 @@ function rayVisibleScan(bot, want) {
   return out;
 }
 function visibleWindowHit(bot, r, typeId) {
+  if (typeof prof === "object") prof.begin("scan:window"); // v0.5.393: 計測のみ
   visibleWindowScan(bot, r, [typeId]);
+  if (typeof prof === "object") prof.end("scan:window"); // v0.5.393: 計測のみ
   const loc = r.vwScan?.[typeId]?.loc;
 try { if (loc && bot.dimension.getBlock(loc)?.typeId === typeId && !scanBanned(r, loc, typeId, Date.now()) && (!isCropBlock(typeId) || cropMatureAt(bot.dimension, loc, typeId))) return (typeof shadowObserve === "function" && shadowObserve(bot,"window-cache-hit",{point:loc,legacyAccepted:true,legacyYawProvided:false}),loc); } catch {} if (loc) delete r.vwScan[typeId]; return null;
 }
@@ -9395,7 +9418,9 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
     if (ft && ft.found && ft.kind === "block" && /_ore$|ancient_debris/.test(String(ft.typeId || ""))) { const ra = reachAssist(bot, owner, r, ft.loc, "mine"); if (ra === "working") return ft; }
     if (!caveEnabled() || now - (r.caveScanAt || 0) < CAVE.RESCAN_MS || now < (r.caveCoolUntil || 0)) return null;
     r.caveScanAt = now;
+    if (typeof prof === "object") prof.begin("cave:legacyDetect"); // v0.5.393: 計測のみ
     const found = detectCave(cellAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) }); // v0.5.340: 自分で掘った竪穴・坑道は洞窟に数えない (338 micro std: 自分の螺旋 span=4x26x5 を洞窟と判定して探索・帰還に時間を使った)
+    if (typeof prof === "object") prof.end("cave:legacyDetect"); // v0.5.393: 計測のみ
     if(typeof shadowObserve === "function") shadowObserve(bot,"cave-bfs",{legacyAccepted:found.cave,legacyFrontier:found.frontier?.length??0}); if (!found.cave) { if (found.air >= CAVE.MIN_AIR / 2 && (r.caveLastWhy !== String(found.why).split(" ")[0])) { r.caveLastWhy = String(found.why).split(" ")[0]; /* v0.5.343: 理由の種類が変わった時だけ記録 (数値違いで毎回出ていた) */ caveLog(bot, "cave:skip", `not_cave ${found.why}`, caveDetectFields(found)); } return null; }
     if (typeof caveLegacyExhaustedSkip === "function" && caveLegacyExhaustedSkip(bot, r, now)) return null; let hostiles = 0; try { hostiles = visibleHostileCount(r); } catch {}
     let hpPct = NaN; try { const h = bot.getComponent("minecraft:health"); hpPct = h.currentValue / h.effectiveMax; } catch {}
@@ -9431,7 +9456,9 @@ function caveGate(bot, owner, r, step, ft) { if (typeof isOwnedGather === "funct
   if (st.goal && st.goal.kind === "ore") { const id = cellAt(st.goal.cell.x, st.goal.cell.y, st.goal.cell.z); const cvia = typeof caveTakeCollect === "function" ? caveTakeCollect(r, st.goal, id, now) : (id != null && !isOreId(id) ? "observed" : null); if (cvia) { st.found++; st.lastFindAt = now; caveLog(bot, "cave:collect", `${st.goal.typeId} at=${st.goal.cell.x},${st.goal.cell.y},${st.goal.cell.z} total=${st.found}`, { via: cvia }); st.goal = null; } } // COLLECT-WORK-01 (v0.5.379): 再観測に加えて作業完了の事実でも数える (via=work)。EV の追加フィールドのみ
   // 次の行き先 (見えている範囲だけ)
   if (!st.goal || now - (st.goalAt || 0) > 4000) {
+    if (typeof prof === "object") prof.begin("cave:legacyDetect"); // v0.5.393: 計測のみ
     const found = detectCave(cellAt, { x: pos.x, y: pos.y + 0.5, z: pos.z });
+    if (typeof prof === "object") prof.end("cave:legacyDetect"); // v0.5.393: 計測のみ
     const stL = typeof caveLedgerLegacySt === "function" ? caveLedgerLegacySt(r, st, found) : st; const g0 = nextGoal(stL, found, pos, want), g = typeof caveStickyGoal === "function" ? caveStickyGoal(bot, r, st, null, g0, now, want, stL.skip) : g0; // COLLECT-ONCE-01 (v0.5.382): 旧経路も回収済み台帳を skip へ合成 // STICKY-AUDIT-01 (v0.5.381): caveGate の寄り道 (非セッション) も同じ粘着判定を通す。接近要求・スロットを持たないため保持は実身体の作業距離だけ (cs=null)
     const gk = g.cell ? `${g.kind}:${g.cell.x},${g.cell.y},${g.cell.z}` : g.kind;
     if (gk !== st.goalKey) caveLog(bot, "cave:goal", `${gk}${g.typeId ? " " + g.typeId : ""}${g.d != null ? " d=" + g.d.toFixed(1) : ""}`);
@@ -9787,7 +9814,9 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   let fpCells = 0;
   if (typeof noteFirstPersonCells === "function") { try { fpCells = noteFirstPersonCells(bot, r) || 0; } catch {} }
   if (typeof shadowObserve === "function") shadowObserve(bot, "cave-session", { legacyAccepted: true, minDirections: typeof caveDiscoveryDirections === "function" ? caveDiscoveryDirections(r.caveDisc, now) : CAVE_DISCOVERY_MIN_DIRECTIONS, distance: CAVE_DISCOVERY_RAY_DISTANCE, priority: true }); // SUPPLY-02 (v0.5.369): 探索フェーズの再評価も同じ供給に依存するため、発見用と同じ方向下限・距離・優先を持たせる (ANALYSIS §5-B3。従来は下限なしでレベル3では水平1本だけだった)。RECON-C1 (v0.5.370): 偵察の窓の間はこちらも偵察用セットになる
+  if (typeof prof === "object") prof.begin("cave:classify"); // v0.5.393: 計測のみ
   const found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) });
+  if (typeof prof === "object") prof.end("cave:classify"); // v0.5.393: 計測のみ
   // CAVE-DISCOVERY-01 (v0.5.366): 発見評価が実際に走った以上、坑道掘り attempt が積んだ
   // 戦略0 のゼロは「試してもいないのに尽きた」分なので消す (M3: ANALYSIS §7-4)。
   try { r.gather?.active?.noteDiscoveryEvaluated(); } catch {}
@@ -9795,7 +9824,9 @@ function caveSessionDiscover(bot, owner, r, step, now, opts = {}) {
   // flat な成分判定は、縦坑とつながった空洞を縦坑側の空可視性ごと open_to_sky に倒して
   // いた (s366-a 実測: sky=152列で意図的洞窟が棄却)。分類器がある間は区画の判定が正で、
   // flat の結果は分類器が候補区画を返さなかった場合 (起点が空気でない等) の予備に回る。
+  if (typeof prof === "object") prof.begin("cave:classify"); // v0.5.393: 計測のみ
   const classified = typeof detectCaveClassified === "function" ? detectCaveClassified(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r) }) : null;
+  if (typeof prof === "object") prof.end("cave:classify"); // v0.5.393: 計測のみ
   const cand = classified ? caveSessionCandidate(classified) : null;
   // VIS-02 (v0.5.370, work-v369-analysis/ANALYSIS §5-F5): headline 区画の同一性
   // (最小隅 + air 数)。skip の間引き拡張と discover_eval の新フィールドで共用する。
@@ -10004,12 +10035,16 @@ function caveSessionExplore(bot, owner, r, step, now) { if (typeof caveMigrated 
   if (!st.goal && cs.rescanAt && now < cs.rescanAt) return { found: false, detail: { state: "unknown", via: "cave_sweep" } };
   // 次の行き先 (再走査は間隔を空ける。ただし目標到達・消滅の直後は即)
   if ((!st.goal || now - (cs.goalAt || 0) > 4000) && now >= (cs.rescanAt || 0)) {
+    if (typeof prof === "object") prof.begin("cave:classify"); // v0.5.393: 計測のみ
     let found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) });
+    if (typeof prof === "object") prof.end("cave:classify"); // v0.5.393: 計測のみ
     // CLASSIFY-01 (v0.5.367): 探索の材料は入洞した区画の中だけに限る。鉱石の帰属は
     // 露出面 (via) が属する区画で決まるため、自分の坑道の向こう側にある別区画の鉱石や
     // frontier が目標・完遂判定に入らない (365 修正1 の via 限定を区画の言葉で再構成)。
     // 区画が特定できない場合は flat な結果のまま進める (従来動作)。
+    if (typeof prof === "object") prof.begin("cave:classify"); // v0.5.393: 計測のみ
     const classifiedE = typeof detectCaveClassified === "function" ? detectCaveClassified(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) }) : null;
+    if (typeof prof === "object") prof.end("cave:classify"); // v0.5.393: 計測のみ
     if (classifiedE) { const compA = st.anchorCell && typeof selectCompartmentByAnchor === "function" ? selectCompartmentByAnchor(classifiedE, st.anchorCell) : null; const compE = compA || selectCompartment(classifiedE, { x: Math.floor(st.entry.x), y: Math.floor(st.entry.y), z: Math.floor(st.entry.z) }) || selectCompartment(classifiedE, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }); if (compE) found = compE; } // ANCHOR-ENTRY-01 (v0.5.376, work-v374-goal/ANALYSIS §6-1): 探索側の区画選択は認定候補の錨を含む区画を最優先にする。入口セル基準の従来選択は、入洞時点でたまたま立っていた別区画 (自分の縦坑) を無言で「入洞区画」にしていた。錨が今回の分類に無い (未観測で区画が取れない) 場合だけ従来選択へ倒す
     if (st.direct) found = caveDirectRefresh(r, st, found, classifiedE, observedAt, want, pos); // ORE-DIRECT-01 (v0.5.379): 直接目標化したエピソードは、観測済みの対象種の露出鉱石を目標選択へ足す (最優先の鉱石目標)
     cs.rescans = (cs.rescans || 0) + 1; cs.oreObs = found.ores;
@@ -13686,7 +13721,9 @@ function caveApGo(bot, r, spec, now) {
   }
   const ctx = caveApCtx(bot, r, now);
   if (!ctx) return { status: "WAITING", reason: "no_observation" };
+  if (typeof prof === "object") prof.begin("approach:tick"); // v0.5.393: 計測のみ
   const res = caveAp().tick(r, ctx);
+  if (typeof prof === "object") prof.end("approach:tick"); // v0.5.393: 計測のみ
   if (!res) { cs.apReq = null; return { status: "CANCELLED", reason: "no_request" }; }
   if (res.status === "CANCELLED") { cs.apReq = null; return res; }
   cs.apReq.state = res.status === "ARRIVED" ? "arrived" : res.status === "BLOCKED" ? "blocked" : "running";
@@ -13821,8 +13858,12 @@ function caveSessionExploreA(bot, owner, r, step, now) {
   if (!caveApRunning(r) && caveOreStallTick(bot, r, now)) { caveApDrop(r, "ore_stalled"); return { found: false, detail: { state: "unknown", via: "cave_skip" } }; }
   if (!st.goal && cs.rescanAt && now < cs.rescanAt) return { found: false, detail: { state: "unknown", via: "cave_sweep" } };
   if ((!st.goal || now - (cs.goalAt || 0) > 4000) && now >= (cs.rescanAt || 0)) {
+    if (typeof prof === "object") prof.begin("cave:classify"); // v0.5.393: 計測のみ
     let found = detectCaveObserved(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) });
+    if (typeof prof === "object") prof.end("cave:classify"); // v0.5.393: 計測のみ
+    if (typeof prof === "object") prof.begin("cave:classify"); // v0.5.393: 計測のみ
     const classifiedE = typeof detectCaveClassified === "function" ? detectCaveClassified(observedAt, { x: pos.x, y: pos.y + 0.5, z: pos.z }, { ignore: caveOwnCells(r), blocked: new Set(Object.keys(cs.blocked)) }) : null;
+    if (typeof prof === "object") prof.end("cave:classify"); // v0.5.393: 計測のみ
     if (classifiedE) {
       // J-I8 錨の厳格化: 錨を含む区画が再確認できなければ別区画で代用せず、理由つきで申告する
       const rs = resolveCompartment(classifiedE, st, pos), an = noteAnchorStatus(cs, rs);
@@ -14365,7 +14406,9 @@ function surveyApGo(bot, r, key, req, now) {
   }
   const ctx = caveApCtx(bot, r, now);
   if (!ctx) return { status: "WAITING", reason: "no_observation" };
+  if (typeof prof === "object") prof.begin("approach:tick"); // v0.5.393: 計測のみ
   const res = caveAp().tick(r, ctx);
+  if (typeof prof === "object") prof.end("approach:tick"); // v0.5.393: 計測のみ
   if (!res || res.status === "CANCELLED") { r.surveyAp = null; return res || { status: "CANCELLED", reason: "no_request" }; }
   return res;
 }
@@ -15288,7 +15331,9 @@ function logApproachMove(bot, r, loc, typeId) {
   }
   const ctx = caveApCtx(bot, r, now); // viewFromObservedSpace + bodyAdapter; UNKNOWN remains UNKNOWN
   if (!ctx) { r.woodReachMove = true; return { status: "WAITING", reason: "no_observation" }; }
+  if (typeof prof === "object") prof.begin("approach:tick"); // v0.5.393: 計測のみ
   const res = ap.tick(r, ctx) || { status: "CANCELLED", reason: "no_request" };
+  if (typeof prof === "object") prof.end("approach:tick"); // v0.5.393: 計測のみ
   r.woodReachMove = res.status !== "ARRIVED" && res.status !== "BLOCKED";
   if (res.status === "CANCELLED") { r.logAp = null; return res; }
   if (res.status === "ARRIVED" || res.status === "BLOCKED") {
