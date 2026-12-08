@@ -88,3 +88,19 @@ export function ladderNoteBreak(ladder) { ladder.dig.breaks++; }
 export function ladderBreaksLeft(ladder) { return Math.max(0, LIQUID_LADDER.MAX_BREAKS - ladder.dig.breaks); }
 export function ladderNotePlace(ladder, n = 1) { ladder.places += n; }
 export function ladderPlacesLeft(ladder) { return Math.max(0, LIQUID_LADDER.MAX_PLACES - ladder.places); }
+
+// Inputs are known coordinates/directions supplied by main, never terrain readers.
+export const SWIM_REDERIVE_DISTANCE = 16;
+export function swimDirection({ pos, goal, known = [], ingress, owner } = {}) {
+  const unit = (x, z, source) => {
+    const n = Math.hypot(x, z);
+    return Number.isFinite(n) && n > 0.01 ? { x: x / n, z: z / n, source } : null;
+  };
+  const toward = (p, source) => p && pos && unit(p.x - pos.x, p.z - pos.z, source);
+  const mission = toward(goal, "goal"); if (mission) return mission;
+  for (const k of [...known].sort((a, b) => (b.at || 0) - (a.at || 0))) {
+    const d = toward(k.pos, k.source); if (d) return d;
+  }
+  const entry = ingress && unit(ingress.x, ingress.z, "ingress"); if (entry) return entry;
+  return toward(owner, "owner_default") || null; // unknown/coincident owner: wait for a real known bearing
+}

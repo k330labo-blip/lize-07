@@ -12,9 +12,9 @@ export function createEventLog({ emit = () => {}, enabled = () => true, all = ()
     try { emit(out); } catch {} // Logging must not change the caller's behavior.
     return out;
   }
-  function ev(where, fields = {}) {
+  function ev(where, fields = {}, { always = false } = {}) {
     const n = count(where);
-    if (all() || n <= 3 || n % 20 === 0) line('[LIZE EV]', { ...fields, where, n });
+    if (always || all() || n <= 3 || n % 20 === 0) line('[LIZE EV]', { ...fields, where, n });
     return n;
   }
   function sumLine() { return enabled() ? line('[LIZE SUM]', { counts: counts() }) : null; }
