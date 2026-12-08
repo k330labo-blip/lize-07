@@ -1,4 +1,4 @@
-import { GatherSession, GatherSupervisor, endGatherOrder as endGatherSession, ownsGatherLeg } from "./gather_session.js"; import { gatherOrderLeg, recoveryHoldDecision, recoveryResumeReady, recoveryResumeBlockers } from "./recovery_hold_math.js"; import { LIQUID_LADDER, createLadderState, ladderScanStage, ladderNoteScanEmpty, ladderStage1Exhausted, ladderNoteFlight, ladderNoteFlightSettled, ladderNoteNoDest, ladderNoteProgress, ladderNoteCell, ladderStageExhausted, ladderNoteBreak, ladderBreaksLeft, ladderNotePlace, ladderPlacesLeft } from "./liquid_ladder_math.js"; import{ createWorldPersist, mirrorWorldShards, writeBotShards } from "./persist_world.js"; import { createEventLog } from "./event_log.js"; import { savedValueMatches, remainingSavedItem } from "./recall_math.js"; import { createPerceptionShadow } from "./perception_shadow.js"; import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
+import { GatherSession, GatherSupervisor, endGatherOrder as endGatherSession, ownsGatherLeg } from "./gather_session.js"; import { gatherOrderLeg, recoveryHoldDecision, recoveryResumeReady, recoveryResumeBlockers } from "./recovery_hold_math.js"; import { LIQUID_LADDER, createLadderState, ladderScanStage, ladderNoteScanEmpty, ladderNoteFlight, ladderNoteFlightSettled, ladderNoteNoDest, ladderNoteProgress, ladderNoteCell, ladderNotePick, ladderNoteEvalSkip, ladderNoteBreak, ladderBreaksLeft, ladderNotePlace, ladderPlacesLeft } from "./liquid_ladder_math.js"; import{ createWorldPersist, mirrorWorldShards, writeBotShards } from "./persist_world.js"; import { createEventLog } from "./event_log.js"; import { savedValueMatches, remainingSavedItem } from "./recall_math.js"; import { createPerceptionShadow } from "./perception_shadow.js"; import { buildConflicts, readWorkCoordination, workSideSpots } from "./work_coordination.js"; // リゼ (LIZE-07) — お供・作業Bot（版数は config.js の VERSION が正）
 // 脳: brain/all.js の意思決定表を10tickごとに評価し、移動と発話を別レイヤーで実行する
 // v0.4.x: 指示ミッション・長期自律タスク（分解＋技術ツリー＋ブランチマイニング）・飛行・建築・工場設計・装備・会話調停を統合
 // 永続化: エンティティDP（持ち主/モード/拠点/好感度/累計/注文/ミッション）とワールドDP（死亡地点/回収時の所持品）
@@ -3397,16 +3397,10 @@ function tickLiquidEscape(bot, owner, r) {
     if ((r.digUp?.why === "liquid_no_dest" || r.digUp?.why === "liquid_bank") && typeof tickLiquidDig === "function") { const gate = typeof liquidLadderDigGate === "function" ? liquidLadderDigGate(bot, r, now) : "run"; if (gate === "hold") return true; if (gate === "run") return tickLiquidDig(bot, owner, r, now); } const wet = standOnLiquid(dim, pos) || !!r.liquidRecovery && !(recoveryFooting(dim,cellOfLiquidEscape(pos)) && r.body?.sim?.isOnGround === true); if (busy && !wet && r.liquidRecovery && typeof recoveryFooting === "function" && recoveryFooting(dim,cellOfLiquidEscape(pos))) { if (typeof queueRecoveryTerminal === "function") queueRecoveryTerminal(r,"resume"); noteFail(bot,"liquid:recovery_resume",new Error("kind=transit_or_recovered via=initial_escape")); } if (!busy || !wet) { if (r.liquidRecovery && typeof liquidLadderEnd === "function") liquidLadderEnd(bot, r); r.liquidRecovery = null; r.liquidSince = null; r.headWetSince = 0; r.swimEp = null; return false; } if (typeof liquidEscapeNeeded === "function" && !liquidEscapeNeeded(bot, r, pos, now) && !r.liquidRecovery) { r.liquidSince = null; return false; }
     if (r.liquidWhy !== "drown" && !r.liquidRecovery && (!r.liquidSince || Math.hypot(pos.x - r.liquidSince.x, pos.z - r.liquidSince.z) > 3)) { r.liquidSince = { at: now, x: pos.x, z: pos.z }; return false; }
     if (r.liquidWhy !== "drown" && !r.liquidRecovery && now - r.liquidSince.at < 4000) return false;
-    r.liquidSince = null; const recovery = r.liquidRecovery ??= { at: now, anchorAt: now, rejected: new Set(), tries: 0, dug: false, origin: { ...pos }, cause: r.liquidWhy, toward: r.target && { ...r.target }, task:r.longtask, mission:r.mission }; if (typeof ensureLiquidLadder === "function") ensureLiquidLadder(bot, r, recovery); if (recovery.tries >= 6 || now - (recovery.anchorAt ?? recovery.at) >= 60000) return finishFailedLiquidEscape(bot, owner, r, recovery); if (typeof liquidLadderWaiting === "function" && liquidLadderWaiting(bot, r, now)) return true; if (r.liquidLadder?.stage === 3 && typeof liquidLadderStage3Drive === "function") { const driven = liquidLadderStage3Drive(bot, owner, r, recovery, now); if (driven !== null) return driven; } // v0.5.389 D-L4: 冒頭の一度塞ぎは段階3 の一手へ移した
-    // 今の対象・掘進状態を畳む (同じ場所へ戻らないよう対象は短期 ban)
+    r.liquidSince = null; const recovery = r.liquidRecovery ??= { at: now, anchorAt: now, rejected: new Set(), tries: 0, dug: false, origin: { ...pos }, cause: r.liquidWhy, toward: r.target && { ...r.target }, task:r.longtask, mission:r.mission }; if (typeof ensureLiquidLadder === "function") ensureLiquidLadder(bot, r, recovery); if (recovery.tries >= 6 || now - (recovery.anchorAt ?? recovery.at) >= 60000) return finishFailedLiquidEscape(bot, owner, r, recovery); if (typeof liquidLadderWaiting === "function" && liquidLadderWaiting(bot, r, now)) return true;    // 今の対象・掘進状態を畳む (同じ場所へ戻らないよう対象は短期 ban)
     try { if (typeof noteLiquidEscape === "function" && !r.liquidLadder?.waiting) noteLiquidEscape(bot, r, pos, now); } catch {} const huntChase = typeof isHuntChase === "function" && isHuntChase(r); try { if (huntChase) { /* v0.5.328 §A: 狩りの追跡中は対象を消さない (326 の形)。327 は個体を 45 秒外して対象を消し、撃破まで届かなくなった */ } else if (r.mTargetLoc) { try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, r.mTargetLoc, r.mTargetType, now, 600000); } catch {} /* A6 §2 (v0.5.320): 単一枠の 120 秒 ban に加え、複数保持の workBan に 10 分 */ r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = now + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = now; } } catch {}
     r.work = null; r.tunnel = null; r.d2Anchor = null; r.spiral = null; r.mineDir = null;
-    const dest = chooseLiquidEscape(bot, owner, r, pos, now, huntChase);
-    if (!r.liquidLadder?.waiting) noteFail(bot, "liquid:stand_escape", new Error(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} dest=${dest ? "ok" : "none"}${r.wetZone ? ` zone_d=${Math.round(Math.hypot(pos.x - r.wetZone.x, pos.z - r.wetZone.z))} zone_live=${now < r.wetZone.until ? 1 : 0} moves=${r.zoneMoves || 0}` : ""}${r.huntWaterWait ? " hunt" : ""}`)); // v0.5.328 §D: 区域移動の後の退避が、元の区域から何ブロックの所で起きたか
-    if (!dest) { const laddered = typeof liquidLadderNoDest === "function" ? liquidLadderNoDest(bot, owner, r, recovery, pos, now) : null; if (laddered !== null) return laddered; if (!recovery.dug && startDigUp(bot, r, "liquid_no_dest")) { recovery.dug = true; r.mineLeg = null; r.tunnelExiting = false; r.simMove = null; r.target = { ...pos }; r.excavationMove = "dig_up"; r.excWalk=null; if (r.body) { r.body.goalKey = null; r.body.floatRise=null; r.body.floatEscape=null; } try {bodies.cancelMotion(r,"safety:dig_handoff");}catch{} noteFail(bot,"liquid:dig_handoff",new Error("state=started why=liquid_no_dest")); return true; } return finishFailedLiquidEscape(bot, owner, r, recovery); }
-    recovery.tries++; recovery.anchorAt = now; if (typeof liquidLadderFlight === "function") liquidLadderFlight(r); r.liquidEscape = { task:r.longtask, mission:r.mission, dest: dest.point, startedAt: now, until: Math.min(now + (dest.zone ? 45000 : 12000), recovery.anchorAt + 60000), zone: dest.zone, float: dest.float, surface: dest.point?.surface || (dest.float ? swimUpDest(bot, bot.dimension, pos, () => true, true)?.surface : null) }; r.simMove = null; if (typeof liquidLadderDest === "function") liquidLadderDest(r);
-    if (!r.liquidWarnAt || now - r.liquidWarnAt > 60000) { r.liquidWarnAt = now; try { say(owner, bot, r.liquidWhy === "drown" ? "息が続かないので、いったん水から上がります" : "足元が水や溶岩で掘れません。乾いた場所へ移ってやり直します", true); } catch {} }
-    return true;
+    return liquidEvalCycle(bot, owner, r, recovery, pos, now, huntChase);
   } catch { return false; }
 }
 function lavaNear(dim, c) {
@@ -14715,7 +14709,7 @@ function recoveryHoldBlocked(bot, r, memo, input) {
   const why = blockers.join("+"), last = r.recoveryHoldWaitNote;
   if (last && last.why === why && now - last.at < 30000) return;
   r.recoveryHoldWaitNote = { why, at: now };
-  noteFail(bot, "mission:recovery_hold_wait", new Error(`why=${why} seek=${r.recoveryHoldSeek ? 1 : 0}`), { evFields: { why, seek: r.recoveryHoldSeek ? 1 : 0, stage: (r.recoveryHoldSeekScan ?? r.liquidLadder?.scan)?.stage ?? 0 } });
+  noteFail(bot, "mission:recovery_hold_wait", new Error(`why=${why} seek=${r.recoveryHoldSeek ? 1 : 0}`), { evFields: { why, seek: r.recoveryHoldSeek ? 1 : 0, stage: r.recoveryHoldSeekScan?.stage ?? 0 } });
 }
 function recoveryHoldSeekStep(bot, r, memo, now) {
   if (r.recoveryHoldSeekDig) { if (r.digUp) return; r.recoveryHoldSeekDig = false; } // v0.5.388: dig の最中は走査しない
@@ -14731,7 +14725,6 @@ function recoveryHoldSeekStep(bot, r, memo, now) {
   }
   if (now < (r.recoveryHoldSeekRetryAt || 0)) return;
   const ban = r.recoveryHoldSeekBan?.until > now ? r.recoveryHoldSeekBan.key : null;
-  if (r.liquidLadder) r.recoveryHoldSeekScan = r.liquidLadder.scan; // v0.5.389: 液体脱出で広げた走査段階を引き継ぐ (同一オブジェクト)
   const scan = (r.recoveryHoldSeekScan ??= { stage: 0, fails: 0 }), { radius, dys } = RECOVERY_HOLD_SEEK.STAGES[scan.stage];
   const point = findDryStand(bot.dimension, bot.location, radius, (p) => { const key = liquidEscapeKey(p); return key !== memo.ingressGoal && key !== ban; }, dys);
   if (point) { scan.fails = 0; r.recoveryHoldSeek = { point, at: now, best: dist(bot.location, point) }; return; }
@@ -14771,13 +14764,8 @@ function recoveryHoldStopDig(r) {
 
 // ===== v0.5.389: 水場脱出ラダー第1版 =====
 // 根拠は BRIEF_v389.md / BRIEF_v390.md。状態と会計の純粋核は liquid_ladder_math.js。状態は r.liquidLadder (waterExit が recovery を捨てても残る)。
-// 段階は「進捗ゼロの確定」だけで上がる。v0.5.390: 60 秒の異常ガードは最後の進捗・結果 (recovery.anchorAt) から測る。溶岩では発動しない。
+// v0.5.391: 段階は持たない (毎周期の同時評価は liquidEvalCycle)。v0.5.390: 60 秒の異常ガードは最後の進捗・結果 (recovery.anchorAt) から測る。溶岩では発動しない。
 const LIQUID_LADDER_RETRY_MS = 1000; // 候補ゼロの後の再走査間隔 (DEV_RULES §1: 毎周期の全域走査を避ける)
-function liquidLadderCause(r) { return r.liquidWhy || r.liquidLadder?.cause || "-"; }
-function liquidLadderStageNote(bot, r, stage, phase) {
-  const cause = liquidLadderCause(r);
-  noteFail(bot, "liquid:ladder_stage", new Error(`stage=${stage} phase=${phase} cause=${cause}`), { evFields: { stage, phase, cause } });
-}
 function ensureLiquidLadder(bot, r, recovery) {
   if (r.liquidWhy === "lava") return;
   let ladder = r.liquidLadder;
@@ -14791,29 +14779,28 @@ function ensureLiquidLadder(bot, r, recovery) {
 }
 function liquidLadderProgress(bot, r) {
   const ladder = r.liquidLadder; if (!ladder) return false;
-  const from = ladder.stage, grounded = r.body?.sim?.isOnGround === true;
+  const grounded = r.body?.sim?.isOnGround === true;
   const footing = recoveryFooting(bot.dimension, cellOfLiquidEscape(bot.location)) && grounded;
   if (!ladderNoteCell(ladder, liquidEscapeKey(bot.location), footing, grounded)) return false;
   liquidLadderAnchor(r, Date.now());
   ladder.waiting = false;
-  if (from !== 1) liquidLadderStageNote(bot, r, 1, "progress");
   return true;
 }
 // 時間ガードの錨: 進捗・結果があった時刻
 function liquidLadderAnchor(r, now) { if (r.liquidRecovery) r.liquidRecovery.anchorAt = now; }
-// 退避先の発行と終端 (段階1 の枯渇の母数)
+// 退避先の発行と終端 (却下の回数は「泳ぎが不調」の判定に使う)
 function liquidLadderFlight(r) { if (r.liquidLadder) ladderNoteFlight(r.liquidLadder); }
 function liquidLadderSettled(r, rejected, now) {
   if (r.liquidLadder) ladderNoteFlightSettled(r.liquidLadder, rejected);
   liquidLadderAnchor(r, now);
 }
-// 段階作業ができる位置か: 頭が液体の外で、足元まわりに溶岩が無い
+// 掘る・置くができる位置か:頭が液体の外で、足元まわりに溶岩が無い
 function liquidLadderClear(bot) {
   const dim = bot.dimension, c = cellOfLiquidEscape(bot.location);
   return cellLiquidAt(dim, c.x, c.y + 1, c.z) !== true && !lavaNear(dim, c) && !lavaNear(dim, { x: c.x, y: c.y - 1, z: c.z });
 }
 function liquidLadderOwnsDig(r, d = r.digUp) { return !!r.liquidLadder && !!d && (d.why === "liquid_bank" || d.ladderUp === true); }
-// 段階2 の dig を今周期どう扱うか: "run" = 駆動 / "hold" = 待つ / "interrupt" = 息継ぎ・退避の選択へ渡す
+// ラダー所有の dig を今周期どう扱うか:"run" = 駆動 / "hold" = 待つ / "interrupt" = 息継ぎ・退避の選択へ渡す
 function liquidLadderDigGate(bot, r, now) {
   const rec = r.liquidRecovery;
   if (!liquidLadderOwnsDig(r) || !rec || rec.task !== r.longtask || rec.mission !== r.mission || now - (rec.anchorAt ?? rec.at) >= 60000) return "run"; // 後始末は tickLiquidDig
@@ -14825,7 +14812,7 @@ function liquidLadderDigGate(bot, r, now) {
   r.excWalk = null; r.excavationMove = null;
   return "interrupt";
 }
-// 息継ぎで離れた後、頭が水面上に戻ったら退避移動を畳んで段階作業へ戻る
+// 息継ぎで離れた後、頭が水面上に戻ったら退避移動を畳んで dig へ戻る
 function liquidLadderBreathed(bot, r) {
   if (!liquidLadderOwnsDig(r) || !liquidLadderClear(bot)) return;
   r.liquidEscape = null; r.simMove = null;
@@ -14843,36 +14830,64 @@ function liquidLadderWaiting(bot, r, now) {
   r.target = { ...bot.location };
   return true;
 }
-// 退避先が無い周期。null を返したら従来の経路 (水没・溶岩・ラダー無し)。
-function liquidLadderNoDest(bot, owner, r, recovery, pos, now) {
-  const ladder = r.liquidLadder; if (!ladder) return null;
-  const lava = r.liquidWhy === "lava", clear = !lava && liquidLadderClear(bot);
-  if (!lava) ladderNoteNoDest(ladder, clear);
-  if (!clear) {
+// ===== v0.5.391: 水場脱出の同時評価 =====
+// 根拠は BRIEF_v391.md / DESIGN_v391.md。毎周期、泳ぐ・掘る・置くの候補を作り、優先規則で 1 手を選ぶ。
+// 優先: 泳ぎ (却下が LIQUID_EVAL_SWIM_REJECTS 未満) → 掘る (岸 → 真上) → 置く (床 → 自セル埋め → ピラー) → 泳ぎ。
+const LIQUID_EVAL_SWIM_REJECTS = 2; // 設計値
+function liquidEvalCycle(bot, owner, r, recovery, pos, now, huntChase) {
+  const lava = r.liquidWhy === "lava";
+  const ladder = r.liquidLadder && typeof liquidLadderClear === "function" ? r.liquidLadder : null;
+  const clear = !!ladder && !lava && liquidLadderClear(bot);
+  if (ladder && !clear) { ladderNoteEvalSkip(ladder); ladder.place.drive = null; } // 安全反射: この周期は泳ぎ (浮上・息継ぎ) だけ
+  if (clear && ladder.place.drive?.pillar) { // 跳躍中の積み上げは最後まで見る
+    r.simMove = null; r.target = { ...pos };
+    if (liquidLadderPillarStep(bot, r, recovery, now)) return true;
+  }
+  const dest = chooseLiquidEscape(bot, owner, r, pos, now, huntChase);
+  if (!r.liquidLadder?.waiting) noteFail(bot, "liquid:stand_escape", new Error(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)} dest=${dest ? "ok" : "none"}${r.wetZone ? ` zone_d=${Math.round(Math.hypot(pos.x - r.wetZone.x, pos.z - r.wetZone.z))} zone_live=${now < r.wetZone.until ? 1 : 0} moves=${r.zoneMoves || 0}` : ""}${r.huntWaterWait ? " hunt" : ""}`)); // v0.5.328 §D: 区域移動の後の退避が、元の区域から何ブロックの所で起きたか
+  if (ladder && !lava && !dest) ladderNoteNoDest(ladder, clear);
+  const hasDig = clear && (bankCandidates(bot, r).length > 0 || liquidEvalCanDigUp(bot, r, recovery)); // bankCandidates は floorless も記録するので置く候補より先
+  const hasPlace = clear && liquidEvalCanPlace(bot, r, recovery);
+  const picked = (kind) => {
+    if (!ladder) return;
+    ladderNotePick(ladder, kind);
+    const fields = { pick: kind, has_swim: dest ? 1 : 0, has_dig: hasDig ? 1 : 0, has_place: hasPlace ? 1 : 0, rejected: ladder.flightsRejected };
+    noteFail(bot, "liquid:eval_pick", new Error(`pick=${kind} swim=${fields.has_swim} dig=${fields.has_dig} place=${fields.has_place} rejected=${fields.rejected}`), { evFields: fields });
+  };
+  if ((hasDig || hasPlace) && (!dest || ladder.flightsRejected >= LIQUID_EVAL_SWIM_REJECTS)) {
+    if (r.liquidWhy === "drown") r.liquidWhy = "surfaced";
+    if (hasDig && liquidEvalStartDig(bot, r, recovery)) { ladder.waiting = false; picked("dig"); return true; }
+    if (hasPlace) {
+      r.simMove = null; r.target = { ...pos };
+      if (liquidEvalPlace(bot, r, recovery, now)) { ladder.waiting = false; picked("place"); return true; }
+    }
+  }
+  if (dest) {
+    recovery.tries++; recovery.anchorAt = now; if (typeof liquidLadderFlight === "function") liquidLadderFlight(r); r.liquidEscape = { task:r.longtask, mission:r.mission, dest: dest.point, startedAt: now, until: Math.min(now + (dest.zone ? 45000 : 12000), recovery.anchorAt + 60000), zone: dest.zone, float: dest.float, surface: dest.point?.surface || (dest.float ? swimUpDest(bot, bot.dimension, pos, () => true, true)?.surface : null) }; r.simMove = null; if (typeof liquidLadderDest === "function") liquidLadderDest(r);
+    picked("swim");
+    if (!r.liquidWarnAt || now - r.liquidWarnAt > 60000) { r.liquidWarnAt = now; try { say(owner, bot, r.liquidWhy === "drown" ? "息が続かないので、いったん水から上がります" : "足元が水や溶岩で掘れません。乾いた場所へ移ってやり直します", true); } catch {} }
+    return true;
+  }
+  // 候補が無い: 水面上なら走査を広げて再走査を待つ (打ち切りは時間ガード)
+  if (clear) { ladderNoteScanEmpty(ladder); ladder.waiting = true; ladder.retryAt = now + LIQUID_LADDER_RETRY_MS; r.simMove = null; r.target = { ...pos }; return true; }
+  if (ladder) {
     if (liquidLadderOwnsDig(r)) { liquidLadderDigDone(bot, r, r.digUp, "give_up"); r.digUp = null; r.excWalk = null; r.excavationMove = null; }
     ladder.waiting = false;
-    return null;
   }
-  if (ladder.stage === 1) {
-    ladderNoteScanEmpty(ladder);
-    if (!ladderStage1Exhausted(ladder)) { ladder.waiting = true; ladder.retryAt = now + LIQUID_LADDER_RETRY_MS; r.simMove = null; r.target = { ...pos }; return true; }
-    ladderStageExhausted(ladder); recovery.anchorAt = now; liquidLadderStageNote(bot, r, 2, "enter");
-  }
-  ladder.waiting = false;
-  if (ladder.stage === 2) {
-    if (liquidLadderStartStage2(bot, r, recovery)) return true;
-    ladderStageExhausted(ladder); recovery.anchorAt = now; liquidLadderStageNote(bot, r, 3, "enter");
-  }
-  r.simMove = null; r.target = { ...pos }; // 段階3 の駆動は次周期の liquidLadderStage3Drive
-  return true;
+  if (!recovery.dug && startDigUp(bot, r, "liquid_no_dest")) { recovery.dug = true; r.mineLeg = null; r.tunnelExiting = false; r.simMove = null; r.target = { ...pos }; r.excavationMove = "dig_up"; r.excWalk=null; if (r.body) { r.body.goalKey = null; r.body.floatRise=null; r.body.floatEscape=null; } try {bodies.cancelMotion(r,"safety:dig_handoff");}catch{} noteFail(bot,"liquid:dig_handoff",new Error("state=started why=liquid_no_dest")); return true; }
+  return finishFailedLiquidEscape(bot, owner, r, recovery);
 }
-// 段階2 の開始 (D-L2): 段にできる向きがあれば岸モード、初回から無ければ真上モード (エピソードで 1 回)
-function liquidLadderStartStage2(bot, r, recovery) {
+// 真上モードが始められるか (startDigUp と同じ条件。エピソードで 1 回)
+function liquidEvalCanDigUp(bot, r, recovery) {
+  return !recovery.dug && (!!pickFillBlock(bot, true) || typeof isUnderground === "function" && isUnderground(bot, cellOfLiquidEscape(bot.location)));
+}
+// 掘る手の開始 (D-L2): 段にできる向きがあれば岸モード、無ければ真上モード
+function liquidEvalStartDig(bot, r, recovery) {
   if (r.digUp) { r.digUp = null; r.excWalk = null; }
   let why = null;
   if (bankCandidates(bot, r).length && startDigUp(bot, r, "liquid_bank")) why = "liquid_bank";
-  else if (!recovery.dug && startDigUp(bot, r, "liquid_no_dest")) { why = "liquid_no_dest"; recovery.dug = true; r.digUp.ladderUp = true; }
-  if (!why) { liquidLadderDigDone(bot, r, { why: "liquid_bank", steps: 0 }, "exhausted"); return false; }
+  else if (liquidEvalCanDigUp(bot, r, recovery) && startDigUp(bot, r, "liquid_no_dest")) { why = "liquid_no_dest"; recovery.dug = true; r.digUp.ladderUp = true; }
+  if (!why) return false;
   if (recovery.toward) r.digUp.toward = { x: recovery.toward.x, z: recovery.toward.z };
   r.mineLeg = null; r.tunnelExiting = false; r.simMove = null; r.target = { ...bot.location }; r.excavationMove = "dig_up"; r.excWalk = null;
   if (r.body) { r.body.goalKey = null; r.body.floatRise = null; r.body.floatEscape = null; }
@@ -14886,12 +14901,9 @@ function liquidLadderDigDone(bot, r, d, result) {
   const fields = { steps: mode === "bank" ? dig.steps : d.steps || 0, breaks: dig.breaks, dirs_bad: Object.keys(dig.dirsBad).length, result, mode };
   noteFail(bot, "liquid:ladder_dig", new Error(`steps=${fields.steps} breaks=${fields.breaks} dirs_bad=${fields.dirs_bad} result=${result} mode=${mode}`), { evFields: fields });
 }
-// 段階2 の dig が足場に着かずに終わった。true ならエピソードを続ける。
+// ラダー所有の dig が足場に着かずに終わった。true ならエピソードを続けて次周期に評価し直す。
 function liquidLadderAfterDig(bot, r, recovery, d) {
-  const ladder = r.liquidLadder;
-  if (!ladder || !(d.why === "liquid_bank" || d.ladderUp === true)) return false;
-  if (ladder.stage === 2) { ladderStageExhausted(ladder); recovery.anchorAt = Date.now(); liquidLadderStageNote(bot, r, 3, "enter"); }
-  return true; // 段階1 (dig の間に進捗) は評価し直し、段階3 は次周期から駆動する
+  return !!r.liquidLadder && (d.why === "liquid_bank" || d.ladderUp === true);
 }
 // エピソードが復帰・終了した時の後始末
 function liquidLadderEnd(bot, r) {
@@ -14900,58 +14912,39 @@ function liquidLadderEnd(bot, r) {
   r.liquidLadder = null;
 }
 
-// ===== v0.5.390: 水場脱出ラダー第2版 =====
-// 根拠は BRIEF_v390.md §4・§5。段階3 は周期駆動 (1 周期に 1 手まで)。設置は placeFill / placeRecoverySupport だけ。
+// ===== v0.5.390: 終了記録と設置の部品 =====
+// 根拠は BRIEF_v390.md §4・§5 / DESIGN_v391.md §6。設置は 1 周期に 1 手まで。
 // エピソードの終わりに必ず 1 回。reason は grounded / exhausted / terminal / give_up。
 function liquidLadderEndNote(bot, r, reason) {
   const ladder = r.liquidLadder; if (!ladder || ladder.endNoted) return;
   ladder.endNoted = true;
-  const fields = { stage: ladder.stage, scan_stage: ladder.scan.stage, scan_fails: ladder.scan.fails, progress_resets: ladder.progressResets, no_dest: ladder.noDest, submerged_skips: ladder.submergedSkips, reason };
-  noteFail(bot, "liquid:ladder_end", new Error(`stage=${fields.stage} scan=${fields.scan_stage}/${fields.scan_fails} resets=${fields.progress_resets} no_dest=${fields.no_dest} submerged=${fields.submerged_skips} reason=${reason}`), { evFields: fields });
+  const fields = { picks_swim: ladder.picks.swim, picks_dig: ladder.picks.dig, picks_place: ladder.picks.place, breaks: ladder.dig.breaks, places: ladder.places, reason, eval_skips: ladder.evalSkips, no_dest: ladder.noDest };
+  noteFail(bot, "liquid:eval_end", new Error(`swim=${fields.picks_swim} dig=${fields.picks_dig} place=${fields.picks_place} breaks=${fields.breaks} places=${fields.places} skips=${fields.eval_skips} no_dest=${fields.no_dest} reason=${reason}`), { evFields: fields });
 }
-function liquidLadderPlaceNote(bot, r, result) {
-  const ladder = r.liquidLadder; if (!ladder || ladder.placeNoted) return;
-  ladder.placeNoted = true;
-  const fields = { places: ladder.places, result };
-  noteFail(bot, "liquid:ladder_place", new Error(`places=${fields.places} result=${result}`), { evFields: fields });
+// 置く候補があるか: 材料と予算があり、床置き・自セル埋め・ピラーのどれかが実行できる
+function liquidEvalCanPlace(bot, r, recovery) {
+  if (!pickFillBlock(bot) || ladderPlacesLeft(r.liquidLadder) <= 0) return false;
+  return liquidLadderFloorTargets(bot, r).length > 0 || liquidEvalCanFillOwn(bot, r, recovery) || liquidLadderPillarReady(bot, r);
 }
-// 段階3 の駆動点。null = 今周期は息継ぎ・退避の選択へ渡す (割り込み規則は liquidLadderDigGate と同じ形)。
-function liquidLadderStage3Drive(bot, owner, r, recovery, now) {
-  if (liquidLadderClear(bot)) { if (r.liquidWhy === "drown" || r.liquidWhy === "lava") r.liquidWhy = "surfaced"; }
-  else {
-    const dim = bot.dimension, c = cellOfLiquidEscape(bot.location);
-    const lava = lavaNear(dim, c) || lavaNear(dim, { x: c.x, y: c.y - 1, z: c.z });
-    if (!lava && r.liquidWhy !== "drown") { r.target = { ...bot.location }; return true; } // 頭が一瞬浸かっただけ: 待つ
-    return null;
-  }
-  if (liquidLadderStage3Step(bot, owner, r, recovery, now)) return true;
-  return finishFailedLiquidEscape(bot, owner, r, recovery);
-}
-// true = 段階3 を続ける (または段階1 へ戻った) / false = 打つ手が無い
-function liquidLadderStage3Step(bot, owner, r, recovery, now) {
-  const ladder = r.liquidLadder;
-  r.simMove = null; r.target = { ...bot.location };
-  if (ladder.place.drive?.pillar && liquidLadderPillarStep(bot, r, recovery, now)) return true; // 跳躍中の積み上げは最後まで見る
-  if (!pickFillBlock(bot)) { ladder.stage3 = "skip_no_material"; liquidLadderPlaceNote(bot, r, "no_block"); return false; } // 失敗には数えない
+// 置く手の実行 (順序は 390 と同じ: 床置き → 自セル埋め → ピラー)
+function liquidEvalPlace(bot, r, recovery, now) {
   if (liquidLadderFloorStep(bot, r, recovery, now)) return true;
-  const before = r.fillCount || 0;
-  if ((recovery.cause === "footing" || r.liquidWhy === "footing") && ladderPlacesLeft(ladder) > 0 && fillLiquidNear(bot, r, cellOfLiquidEscape(bot.location), "ladder_own")) {
-    ladderNotePlace(ladder, Math.max(1, (r.fillCount || 0) - before));
-    recovery.anchorAt = now;
-    liquidLadderPlaced(bot, r);
-    return true;
+  if (liquidEvalCanFillOwn(bot, r, recovery)) {
+    const before = r.fillCount || 0;
+    if (fillLiquidNear(bot, r, cellOfLiquidEscape(bot.location), "ladder_own")) {
+      ladderNotePlace(r.liquidLadder, Math.max(1, (r.fillCount || 0) - before));
+      recovery.anchorAt = now;
+      return true;
+    }
   }
-  if (liquidLadderPillarStep(bot, r, recovery, now)) return true;
-  ladder.stage3 = "done";
-  ladderStageExhausted(ladder); liquidLadderStageNote(bot, r, 3, "exhausted"); liquidLadderPlaceNote(bot, r, "exhausted");
-  return false;
+  return liquidLadderPillarStep(bot, r, recovery, now);
 }
-// 置いた結果が足場になった: 段階1 へ戻る
-function liquidLadderPlaced(bot, r) {
-  const ladder = r.liquidLadder;
-  ladder.stage3 = "done"; ladder.place.drive = null;
-  ladderNoteProgress(ladder); liquidLadderStageNote(bot, r, 1, "progress");
-  liquidLadderPlaceNote(bot, r, "footing");
+// 自セル埋めが実行できるか (足場が原因の時だけ。見るセルは fillLiquidNear が体のセルを除いて塞ぐ範囲)
+function liquidEvalCanFillOwn(bot, r, recovery) {
+  if (!(recovery.cause === "footing" || r.liquidWhy === "footing") || (r.fillCount || 0) >= FILL_CAP_PER_LEG) return false;
+  const dim = bot.dimension, p = bot.location, c = cellOfLiquidEscape(p);
+  return [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, -1, 0], [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1]]
+    .some(([dx, dy, dz]) => cellLiquidAt(dim, c.x + dx, c.y + dy, c.z + dz) === true && Math.hypot(c.x + dx + 0.5 - p.x, c.y + dy + 0.5 - (p.y + 1.6), c.z + dz + 0.5 - p.z) <= WORK_REACH + 0.5);
 }
 // 水際の床置きの候補 (踏み面セル): 今の足元で記録した floorless の向きと、今の位置から再導出した向き
 function liquidLadderFloorCells(bot, r) {
@@ -14967,40 +14960,82 @@ function liquidLadderFloorCells(bot, r) {
   }
   return [...out.values()];
 }
-// 1 個置けたら true。置いた上が足場になれば段階1 へ戻る
-function liquidLadderFloorStep(bot, r, recovery, now) {
-  const ladder = r.liquidLadder, dim = bot.dimension, p = bot.location;
-  for (const t of liquidLadderFloorCells(bot, r)) {
-    if (ladderPlacesLeft(ladder) <= 0 || (r.fillCount || 0) >= FILL_CAP_PER_LEG) return false;
+// 床を置ける踏み面セル (下が固体で、液体か通れるセル。溶岩が近くなく、手が届く)
+function liquidLadderFloorTargets(bot, r) {
+  if (ladderPlacesLeft(r.liquidLadder) <= 0 || (r.fillCount || 0) >= FILL_CAP_PER_LEG) return [];
+  const dim = bot.dimension, p = bot.location;
+  return liquidLadderFloorCells(bot, r).filter((t) => {
     const under = idAt(dim, { x: t.x, y: t.y - 1, z: t.z }), id = idAt(dim, t);
-    if (!under || !id || !solidOfTypeId(under) || cellLiquidAt(dim, t.x, t.y - 1, t.z) !== false) continue;
-    const liquid = cellLiquidAt(dim, t.x, t.y, t.z) === true;
-    if (!liquid && !passableId(id)) continue;
-    if (lavaNear(dim, t) || Math.hypot(t.x + 0.5 - p.x, t.y + 0.5 - (p.y + 1.6), t.z + 0.5 - p.z) > WORK_REACH + 0.5) continue;
+    if (!under || !id || !solidOfTypeId(under) || cellLiquidAt(dim, t.x, t.y - 1, t.z) !== false) return false;
+    if (cellLiquidAt(dim, t.x, t.y, t.z) !== true && !passableId(id)) return false;
+    return !lavaNear(dim, t) && Math.hypot(t.x + 0.5 - p.x, t.y + 0.5 - (p.y + 1.6), t.z + 0.5 - p.z) <= WORK_REACH + 0.5;
+  });
+}
+// 1 個置けたら true
+function liquidLadderFloorStep(bot, r, recovery, now) {
+  for (const t of liquidLadderFloorTargets(bot, r)) {
+    const liquid = cellLiquidAt(bot.dimension, t.x, t.y, t.z) === true;
     if (!placeFill(bot, r, t, "ladder_floor")) continue;
-    ladderNotePlace(ladder, 1); recovery.anchorAt = now;
+    ladderNotePlace(r.liquidLadder, 1); recovery.anchorAt = now;
     noteFail(bot, "liquid:fill", new Error(`ladder_floor at=${t.x},${t.y},${t.z} liquid=${liquid ? 1 : 0} filled=1 total=${r.fillCount || 0}`));
-    if (recoveryFooting(dim, { x: t.x, y: t.y + 1, z: t.z })) liquidLadderPlaced(bot, r);
     return true;
   }
   return false;
 }
-// 浅瀬ピラー: tickRecoveryPillar を呼ぶ間だけ作業オブジェクトを r.digUp へ差す。true = 今周期はピラーが持つ
+// ピラーを始められるか: 現セルが液体の上か足場が成立し、開始Y+MAX_RISE 未満で設置予算がある
+function liquidLadderPillarReady(bot, r) {
+  const ladder = r.liquidLadder, dim = bot.dimension, c = cellOfLiquidEscape(bot.location);
+  if (ladder.place.pillarDead || r.digUp || ladderPlacesLeft(ladder) <= 0 || !pickFillBlock(bot)) return false;
+  if (c.y >= ladder.dig.startY + LIQUID_LADDER.MAX_RISE) return false;
+  if (standOnLiquid(dim, bot.location)) {
+    if (cellLiquidAt(dim, c.x, c.y, c.z) !== true) return cellLiquidAt(dim, c.x, c.y - 1, c.z) === true;
+    return !!r.body?.sim && passableId(idAt(dim, { x: c.x, y: c.y + 2, z: c.z })); // 1 段上がる空きがある
+  }
+  // 乾いた足場からの積み上げは tickRecoveryPillar (接地していないと始められない)
+  return typeof tickRecoveryPillar === "function" && recoveryFooting(dim, c) && r.body?.sim?.isOnGround === true;
+}
+// 水中の足元置き。足元が水なら跳んで (浮いて) 抜けたセルに置き、足元が空気で下が水ならそのまま下に置く
+function liquidLadderWaterPillar(bot, r, recovery, now) {
+  const place = r.liquidLadder.place, dim = bot.dimension;
+  const fail = () => { place.drive = null; if (++place.fails >= 3) place.pillarDead = true; return false; };
+  const put = (t) => {
+    if (!placeFill(bot, r, t, "ladder_pillar")) return fail();
+    place.drive = null; place.fails = 0; ladderNotePlace(r.liquidLadder, 1); recovery.anchorAt = now;
+    noteFail(bot, "liquid:fill", new Error(`ladder_pillar at=${t.x},${t.y},${t.z} filled=1 total=${r.fillCount || 0}`));
+    return true;
+  };
+  let p = place.drive?.pillar;
+  if (!p) {
+    const c = cellOfLiquidEscape(bot.location);
+    if (cellLiquidAt(dim, c.x, c.y, c.z) !== true) return put({ x: c.x, y: c.y - 1, z: c.z });
+    p = { cell: c, tick: system.currentTick, water: true, jumped: false };
+    place.drive = { why: "liquid_pillar", pillar: p };
+  }
+  const pos = r.body.sim.location;
+  if (Math.floor(pos.x) !== p.cell.x || Math.floor(pos.z) !== p.cell.z || system.currentTick - p.tick > 24) return fail();
+  if (pos.y >= p.cell.y + 1) return put(p.cell);
+  let jumped = false; try { jumped = bodies.pillarJump(r, system.currentTick); } catch {}
+  if (!jumped && !p.jumped) return fail();
+  p.jumped = true;
+  return true;
+}
+// ピラー。乾いた足場では tickRecoveryPillar を呼ぶ間だけ作業オブジェクトを r.digUp へ差す。true = 今周期はピラーが持つ
 function liquidLadderPillarStep(bot, r, recovery, now) {
   const ladder = r.liquidLadder, place = ladder.place;
-  if (place.pillarDead || typeof tickRecoveryPillar !== "function") return false;
+  if (place.pillarDead) return false;
+  if (place.drive?.pillar?.water) return liquidLadderWaterPillar(bot, r, recovery, now);
   if (r.digUp && r.digUp !== place.drive) return false;
   if (!place.drive?.pillar) {
-    const c = cellOfLiquidEscape(bot.location);
-    if (!(recoveryFooting(bot.dimension, c) && r.body?.sim?.isOnGround === true) || c.y >= ladder.dig.startY + LIQUID_LADDER.MAX_RISE || ladderPlacesLeft(ladder) <= 0) return false;
+    if (!liquidLadderPillarReady(bot, r)) return false;
+    if (standOnLiquid(bot.dimension, bot.location)) { place.drive = null; return liquidLadderWaterPillar(bot, r, recovery, now); }
     place.drive ??= { why: "liquid_pillar", pillar: null, fails: 0, steps: 0, at: now, mid: r.mission?.id ?? null };
   }
+  if (typeof tickRecoveryPillar !== "function") return false;
   let result = "fail";
   r.digUp = place.drive;
   try { result = tickRecoveryPillar(bot, r); } finally { r.digUp = null; }
   if (result === "step") {
     ladderNotePlace(ladder, 1); place.fails = 0; recovery.anchorAt = now;
-    ladder.stage3 = "done"; liquidLadderPlaceNote(bot, r, "footing");
     return true;
   }
   if (result === "digging") return true;

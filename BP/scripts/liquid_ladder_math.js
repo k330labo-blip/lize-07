@@ -1,7 +1,6 @@
-// liquid_ladder_math.js — v0.5.389: 水場脱出ラダーの状態と会計の純粋核 (BRIEF_v389.md §2.1)
-// 副作用はラダー状態オブジェクトの更新だけ。@minecraft を読まない。main.js は観測値だけを渡す。
-// 段階: 1 = 自然の足場を探す / 2 = 岸を掘って登る (または真上へ上がる) / 3 = ブロックを置く (床置き・埋め・ピラー)。
-// v0.5.390: 段階1 の枯渇は回数ではなく状態で判定する (BRIEF_v390.md §1)。
+// liquid_ladder_math.js — 水場脱出の会計の純粋核 (BRIEF_v389.md §2.1 / BRIEF_v391.md)
+// 副作用は状態オブジェクトの更新だけ。@minecraft を読まない。main.js は観測値だけを渡す。
+// v0.5.391: 逐次段階を廃止。毎周期の候補 (泳ぐ / 掘る / 置く) の同時評価に使う会計だけを持つ。
 // 値はすべて設計値 (実測の校正前)。
 
 export const LIQUID_LADDER = Object.freeze({ FAILS_PER_STAGE: 3, MAX_BREAKS: 64, MAX_PLACES: 32, MAX_RISE: 8 });
@@ -10,26 +9,24 @@ const SCAN_MAX = 2;
 
 export function createLadderState({ startY, cause } = {}) {
   return {
-    stage: 1,
-    scan: { stage: 0, fails: 0 }, // 保留側 seek がこのオブジェクトをそのまま参照する
+    scan: { stage: 0, fails: 0 }, // 泳ぎ候補の探索範囲 (保留側 seek とは共有しない)
     rejected: null, // main.js が recovery.rejected と同じ Set を入れる
     dig: { dirsBad: {}, steps: 0, breaks: 0, startY, floorless: {} },
     places: 0,
-    stage3: "pending", // "pending" | "skip_no_material" | "done"
-    stagePasses: 0,
+    picks: { swim: 0, dig: 0, place: 0 }, // 選んだ手の内訳
+    evalSkips: 0, // 水没・溶岩近接で掘る/置くの評価を休んだ周期数
     lastCell: null,
     seen: {}, // 立ったことのあるセル。値は足場が成立したことがあるか
     cause: cause ?? null,
     flights: 0, // このエピソードで発行した退避先の数
     flightsSettled: 0, // 終端した退避飛行の数
     flightsRejected: 0, // rejected に入った退避先の数
-    nullSweeps: 0, // dest=null の一巡の総数 (走査段階を問わない)
+    nullSweeps: 0, // 候補ゼロの一巡の総数 (走査段階を問わない)
     progressResets: 0, // ladderNoteProgress が発火した回数
-    noDest: 0, // liquidLadderNoDest への到達回数 (溶岩を除く)
-    submergedSkips: 0, // NoDest に入ったが頭の水没で数えから除外された回数
-    endNoted: false, // liquid:ladder_end を出したか
-    place: { drive: null, fails: 0, pillarDead: false }, // 段階3 の作業状態
-    placeNoted: false, // liquid:ladder_place を出したか
+    noDest: 0, // dest=null だった周期数 (溶岩を除く)
+    submergedSkips: 0, // そのうち掘る/置くを評価できなかった周期数
+    endNoted: false, // liquid:eval_end を出したか
+    place: { drive: null, fails: 0, pillarDead: false }, // 設置の作業状態
   };
 }
 
@@ -49,7 +46,7 @@ export function ladderNoteScanEmpty(ladder) {
   return true;
 }
 
-// 段階1 の枯渇: 最大の走査段階でも FAILS_PER_STAGE 巡、候補がゼロ。
+// 走査の枯渇: 最大の走査段階でも FAILS_PER_STAGE 巡、候補がゼロ。
 export function ladderScanExhausted(ladder) {
   return ladder.scan.stage >= SCAN_MAX && ladder.scan.fails >= LIQUID_LADDER.FAILS_PER_STAGE;
 }
@@ -64,17 +61,11 @@ export function ladderNoteNoDest(ladder, clear) {
   if (!clear) ladder.submergedSkips++;
 }
 
-// v0.5.390 段階1 の枯渇 (状態ベース): 退避先を発行したエピソードは「全て終端・1 つ以上 rejected」、
-// 一度も発行していないエピソードは走査段階が 1 以上。どちらも null の一巡が通算 3 回以上。
-export function ladderStage1Exhausted(ladder) {
-  if (!ladder || ladder.nullSweeps < 3) return false;
-  if (ladder.flights > 0) return ladder.flights === ladder.flightsSettled && ladder.flightsRejected >= 1;
-  return ladderScanStage(ladder) >= 1;
-}
+export function ladderNotePick(ladder, kind) { ladder.picks[kind]++; }
+export function ladderNoteEvalSkip(ladder) { ladder.evalSkips++; }
 
-// 進捗あり: 段階1 へ戻る。走査段階 (半径) は戻さない。空振りの数え直しだけする。
+// 進捗あり: 走査段階 (半径) は戻さない。空振りの数え直しだけする。
 export function ladderNoteProgress(ladder) {
-  ladder.stage = 1;
   ladder.scan.fails = 0;
   ladder.progressResets++;
 }
@@ -91,16 +82,6 @@ export function ladderNoteCell(ladder, cellKey, footing = false, grounded = fals
   ladder.lastCell = cellKey;
   if (progress) ladderNoteProgress(ladder);
   return progress;
-}
-
-// 現在の段階の枯渇を確定して次へ進める。3 の次は "terminal" (ladder.stage は 3 のまま)。
-export function ladderStageExhausted(ladder) {
-  const from = ladder.stage;
-  const to = from >= 3 ? "terminal" : from + 1;
-  ladder.stagePasses++;
-  if (to !== "terminal") ladder.stage = to;
-  if (to === 3) ladder.stage3 = "pending";
-  return { from, to };
 }
 
 export function ladderNoteBreak(ladder) { ladder.dig.breaks++; }
