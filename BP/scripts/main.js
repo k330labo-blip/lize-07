@@ -14871,48 +14871,48 @@ function recoveryHoldStopDig(r) {
 // ===== v0.5.395: 足場シークのスライス化 (根拠は FIX_BRIEF.md v0.5.395 §2。純粋核は dry_scan_math.js) =====
 // v0.5.395: 乾いた足場・退避先を探す同期の半径走査 (保留の seek 半径 24 = 2,400 列 x 13 段、stand_escape の近傍→岸→水辺区域 64 本など) を、1 呼び出しあたり DRY_SCAN.COLS_PER_CALL 列までに分け、カーソルを保持して次の周期に続ける。
 // v0.5.395: 走査の順序と結果 (最初に見つかる場所) は全量版 (findDryStand / findDryStandUp の `||` 連鎖と後段の検査) と同じ。走査中 (searching) は「無い」と扱わない: 失敗・空振り・exhausted の記録や数え上げは、最後まで見て見つからなかった時だけ。
-// v0.5.395: 継続を支えられない場面 (溶岩・頭まで水没 = 待たせると危険) は上限なし (Infinity) で 1 回で最後まで走査する (結果は全量版と同じ)。
+// v0.5.395: 継続を支えられない場面 (溶岩・頭まで水没 = 待たせると危険) は上限なし (Infinity) で 1 回で最後まで走査する (結果は全量版と同じ)。 v0.5.396: 上限なしは廃止 (水没時の全量走査が legs 約 9.9 秒の主因 = DIAGNOSIS_v396.md)。溶岩・水没は通常の 3 倍 (1,320 列) を 1 周期の上限とし、続きは escScan で次の周期へ持ち越す (浮上・息継ぎは走査より前に毎周期評価するので呼吸は走査の完了に依存しない)
 const LIQUID_ESCAPE_SCANNING = Object.freeze({ scanning: true }); // v0.5.395: chooseLiquidEscape の「退避先を走査中 (未確定)」。退避先なし (null) とは別の値
-function liquidSeekBudget(full) { return { left: full ? Infinity : DRY_SCAN.COLS_PER_CALL, used: 0 }; } // v0.5.395: 1 呼び出しの列数予算 (同じ呼び出しの中の連続する走査で共有)
-function liquidSeekStep(dim, scan, accept, budget) { // v0.5.395: 走査 1 回分。候補の判定は findDryStand と同じ accept(p) && dryStandOk(...) の短絡
-  if (typeof prof === "object") prof.begin("liquid:seek"); // v0.5.395: 計測のみ (足場シークの走査そのもの。呼び出し元のセクションの内側)
-  try { const res = scan.step((x, y, z, p) => accept(p) && dryStandOk(dim, x, y, z), budget.left); budget.left -= res.cols; budget.used += res.cols; return res; } // v0.5.395
-  finally { if (typeof prof === "object") prof.end("liquid:seek"); } // v0.5.395: 計測のみ
+function liquidSeekBudget(full) { return { left: full ? DRY_SCAN.COLS_PER_CALL * 3 : DRY_SCAN.COLS_PER_CALL, used: 0 }; } // v0.5.395: 1 呼び出しの列数予算 (同じ呼び出しの中の連続する走査で共有) v0.5.396: full (溶岩・水没) も有限 = 通常の 3 倍 1,320 列 (設計値・校正対象)
+function liquidSeekStep(dim, scan, accept, budget, phase = null) { // v0.5.395: 走査 1 回分。候補の判定は findDryStand と同じ accept(p) && dryStandOk(...) の短絡 v0.5.396: phase = 段名 (local / shore / zone / hold / bank)
+  const sec = phase ? `liquid:seek:${phase}` : "liquid:seek"; if (typeof prof === "object") prof.begin(sec); // v0.5.395: 計測のみ (足場シークの走査そのもの。呼び出し元のセクションの内側) v0.5.396: 段別セクション liquid:seek:<段>
+  try { const res = scan.step((x, y, z, p) => accept(p) && dryStandOk(dim, x, y, z), budget.left); budget.left -= res.cols; budget.used += res.cols; if (phase && Array.isArray(budget.phases)) budget.phases.push(`${phase}:${res.cols}`); return res; } // v0.5.395 v0.5.396: 段ごとの列数を周期末の liquid:seek_cycle 用に残す
+  finally { if (typeof prof === "object") prof.end(sec); } // v0.5.395: 計測のみ v0.5.396: 段別セクション
 } // v0.5.395
 // v0.5.395: chooseLiquidEscape (退避先の選択) の分割版。順序は全量版と同じ: 浮上 → 息継ぎ → 近傍 (findLocal) → 水面の岸 (shore) → 水辺区域の移動 (wetZoneRelocate) → 坑道の帰り道 (tunnelDryBack)
-function chooseLiquidEscapeSliced(bot, owner, r, pos, now, huntChase, { dim, submerged, accept, wide, float }) { // v0.5.395
-  if (float) return { point: float, float: true }; if (submerged && typeof adjacentBreathingGoal === "function") { const side = adjacentBreathingGoal(dim, pos, r.liquidRecovery.rejected); if (side) return { point: side, float: true }; } // v0.5.395: 全量版と同じ (浮上 → 息継ぎ)
-  const recovery = r.liquidRecovery, full = submerged || r.liquidWhy === "lava", key = `${wide ? wide.radius : 0}|${recovery.rejected.size}`; // v0.5.395: 頭まで水没・溶岩は待たせられないので 1 回で最後まで (full)
-  let cur = recovery.escScan; if (cur && (full || cur.key !== key)) cur = recovery.escScan = null; // v0.5.395: 走査段階・却下の集合が変わった (受理条件が変わった) ら最初から
+function chooseLiquidEscapeSlicedBody(bot, owner, r, pos, now, huntChase, { dim, submerged, accept, wide, float }, meter = null) { // v0.5.395 v0.5.396: 本体 (計測つき入口 chooseLiquidEscapeSliced はファイル末尾。meter = 入口が作った列数予算)
+  if (float) return liquidSeekDropScan(r, { point: float, float: true }); if (submerged && typeof adjacentBreathingGoal === "function") { const side = adjacentBreathingGoal(dim, pos, r.liquidRecovery.rejected); if (side) return liquidSeekDropScan(r, { point: side, float: true }); } // v0.5.395: 全量版と同じ (浮上 → 息継ぎ) v0.5.396: 浮上・息継ぎは走査より前に毎周期評価 (不変)。行き先が決まった周期は走査の途中経過を畳む
+  const recovery = r.liquidRecovery, full = submerged || r.liquidWhy === "lava", key = `${wide ? wide.radius : 0}|${recovery.rejected.size}|${submerged ? "s" : full ? "l" : "-"}`; // v0.5.395: 頭まで水没・溶岩は待たせられないので 1 回で最後まで (full) v0.5.396: full も有限予算で継続。受理条件 (水没の submergedEscapeGoal) と予算の別 (full) を key に含める
+  let cur = recovery.escScan; if (cur && cur.key !== key) cur = recovery.escScan = null; if (!cur && liquidSeekExhaustedHit(recovery, key, pos, now, !huntChase && !isHuntStep(r), meter)) return null; // v0.5.395: 走査段階・却下の集合が変わった (受理条件が変わった) ら最初から v0.5.396: full だけでは破棄しない (水没した周期も途中経過を引き継ぐ)。枯渇キャッシュが有効なら再走査せず null
   if (!cur) cur = recovery.escScan = { key, origin: { ...pos }, at: now, phase: 0, local: null, shore: null, zone: undefined, zoneScan: null }; // v0.5.395: 走査の基点は開始時の位置 (全量版がその時点で走査した結果と同じものを返す)
-  const budget = liquidSeekBudget(full), o = cur.origin, done = (v) => { if (recovery.escScan === cur) recovery.escScan = null; return v; }; // v0.5.395
+  const budget = meter || liquidSeekBudget(full), o = cur.origin, done = (v) => { if (recovery.escScan === cur) recovery.escScan = null; recovery.escExhausted = v === null ? { key, cell: liquidEscapeKey(o), zoneOn: !huntChase && !isHuntStep(r), at: now } : null; return v; }; // v0.5.395 v0.5.396: 全段を見て無かった時だけ枯渇キャッシュを残す (見つかったら消す)
   if (cur.phase === 0) { // v0.5.395: 近傍 = (wide ? findDryStand(pos, wide.radius, wide.dys) : findDryStand(pos, 10)) || findDryStandUp(pos, 10)
     cur.local ??= createDryScan([dryScanGroup([wide ? ringScan(o, wide.radius, wide.dys, 1) : ringScan(o, 10, DRY_SCAN.STAND_DYS, 1), ringScan(o, 10, DRY_SCAN.UP_DYS, 0)])]); // v0.5.395
-    const res = liquidSeekStep(dim, cur.local, accept, budget); if (res.state === SCAN_FOUND) return done({ point: res.point }); if (res.state === SCAN_SEARCHING) return LIQUID_ESCAPE_SCANNING; cur.phase = 1; // v0.5.395
+    const res = liquidSeekStep(dim, cur.local, accept, budget, "local"); if (res.state === SCAN_FOUND) return done({ point: res.point }); if (res.state === SCAN_SEARCHING) return LIQUID_ESCAPE_SCANNING; cur.phase = 1; // v0.5.395 v0.5.396: liquid:seek:local
   } // v0.5.395
   if (cur.phase === 1) { // v0.5.395: 水面の岸 = findDryStand({ pos の水面 }, wide ? max(16, wide.radius) : 16, wide.dys)
     if (!cur.shore) { if (budget.left <= 0) return LIQUID_ESCAPE_SCANNING; cur.shore = createDryScan([dryScanGroup([ringScan({ ...o, y: zoneBaseY(dim, o) }, wide ? Math.max(16, wide.radius) : 16, wide ? wide.dys : DRY_SCAN.STAND_DYS, 1)])]); } // v0.5.395
-    const res = liquidSeekStep(dim, cur.shore, accept, budget); if (res.state === SCAN_FOUND) return done({ point: res.point }); if (res.state === SCAN_SEARCHING) return LIQUID_ESCAPE_SCANNING; cur.phase = 2; // v0.5.395
+    const res = liquidSeekStep(dim, cur.shore, accept, budget, "shore"); if (res.state === SCAN_FOUND) return done({ point: res.point }); if (res.state === SCAN_SEARCHING) return LIQUID_ESCAPE_SCANNING; cur.phase = 2; // v0.5.395 v0.5.396: liquid:seek:shore
   } // v0.5.395
   if (cur.phase === 2) { // v0.5.395: 水辺区域の移動 (狩りの追跡中・狩りの手順中は見ない = 全量版と同じ条件)
     if (!huntChase && !isHuntStep(r)) { // v0.5.395
-      if (cur.zone === undefined) { if (budget.left <= 0) return LIQUID_ESCAPE_SCANNING; cur.zone = wetZonePlanSliced(bot, r, o, now); } // v0.5.395: 区域の判定 (zone_none の記録を含む) は周期あたり 1 回
-      if (cur.zone) { cur.zoneScan ??= createDryScan(cur.zone.groups); const res = liquidSeekStep(dim, cur.zoneScan, accept, budget); if (res.state === SCAN_SEARCHING) return LIQUID_ESCAPE_SCANNING; if (res.state === SCAN_FOUND) return done({ point: wetZoneCommitSliced(bot, owner, r, cur.zone, res.point, now), zone: true }); wetZoneNoneSliced(bot, cur.zone); } // v0.5.395: 64 本を最後まで見て無い時だけ no_dry_dest
+      if (cur.zone === undefined) { if (budget.left <= 0) return LIQUID_ESCAPE_SCANNING; cur.zone = wetZonePlanSliced(bot, r, o, now, submerged); } // v0.5.395: 区域の判定 (zone_none の記録を含む) は周期あたり 1 回 v0.5.396: 受理条件で届かないグループは作らない (submerged を渡す)
+      if (cur.zone) { cur.zoneScan ??= createDryScan(cur.zone.groups); const res = liquidSeekStep(dim, cur.zoneScan, accept, budget, "zone"); if (res.state === SCAN_SEARCHING) return LIQUID_ESCAPE_SCANNING; if (res.state === SCAN_FOUND) return done({ point: wetZoneCommitSliced(bot, owner, r, cur.zone, res.point, now), zone: true }); wetZoneNoneSliced(bot, cur.zone); } // v0.5.395: 64 本を最後まで見て無い時だけ no_dry_dest v0.5.396: liquid:seek:zone (走査するのは届き得るグループだけ)
     } // v0.5.395
     cur.phase = 3; // v0.5.395
   } // v0.5.395
   const back = tunnelDryBack(bot, r, o, accept); // v0.5.395: 坑道の帰り道 (最大 40 点の点検で半径走査ではないので分割しない)
   return done(back ? { point: back } : null); // v0.5.395: ここまで全部見て無い時だけ null (= 退避先なし)
 } // v0.5.395
-// v0.5.395: wetZoneRelocate の前半 (区域の判定と行き先候補の列挙) と同じ。候補の走査は返したグループ (64 本 = 距離 4 x 方位 8) で分割して行う
-function wetZonePlanSliced(bot, r, pos, now) { // v0.5.395
+// v0.5.395: wetZoneRelocate の前半 (区域の判定と行き先候補の列挙) と同じ。候補の走査は返したグループ (32 中心 × 2 本 = 64 本。中心は距離 4 x 方位 8) で分割して行う (v0.5.396: 本数の注記を訂正)
+function wetZonePlanSliced(bot, r, pos, now, submerged = false) { // v0.5.395 v0.5.396: submerged = 受理条件 (submergedEscapeGoal) の有無。届かないグループの除外に使う
   const a = (r.liquidEscLog || []).filter((e) => now - e.at < WET_ZONE.WINDOW_MS); if (!standOnLiquid(bot.dimension, pos) && typeof isUnderground === "function" && isUnderground(bot, { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) })) { try { noteFail(bot, "liquid:zone_none", new Error(`why=underground y=${Math.floor(pos.y)}`)); } catch {} return null; } // v0.5.395
   const near = a.filter((e) => Math.hypot(e.x - pos.x, e.z - pos.z) <= WET_ZONE.R); if (near.length < WET_ZONE.N) { try { noteFail(bot, "liquid:zone_none", new Error(`why=few near=${near.length} all=${a.length}`)); } catch {} return null; } // v0.5.395
   const cx = near.reduce((t, e) => t + e.x, 0) / near.length, cz = near.reduce((t, e) => t + e.z, 0) / near.length; let ax = pos.x - cx, az = pos.z - cz; const al = Math.hypot(ax, az); if (al < 0.5) { const t = Math.random() * Math.PI * 2; ax = Math.cos(t); az = Math.sin(t); } else { ax /= al; az /= al; } // v0.5.395
   const dim = bot.dimension, baseY = typeof zoneBaseY === "function" ? zoneBaseY(dim, pos) : pos.y, dirs = []; for (let i = 0; i < 8; i++) { const t = i * Math.PI / 4; dirs.push({ x: Math.cos(t), z: Math.sin(t), s: Math.cos(t) * ax + Math.sin(t) * az }); } dirs.sort((p, q) => q.s - p.s); // v0.5.395
   const post = (ds) => !standOnLiquid(dim, ds) && Math.hypot(ds.x - cx, ds.z - cz) > WET_ZONE.R, groups = []; // v0.5.395: 元の `ds && !standOnLiquid(dim, ds) && 区域の外` と同じ後段の検査
-  for (const dd of WET_ZONE.DISTS) for (const d of dirs) { const c = { x: cx + d.x * dd, y: baseY, z: cz + d.z * dd }; groups.push(dryScanGroup([ringScan(c, 8), ringScan({ ...c, y: baseY + 4 }, 8)], post)); } // v0.5.395: findDryStand(c, 8) || findDryStand(c の 4 上, 8) を 1 グループに
-  return { a, near, cx, cz, baseY, y: Math.floor(pos.y), groups }; // v0.5.395
+  let far = 0; for (const dd of WET_ZONE.DISTS) for (const d of dirs) { const c = { x: cx + d.x * dd, y: baseY, z: cz + d.z * dd }; if (!wetZoneGroupReachable(bot, r, pos, c, submerged)) { far++; continue; } groups.push(dryScanGroup([ringScan(c, 8), ringScan({ ...c, y: baseY + 4 }, 8)], post)); } if (!groups.length) { try { noteFail(bot, "liquid:zone_none", new Error(`why=too_far y=${Math.floor(pos.y)} base=${Math.floor(baseY)} far=${far}`)); } catch {} return null; } // v0.5.395: findDryStand(c, 8) || findDryStand(c の 4 上, 8) を 1 グループに v0.5.396: accept で 1 セルも通り得ないグループ (観測距離 16 の外で記憶済みの観測セルも無い / 水没時は水平 2 の外) は作らない (現行 accept の下で結果不変)。全部外れたら why=too_far を 1 回
+  return { a, near, cx, cz, baseY, y: Math.floor(pos.y), groups, far }; // v0.5.395 v0.5.396: far = 除外したグループ数
 } // v0.5.395
 function wetZoneCommitSliced(bot, owner, r, zp, dest, now) { // v0.5.395: wetZoneRelocate の後半 (行き先が決まった時) と同じ
   const { a, near, cx, cz, baseY } = zp; r.wetZone = { x: cx, z: cz, r: WET_ZONE.R, until: now + WET_ZONE.HOLD_MS }; r.zoneMoves = (r.zoneMoves || 0) + 1; r.liquidEscLog = a.filter((e) => Math.hypot(e.x - cx, e.z - cz) > WET_ZONE.R); // v0.5.395
@@ -14921,7 +14921,7 @@ function wetZoneCommitSliced(bot, owner, r, zp, dest, now) { // v0.5.395: wetZon
   try { say(owner, bot, "この辺りは水辺で足場が悪いので、少し離れた乾いた所で探し直します", true); } catch {} // v0.5.395
   return dest; // v0.5.395
 } // v0.5.395
-function wetZoneNoneSliced(bot, zp) { try { noteFail(bot, "liquid:zone_none", new Error(`why=no_dry_dest y=${zp.y} base=${Math.floor(zp.baseY)} tried=${WET_ZONE.DISTS.length * 8}`)); } catch {} } // v0.5.395: 64 本を最後まで見て無かった時だけ
+function wetZoneNoneSliced(bot, zp) { try { noteFail(bot, "liquid:zone_none", new Error(`why=no_dry_dest y=${zp.y} base=${Math.floor(zp.baseY)} tried=${zp.groups.length}${zp.far ? ` far=${zp.far}` : ""}`)); } catch {} } // v0.5.395: 64 本を最後まで見て無かった時だけ v0.5.396: tried = 実際に走査した中心の数 (除外が無ければ従来どおり 32)、除外があれば far=<数>
 // v0.5.395: 走査が途中の周期の続き。tickLiquidEscape の周期の頭 (退避の回数記録 noteLiquidEscape) を除いた残り (対象の短期 ban・掘進状態を畳む・同時評価) と同じ
 function liquidEscapeScanContinue(bot, owner, r, recovery, pos, now) { // v0.5.395
   const huntChase = typeof isHuntChase === "function" && isHuntChase(r); try { if (!huntChase && r.mTargetLoc) { try { if (!r.workBan) r.workBan = createWorkBanState(); recordWorkBan(r.workBan, r.mTargetLoc, r.mTargetType, now, 600000); } catch {} r.mBanKey = banKeyFor(r.mTargetLoc, r.mTargetType) || r.mTargetKey; r.mBanUntil = now + 120000; r.mTargetLoc = null; r.mTargetKey = ""; r.mTargetSince = now; } } catch {} // v0.5.395
@@ -14931,7 +14931,7 @@ function liquidEscapeScanContinue(bot, owner, r, recovery, pos, now) { // v0.5.3
 // v0.5.395: recoveryHoldSeekStep (保留中の seek) の走査以降の分割版。結果の扱いは元と同じ
 function recoveryHoldSeekSliced(bot, r, memo, now, scan, ban, radius, dys) { // v0.5.395
   const key = `${scan.stage}|${radius}|${memo.ingressGoal}|${ban}`; let cur = r.recoveryHoldSeekCursor; if (!cur || cur.owner !== scan || cur.key !== key) cur = r.recoveryHoldSeekCursor = { owner: scan, key, scan: createDryScan([dryScanGroup([ringScan(bot.location, radius, dys, 1)])]) }; // v0.5.395: 段階・除外が変わったら最初から
-  const res = liquidSeekStep(bot.dimension, cur.scan, (p) => { const k = liquidEscapeKey(p); return k !== memo.ingressGoal && k !== ban; }, liquidSeekBudget(false)); // v0.5.395
+  const res = liquidSeekStep(bot.dimension, cur.scan, (p) => { const k = liquidEscapeKey(p); return k !== memo.ingressGoal && k !== ban; }, liquidSeekBudget(false), "hold"); // v0.5.395 v0.5.396: liquid:seek:hold
   if (res.state === SCAN_SEARCHING) return; // v0.5.395: 走査中は未確定: 失敗に数えず、5 秒の再走査間隔も置かず、次の周期に続きを見る
   r.recoveryHoldSeekCursor = null; const point = res.point; // v0.5.395
   if (point) { scan.fails = 0; r.recoveryHoldSeek = { point, at: now, best: dist(bot.location, point) }; return; } // v0.5.395: 以下は元の recoveryHoldSeekStep と同じ
@@ -14952,7 +14952,7 @@ function liquidBankRouteSlicedBody(bot, r, pos, st, escape, rejected, dim, accep
   let bank; // v0.5.395
   if (!cur && st.routeBank && accept(st.routeBank)) bank = st.routeBank; // v0.5.395
   else { cur ??= st.bankScan = { escape, key, origin: { ...pos }, scan: createDryScan([dryScanGroup([ringScan(pos, 10), ringScan(pos, 10, DRY_SCAN.UP_DYS, 0), ringScan({ ...pos, y: st.surface.y }, 16)])]) }; // v0.5.395: findDryStand(10) || findDryStandUp(10) || 水面の findDryStand(16)
-    const res = liquidSeekStep(dim, cur.scan, accept, liquidSeekBudget(false)); if (res.state === SCAN_SEARCHING) return null; // v0.5.395: 走査中: 経路は未選択のまま (exhausted を記録しない)。次の body tick で続き
+    const res = liquidSeekStep(dim, cur.scan, accept, liquidSeekBudget(false), "bank"); if (res.state === SCAN_SEARCHING) return null; // v0.5.395: 走査中: 経路は未選択のまま (exhausted を記録しない)。次の body tick で続き v0.5.396: liquid:seek:bank
     st.bankScan = null; bank = res.point || (r.waterExit?.toward && accept(r.waterExit.toward) ? r.waterExit.toward : null) || tunnelDryBack(bot, r, cur.origin, accept); } // v0.5.395
   if (!bank) { if (st.routeState !== "exhausted") { st.routeState = "exhausted"; escape.routeReason = "no_observed_route"; noteFail(bot, "liquid:bank_route", new Error("state=exhausted why=no_observed_route")); } return null; } // v0.5.395: 以下は元の liquidBankRoute と同じ
   st.routeBank = bank; // v0.5.395
@@ -15471,3 +15471,39 @@ function liquidSwimSummon(bot, r) {
   mem.known = mem.known.filter(k => k.source !== "summon");
   mem.known.push({ source: "summon", pos: { ...bot.location }, at: Date.now() });
 }
+// ===== v0.5.396: 足場シークの水没・溶岩時の有限化 / 水辺区域の届かないグループの除外 / 枯渇結果の再利用 / 段別計測 =====
+// v0.5.396: 根拠は DIAGNOSIS_v396.md / FIX_BRIEF.md (v0.5.396)。値は設計値 (実測の校正前)。浮上・息継ぎの毎周期評価、recovery_hold_math.js、再開条件、ピラー開始条件は変えない。
+const LIQUID_SEEK_396 = Object.freeze({ // v0.5.396
+  EXHAUSTED_MS: 5000, // v0.5.396: 枯渇結果を再利用する間隔 (DEV_RULES §1: 見つからない時の全域走査は 5 秒に 1 回)
+  OBSERVE_MAX: 16, // v0.5.396: recoveryObservedCell の観測距離の上限 (maxDist 16)。記憶に無いセルはこれより遠いと accept を通らない
+  SUBMERGED_MAX: 2, // v0.5.396: submergedEscapeGoal の水平距離の上限
+  ZONE_SPAN: 8.5 * Math.SQRT2 + 2, // v0.5.396: 区域グループの中心から候補セルの中心までの水平距離の上限 (ringScan 8 の角 + floor と +0.5 で 8.5√2) + 走査中の位置ずれの余裕 2
+}); // v0.5.396
+// v0.5.396: 区域グループ (中心 c の ringScan(8) と 4 上の ringScan(8)) に accept を通り得るセルがあるか。false のグループは走査しても必ず「無し」になる (迷う場合は true = 保守側)
+function wetZoneGroupReachable(bot, r, pos, c, submerged) { // v0.5.396
+  const d = Math.hypot(c.x - pos.x, c.z - pos.z) - LIQUID_SEEK_396.ZONE_SPAN; // v0.5.396: グループ内の候補セルまでの水平距離の下限
+  if (submerged && typeof submergedEscapeGoal === "function" && d > LIQUID_SEEK_396.SUBMERGED_MAX) return false; // v0.5.396: 水没中の accept は submergedEscapeGoal (水平 2 以内) を要る
+  if (typeof recoveryObservedCell !== "function" || d <= LIQUID_SEEK_396.OBSERVE_MAX) return true; // v0.5.396: accept が観測を見ない (抽出実行) か、観測距離の内側に掛かる
+  const obs = r?.waterRoute?.observed; if (!obs || typeof obs.values !== "function") return false; // v0.5.396: 記憶済みの観測セルが無い → 観測距離の外のセルは全部棄却される
+  const bx = Math.floor(c.x), bz = Math.floor(c.z); // v0.5.396: ringScan の中心セル
+  for (const v of obs.values()) { const q = v?.cell; if (!q || (Math.abs(q.x - bx) <= 8 && Math.abs(q.z - bz) <= 8)) return true; } // v0.5.396: 記憶済みのセルは距離を問わず通る (recoveryObservedCell の先頭) → 範囲内に 1 つでもあれば残す (記憶の脚・次元は問わない = 保守側)
+  return false; // v0.5.396
+} // v0.5.396
+// v0.5.396: 枯渇キャッシュの判定。全段を最後まで見て無かった結果を、同じ位置のセル・同じ却下の集合・同じ走査段階 (と同じ受理条件) の間 5 秒だけ再利用する。どれかが変われば捨てて再走査
+function liquidSeekExhaustedHit(recovery, key, pos, now, zoneOn, meter) { // v0.5.396
+  const ex = recovery.escExhausted; if (!ex) return false; // v0.5.396
+  if (ex.key !== key || ex.zoneOn !== zoneOn || ex.cell !== liquidEscapeKey(pos) || !(now >= ex.at && now - ex.at < LIQUID_SEEK_396.EXHAUSTED_MS)) { recovery.escExhausted = null; return false; } // v0.5.396: key = 段階の半径|却下の数|受理条件 (水没・溶岩・通常)。位置はセル単位
+  if (meter) meter.cached = true; // v0.5.396
+  return true; // v0.5.396
+} // v0.5.396
+function liquidSeekDropScan(r, v) { if (r.liquidRecovery) r.liquidRecovery.escScan = null; return v; } // v0.5.396: 浮上・息継ぎで行き先が決まった周期は走査の途中経過を畳む (次の評価周期は頭から)
+function liquidSeekEv(key, fields) { try { if (typeof eventLog === "object" && eventLog) eventLog.ev(key, fields); } catch {} } // v0.5.396: 計測のみ ([LIZE EV] 行。noteFail を通さないので失敗の記録・エスカレーションには数えない)
+// v0.5.396: chooseLiquidEscape の分割版の入口 (計測つき)。周期の頭で liquid:seek_plan、周期の終わりで liquid:seek_cycle を 1 行ずつ出す。本体は chooseLiquidEscapeSlicedBody
+function chooseLiquidEscapeSliced(bot, owner, r, pos, now, huntChase, args) { // v0.5.396
+  const lava = r.liquidWhy === "lava", full = !!args.submerged || lava, stage = r.liquidLadder && !lava && typeof ladderScanStage === "function" ? ladderScanStage(r.liquidLadder) : null; // v0.5.396: stage は chooseLiquidEscape の wide と同じ条件
+  liquidSeekEv("liquid:seek_plan", { submerged: args.submerged ? 1 : 0, lava: lava ? 1 : 0, stage, full: full ? 1 : 0, origin: liquidEscapeKey(pos), cont: r.liquidRecovery?.escScan ? 1 : 0 }); // v0.5.396
+  const meter = liquidSeekBudget(full), cap = meter.left; meter.phases = []; meter.cached = false; // v0.5.396
+  const res = chooseLiquidEscapeSlicedBody(bot, owner, r, pos, now, huntChase, args, meter); // v0.5.396
+  liquidSeekEv("liquid:seek_cycle", { cols: meter.used, cap, phases: meter.phases.join(","), result: res === LIQUID_ESCAPE_SCANNING ? "scanning" : !res ? (meter.cached ? "cached" : "none") : res.float ? "float" : res.zone ? "zone" : "found" }); // v0.5.396
+  return res; // v0.5.396
+} // v0.5.396
