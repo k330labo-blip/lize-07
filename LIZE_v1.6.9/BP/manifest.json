@@ -1,0 +1,42 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "LIZE (BP)",
+    "description": "Standalone Minecraft Bedrock LIZE Tier 3 autonomous bot addon v1.6.9",
+    "uuid": "b4c7e1a0-8f2d-4c3b-9e1a-5d6f7a8b9c01",
+    "version": [1, 6, 9],
+    "min_engine_version": [1, 21, 90]
+  },
+  "modules": [
+    {
+      "type": "data",
+      "uuid": "b4c7e1a0-8f2d-4c3b-9e1a-5d6f7a8b9c02",
+      "version": [1, 6, 9]
+    },
+    {
+      "type": "script",
+      "language": "javascript",
+      "entry": "scripts/main.js",
+      "uuid": "b4c7e1a0-8f2d-4c3b-9e1a-5d6f7a8b9c03",
+      "version": [1, 6, 9]
+    }
+  ],
+  "dependencies": [
+    {
+      "uuid": "b4c7e1a0-8f2d-4c3b-9e1a-5d6f7a8b9c11",
+      "version": [1, 6, 9]
+    },
+    {
+      "module_name": "@minecraft/server",
+      "version": "2.0.0"
+    },
+    {
+      "module_name": "@minecraft/server-ui",
+      "version": "2.0.0"
+    },
+    {
+      "module_name": "@minecraft/server-gametest",
+      "version": "1.0.0-beta"
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+{
+  "format_version": "1.21.90",
+  "minecraft:entity": {
+    "description": {
+      "identifier": "lize:lize",
+      "is_spawnable": false,
+      "is_summonable": true,
+      "spawn_egg": {
+        "base_color": "#20242c",
+        "overlay_color": "#bfe8f5"
+      },
+      "properties": {
+        "lize:anim": {
+          "type": "enum",
+          "values": [
+            "idle",
+            "walk",
+            "work"
+          ],
+          "default": "idle",
+          "client_sync": true
+        },
+        "lize:lent": {
+          "type": "bool",
+          "default": false,
+          "client_sync": true
+        }
+      }
+    },
+    "components": {
+      "minecraft:type_family": {
+        "family": [
+          "lize",
+          "humanoid"
+        ]
+      },
+      "minecraft:persistent": {},
+      "minecraft:collision_box": {
+        "width": 0.6,
+        "height": 1.8
+      },
+      "minecraft:physics": {
+        "has_gravity": false,
+        "has_collision": false
+      },
+      "minecraft:pushable": {
+        "is_pushable": false,
+        "is_pushable_by_piston": false
+      },
+      "minecraft:damage_sensor": {
+        "triggers": [
+          {
+            "cause": "all",
+            "deals_damage": "no"
+          }
+        ]
+      },
+      "minecraft:nameable": {
+        "always_show": true
+      },
+      "minecraft:inventory": {
+        "inventory_size": 27,
+        "private": false,
+        "container_type": "container"
+      }
+    }
+  }
+}
