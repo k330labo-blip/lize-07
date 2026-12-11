@@ -1,0 +1,42 @@
+{
+  "format_version": "1.10.0",
+  "minecraft:client_entity": {
+    "description": {
+      "identifier": "lize:lize",
+      "materials": {
+        "default": "entity_alphatest"
+      },
+      "textures": {
+        "default": "textures/entity/lize"
+      },
+      "geometry": {
+        "default": "geometry.lize"
+      },
+      "render_controllers": [
+        "controller.render.default"
+      ],
+      "spawn_egg": {
+        "base_color": "#20242c",
+        "overlay_color": "#bfe8f5"
+      },
+      "animations": {
+        "hover": "animation.lize.hover",
+        "walk": "animation.lize.walk",
+        "swing": "animation.lize.swing",
+        "move_controller": "controller.animation.lize.move",
+        "equip_offset": "animation.lize.equip_offset",
+        "hide_hand": "animation.lize.hide_hand"
+      },
+      "scripts": {
+        "animate": [
+          "move_controller",
+          "equip_offset",
+          {
+            "hide_hand": "query.property('lize:lent')"
+          }
+        ]
+      },
+      "enable_attachables": true
+    }
+  }
+}
