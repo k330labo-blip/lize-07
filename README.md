@@ -20,7 +20,8 @@ Minecraft 統合版（Bedrock）のアドオンです。言葉で指示すると
 
 ### 後継系統（v1.8.2）
 
-- タグ [`v1.8.2`](https://github.com/k330labo-blip/lize-07/tree/v1.8.2) のページから一式（BP／RP／tests）を取得してください（`.mcaddon` 形式の配布はしていません）
+- [LIZE-07_v1.8.2.mcaddon をダウンロード](https://github.com/k330labo-blip/lize-07/raw/refs/heads/lize-1.x/LIZE-07_v1.8.2.mcaddon)（そのままインポートできます）
+- ソース一式はタグ [`v1.8.2`](https://github.com/k330labo-blip/lize-07/tree/v1.8.2) のページから取得できます（BP／RP／tests）
 - 開発中のため、挙動は版ごとに変わります。実機ベンチでの受け入れ計測とセットで公開しています
 
 ### 注意
