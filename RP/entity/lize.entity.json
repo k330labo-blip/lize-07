@@ -2,7 +2,7 @@
   "format_version": "1.10.0",
   "minecraft:client_entity": {
     "description": {
-      "identifier": "companion_bot:lize",
+      "identifier": "lize:lize",
       "materials": {
         "default": "entity_alphatest"
       },
@@ -32,7 +32,7 @@
           "move_controller",
           "equip_offset",
           {
-            "hide_hand": "query.property('companion_bot:lent')"
+            "hide_hand": "query.property('lize:lent')"
           }
         ]
       },

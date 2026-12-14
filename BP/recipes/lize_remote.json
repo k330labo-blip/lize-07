@@ -2,7 +2,7 @@
   "format_version": "1.21.90",
   "minecraft:recipe_shaped": {
     "description": {
-      "identifier": "companion_bot:lize_remote_recipe"
+      "identifier": "lize:lize_remote_recipe"
     },
     "tags": [
       "crafting_table"
@@ -27,7 +27,7 @@
       }
     },
     "result": {
-      "item": "companion_bot:lize_remote",
+      "item": "lize:lize_remote",
       "count": 1
     },
     "unlock": {

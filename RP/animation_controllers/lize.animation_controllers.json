@@ -10,10 +10,10 @@
           ],
           "transitions": [
             {
-              "walk": "query.property('companion_bot:anim') == 'walk'"
+              "walk": "query.property('lize:anim') == 'walk'"
             },
             {
-              "work": "query.property('companion_bot:anim') == 'work'"
+              "work": "query.property('lize:anim') == 'work'"
             }
           ],
           "blend_transition": 0.2
@@ -24,10 +24,10 @@
           ],
           "transitions": [
             {
-              "idle": "query.property('companion_bot:anim') == 'idle'"
+              "idle": "query.property('lize:anim') == 'idle'"
             },
             {
-              "work": "query.property('companion_bot:anim') == 'work'"
+              "work": "query.property('lize:anim') == 'work'"
             }
           ],
           "blend_transition": 0.2
@@ -38,10 +38,10 @@
           ],
           "transitions": [
             {
-              "idle": "query.property('companion_bot:anim') == 'idle'"
+              "idle": "query.property('lize:anim') == 'idle'"
             },
             {
-              "walk": "query.property('companion_bot:anim') == 'walk'"
+              "walk": "query.property('lize:anim') == 'walk'"
             }
           ],
           "blend_transition": 0.1
